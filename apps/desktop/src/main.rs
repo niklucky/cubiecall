@@ -453,6 +453,9 @@ impl Shell {
             return;
         }
         cx.activate(true);
+        if self.home.is_none() && onboarding::raise_first_run(cx) {
+            return;
+        }
         match self.home {
             Some(home) => {
                 let _ = home.update(cx, |_, window, _| window.activate_window());
@@ -570,7 +573,12 @@ fn main() {
         args.server
     );
 
-    let app = gpui_platform::application().with_assets(assets::Assets);
+    // Cubie quits by its own rule (`on_window_closed` below), not GPUI's
+    // on Windows of quitting with the last window: a call's windows swap,
+    // and a call ending may have none open while its last words come in.
+    let app = gpui_platform::application()
+        .with_assets(assets::Assets)
+        .with_quit_mode(gpui::QuitMode::Explicit);
     // Call links (`cubie://join/<room>`) arrive here, before or after launch.
     let (links_tx, links) = async_channel::unbounded::<String>();
     app.on_open_urls(move |urls| {

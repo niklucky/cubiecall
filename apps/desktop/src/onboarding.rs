@@ -18,6 +18,20 @@ pub fn open_first_run(cx: &mut App) {
     open(true, cx);
 }
 
+/// Brings "What should people call you?" to the front if a new account
+/// still has to answer it; Home waits until then.
+pub fn raise_first_run(cx: &mut App) -> bool {
+    for handle in cx.windows() {
+        if let Some(existing) = handle.downcast::<Onboarding>()
+            && existing.read(cx).is_ok_and(|o| o.first_run)
+        {
+            let _ = existing.update(cx, |_, window, _| window.activate_window());
+            return true;
+        }
+    }
+    false
+}
+
 /// Change your name.
 pub fn open_profile(cx: &mut App) {
     open(false, cx);

@@ -23,14 +23,14 @@ pub fn start(cx: &mut App) {
         KeyBinding::new("cmd-m", Minimize, None),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &ShowHome, cx| show_home(cx));
+    // A menu action runs inside the active window's update, so a window
+    // can only be reached once that's over.
+    cx.on_action(|_: &ShowHome, cx| cx.defer(show_home));
     cx.on_action(|_: &ShowCallWindow, cx| {
         if let Some(call) = Shell::global(cx).read(cx).call() {
             call.update(cx, |c, cx| c.show_window(cx));
         }
     });
-    // A menu action runs inside the active window's update, so the window
-    // can only be reached once that's over.
     cx.on_action(|_: &Minimize, cx| {
         if let Some(window) = cx.active_window() {
             cx.defer(move |cx| {
