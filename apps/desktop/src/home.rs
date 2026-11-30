@@ -1,6 +1,7 @@
 //! Home: your rooms and call history on the left, the selected call on the
 //! right. Clicking a room shows its latest call; Call (or the phone on
-//! hover) joins it.
+//! hover) joins it. Opened during a call, it says so where Quick call was,
+//! and joining anything else waits until you leave.
 
 use gpui::prelude::*;
 use gpui::{
@@ -11,10 +12,12 @@ use gpui::{
 
 use crate::Shell;
 use crate::assets::Icon;
+use crate::call::{Call, Mode};
 use crate::store::{self, HistoryItem, Store};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
-    BG, FIELD, LINE, RAISED, RAISED_2, SIDE, TEXT, TEXT_DIM, TEXT_FAINT, first_name, white,
+    BG, FIELD, LINE, RAISED, RAISED_2, SIDE, SPEAKING, TEXT, TEXT_DIM, TEXT_FAINT, first_name,
+    white,
 };
 use crate::timeline;
 use crate::ui::{
@@ -87,7 +90,66 @@ pub struct Home {
     account_open: bool,
     _activation: Subscription,
     confirm_remove: Option<String>,
+    /// The call you're in, if Home was opened during one.
+    in_call: Option<InCall>,
     _subscription: Subscription,
+}
+
+/// Watching the call you're in, for Home's line about it.
+struct InCall {
+    line: CallLine,
+    _observe: Subscription,
+    _tick: gpui::Task<()>,
+}
+
+/// What Home shows of the call you're in. Kept to just that, so the call's
+/// many changes (who's speaking, levels) don't draw Home again.
+#[derive(Clone, PartialEq)]
+struct CallLine {
+    call: Entity<Call>,
+    room: String,
+    name: String,
+    /// You first.
+    people: Vec<String>,
+    minutes: Option<u64>,
+    /// The call window is open (else the pill).
+    window: bool,
+}
+
+impl CallLine {
+    fn of(call: &Entity<Call>, cx: &App) -> Self {
+        let c = call.read(cx);
+        // A saved room by the name it has here; a link joined by hand
+        // only has its id until the server names it.
+        let saved = Shell::global(cx)
+            .read(cx)
+            .store
+            .rooms
+            .iter()
+            .find(|r| r.id == c.room.id)
+            .map(|r| r.name.clone());
+        Self {
+            call: call.clone(),
+            room: c.room.id.clone(),
+            name: match saved {
+                Some(name) => name,
+                None if c.room.name.is_empty() => "Call".to_owned(),
+                None => c.room.name.clone(),
+            },
+            people: c.members().map(|m| m.read(cx).name.clone()).collect(),
+            minutes: c.elapsed().map(|d| d.as_secs() / 60),
+            window: c.mode == Mode::Regular,
+        }
+    }
+
+    /// "12 min", for the line where Quick call was.
+    fn time(&self) -> String {
+        match self.minutes {
+            None => "Joining…".to_owned(),
+            Some(0) => "Now".to_owned(),
+            Some(m) => format!("{m} min"),
+        }
+    }
 }
 
 /// Loading the identity for an existing credential is not an account switch.
@@ -149,9 +211,16 @@ impl Home {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let shell = Shell::global(cx);
         let store = &shell.read(cx).store;
-        // Open on the latest call (the one you just left), else the first room.
-        let (side, selected) = match store.history.first() {
-            Some(item) => (
+        let call = shell.read(cx).call();
+        let call_room = call
+            .as_ref()
+            .map(|c| c.read(cx).room.id.clone())
+            .filter(|id| store.rooms.iter().any(|r| &r.id == id));
+        // Open on the room you're in, else the latest call (the one you
+        // just left), else the first room.
+        let (side, selected) = match (call_room, store.history.first()) {
+            (Some(room), _) => (Side::Rooms, Some(Selected { room, call: 0 })),
+            (None, Some(item)) => (
                 if !store.rooms.iter().any(|r| r.id == item.room_id) {
                     Side::History
                 } else {
@@ -162,7 +231,7 @@ impl Home {
                     call: 0,
                 }),
             ),
-            None => (
+            (None, None) => (
                 Side::Rooms,
                 store.rooms.first().map(|r| Selected {
                     room: r.id.clone(),
@@ -170,13 +239,14 @@ impl Home {
                 }),
             ),
         };
-        Self {
+        let mut home = Self {
             side,
             selected,
             tab: Tab::Transcript,
             renaming: None,
             playback: None,
             confirm_remove: None,
+            in_call: None,
             account_open: false,
             _activation: cx.observe_window_activation(window, |_, window, cx| {
                 if window.is_window_active() {
@@ -208,9 +278,69 @@ impl Home {
                         call: 0,
                     });
                 }
+                this.watch_call(shell.read(cx).call(), cx);
                 cx.notify();
             }),
+        };
+        home.watch_call(call, cx);
+        home
+    }
+
+    /// Follow the call you're in, or stop when it's over.
+    fn watch_call(&mut self, call: Option<Entity<Call>>, cx: &mut Context<Self>) {
+        if self.in_call.as_ref().map(|c| &c.line.call) == call.as_ref() {
+            // Same call; its room may have been renamed here.
+            if let Some(call) = call {
+                self.refresh_call(&call, cx);
+            }
+            return;
         }
+        self.in_call = call.map(|call| InCall {
+            line: CallLine::of(&call, cx),
+            _observe: cx.observe(&call, |this, call, cx| this.refresh_call(&call, cx)),
+            // Minutes go by without the call changing.
+            _tick: cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(10))
+                        .await;
+                    let alive = this.update(cx, |this, cx| {
+                        if let Some(call) = this.in_call.as_ref().map(|c| c.line.call.clone()) {
+                            this.refresh_call(&call, cx);
+                        }
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                }
+            }),
+        });
+    }
+
+    fn refresh_call(&mut self, call: &Entity<Call>, cx: &mut Context<Self>) {
+        let line = CallLine::of(call, cx);
+        if let Some(in_call) = &mut self.in_call
+            && in_call.line != line
+        {
+            in_call.line = line;
+            cx.notify();
+        }
+    }
+
+    /// The call you just left, as when Home opens after one.
+    pub fn select_latest(&mut self, cx: &mut Context<Self>) {
+        let store = &Shell::global(cx).read(cx).store;
+        let Some(item) = store.history.first() else {
+            return;
+        };
+        let room = item.room_id.clone();
+        self.side = if store.rooms.iter().any(|r| r.id == room) {
+            Side::Rooms
+        } else {
+            Side::History
+        };
+        self.select(room, 0, cx);
+        cx.notify();
     }
 
     pub fn forget_room(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -501,6 +631,7 @@ impl Home {
         let s = shell.read(cx);
         let store = &s.store;
         let me = s.args.name.clone();
+        let line = self.in_call.as_ref().map(|c| &c.line);
 
         let list: Vec<AnyElement> = match self.side {
             Side::Rooms => {
@@ -532,8 +663,17 @@ impl Home {
                                 SIDE,
                             ))
                             .child(row_text(room.name.clone(), meta))
-                            .child(
-                                icon_button(("call-room", ix), Icon::Phone, 28.0)
+                            .child(match line {
+                                // In a call: no phones, and a dot on its room.
+                                Some(line) => div()
+                                    .size(px(28.0))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(line.room == room.id, |el| el.child(live_dot()))
+                                    .into_any_element(),
+                                None => icon_button(("call-room", ix), Icon::Phone, 28.0)
                                     .invisible()
                                     .group_hover("row", |s| s.visible())
                                     .tooltip(tooltip("Start a call"))
@@ -543,8 +683,9 @@ impl Home {
                                     .on_click(move |_, _, cx| {
                                         Shell::global(cx)
                                             .update(cx, |s, cx| s.join_saved(&join, cx))
-                                    }),
-                            )
+                                    })
+                                    .into_any_element(),
+                            })
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.select(id.clone(), 0, cx)),
                             )
@@ -699,15 +840,17 @@ impl Home {
                     .items_center()
                     .justify_end()
                     .px(px(12.0))
-                    .child(
-                        button("quick", "Quick call", Some(Icon::Zap), Kind::Primary, true)
+                    .child(match line {
+                        Some(line) => call_status(line).into_any_element(),
+                        None => button("quick", "Quick call", Some(Icon::Zap), Kind::Primary, true)
                             .tooltip(tooltip(
                                 "Start a 1-to-1 call; unused links expire after 24 hours",
                             ))
                             .on_click(|_, _, cx| {
                                 Shell::global(cx).update(cx, |s, cx| s.quick_call(cx))
-                            }),
-                    ),
+                            })
+                            .into_any_element(),
+                    }),
             )
             .when(s.store.has_hidden_rooms(), |v| {
                 v.child(
@@ -783,12 +926,20 @@ impl Home {
                                 )
                                 .on_click(|_, _, cx| crate::onboarding::open_profile(cx)),
                             )
-                            .child(
-                                button("sign-out", "Sign out", None, Kind::Secondary, true)
+                            .child(match line {
+                                Some(_) => held(
+                                    "sign-out",
+                                    "Sign out",
+                                    None,
+                                    Kind::Secondary,
+                                    true,
+                                    "Leave the call to sign out",
+                                ),
+                                None => button("sign-out", "Sign out", None, Kind::Secondary, true)
                                     .on_click(|_, _, cx| {
                                         Shell::global(cx).update(cx, |s, cx| s.sign_out(cx))
                                     }),
-                            )
+                            })
                         })
                         .when(!s.auth_message.is_empty(), |el| {
                             el.child(
@@ -861,6 +1012,15 @@ impl Home {
         let s = shell.read(cx);
         let store = &s.store;
         let me = s.args.name.clone();
+        let line = self.in_call.as_ref().map(|c| &c.line);
+        // During a call, joining another waits until you leave it.
+        let busy: Option<&'static str> = line.map(|line| {
+            if self.selected.as_ref().is_some_and(|s| s.room == line.room) {
+                "You're in this call"
+            } else {
+                "You're in a call; leave it first"
+            }
+        });
 
         let Some(selected) = self.selected.clone() else {
             return pane.child(div().h(px(52.0))).child(empty_state(
@@ -987,11 +1147,16 @@ impl Home {
                     .tooltip(tooltip("Invitations and room access"))
                     .on_click(move |_, _, cx| crate::rooms::open(Some(manage.clone()), cx))
                     .into_any_element(),
-                    button("call", "Call", Some(Icon::Phone), Kind::Primary, false)
-                        .on_click(move |_, _, cx| {
-                            Shell::global(cx).update(cx, |s, cx| s.join_saved(&join, cx))
-                        })
-                        .into_any_element(),
+                    match busy {
+                        Some(why) => {
+                            held("call", "Call", Some(Icon::Phone), Kind::Primary, false, why)
+                        }
+                        None => button("call", "Call", Some(Icon::Phone), Kind::Primary, false)
+                            .on_click(move |_, _, cx| {
+                                Shell::global(cx).update(cx, |s, cx| s.join_saved(&join, cx))
+                            }),
+                    }
+                    .into_any_element(),
                 ]
             }
             None => {
@@ -1013,17 +1178,27 @@ impl Home {
                         Shell::global(cx).update(cx, |s, cx| s.keep_room(&keep, &keep_name, cx));
                     })
                     .into_any_element(),
-                    button(
-                        "again",
-                        "Call again",
-                        Some(Icon::Phone),
-                        Kind::Primary,
-                        false,
-                    )
-                    .on_click(move |_, _, cx| {
-                        Shell::global(cx)
-                            .update(cx, |s, cx| s.join_again(&again, &again_name, one_time, cx))
-                    })
+                    match busy {
+                        Some(why) => held(
+                            "again",
+                            "Call again",
+                            Some(Icon::Phone),
+                            Kind::Primary,
+                            false,
+                            why,
+                        ),
+                        None => button(
+                            "again",
+                            "Call again",
+                            Some(Icon::Phone),
+                            Kind::Primary,
+                            false,
+                        )
+                        .on_click(move |_, _, cx| {
+                            Shell::global(cx)
+                                .update(cx, |s, cx| s.join_again(&again, &again_name, one_time, cx))
+                        }),
+                    }
                     .into_any_element(),
                 ]
             }
@@ -1453,6 +1628,71 @@ fn people_line(others: &[String]) -> String {
         2 | 3 => format!("{} and you", names.join(", ")),
         n => format!("{} and {} others", names[..3].join(", "), n - 3 + 1),
     }
+}
+
+/// The green dot of the call you're in.
+fn live_dot() -> Div {
+    div()
+        .size(px(8.0))
+        .flex_none()
+        .rounded_full()
+        .bg(rgb(SPEAKING))
+}
+
+/// Where Quick call is, during a call: which call, and for how long. Says
+/// who's in it on hover; a click brings the call window forward if it's
+/// open, and otherwise changes nothing.
+fn call_status(line: &CallLine) -> Stateful<Div> {
+    let call = line.call.clone();
+    let window = line.window;
+    div()
+        .id("in-call")
+        .h(px(28.0))
+        // Clear of the window's buttons.
+        .max_w(px(SIDEBAR - 96.0))
+        .min_w_0()
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .rounded(px(8.0))
+        .bg(rgb(RAISED))
+        .text_size(px(12.0))
+        .child(live_dot())
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(line.name.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(rgb(TEXT_DIM))
+                .child(line.time()),
+        )
+        .tooltip(tooltip(format!(
+            "In this call: {}",
+            people_line(line.people.get(1..).unwrap_or_default())
+        )))
+        .when(window, |el| {
+            el.cursor_pointer()
+                .hover(|s| s.bg(rgb(RAISED_2)))
+                .on_click(move |_, _, cx| call.update(cx, |c, cx| c.show_window(cx)))
+        })
+}
+
+/// A button that waits until you've left the call, saying why on hover.
+fn held(
+    id: &'static str,
+    label: &'static str,
+    leading: Option<Icon>,
+    kind: Kind,
+    small: bool,
+    why: &'static str,
+) -> Stateful<Div> {
+    ui::dimmed_button(id, label, leading, kind, small).tooltip(tooltip(why))
 }
 
 fn row(id: impl Into<gpui::ElementId>, selected: bool) -> Stateful<Div> {
