@@ -52,6 +52,7 @@ pub fn open(cx: &mut App) {
     if let Err(e) = opened {
         tracing::warn!("open sign-in: {e:#}");
         Shell::global(cx).update(cx, |s, cx| s.cancel_sign_in(cx));
+        crate::quit_if_idle(cx);
     }
 }
 

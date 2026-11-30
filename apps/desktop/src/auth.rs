@@ -451,6 +451,7 @@ impl Shell {
         self.principal = Some(p);
         self.auth_message.clear();
         self.refresh_account(cx);
+        self.naming = !named;
         if named {
             self.enter(cx);
         } else {
@@ -488,6 +489,7 @@ impl Shell {
                         // An account that never got its name (the app was
                         // quit at the question) is asked again at launch.
                         if p.name.is_empty() && s.principal.is_none() {
+                            s.naming = true;
                             cx.defer(crate::onboarding::open_first_run);
                         }
                         s.args.name = p.name.clone();
@@ -531,6 +533,7 @@ impl Shell {
         );
         self.store.save();
         self.auth_message.clear();
+        self.naming = false;
         // Back to where a Mac without an account starts. The sign-in window
         // opens before home closes, or the app would quit with no window.
         self.sign_in(None, cx);

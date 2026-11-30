@@ -243,6 +243,9 @@ pub struct Shell {
     call: Option<(Entity<Call>, Subscription)>,
     home: Option<WindowHandle<Home>>,
     home_pending: bool,
+    /// Signed in with an account that has no name yet: Home waits for
+    /// "What should people call you?".
+    naming: bool,
     quitting: bool,
 }
 
@@ -453,7 +456,8 @@ impl Shell {
             return;
         }
         cx.activate(true);
-        if self.home.is_none() && onboarding::raise_first_run(cx) {
+        if self.naming {
+            cx.defer(onboarding::open_first_run);
             return;
         }
         match self.home {
@@ -487,11 +491,25 @@ impl Shell {
         let shell = cx.entity();
         cx.defer(move |cx| {
             let home = home::open(cx);
+            let failed = home.is_none();
             shell.update(cx, |s, _| {
                 s.home = home;
                 s.home_pending = false;
             });
+            if failed {
+                quit_if_idle(cx);
+            }
         });
+    }
+}
+
+/// Quit once home is closed and there's no call. Not merely when no window
+/// is open: switching call modes swaps windows. Checked when a window closes
+/// and when one fails to open (which closes nothing).
+pub fn quit_if_idle(cx: &mut App) {
+    let s = Shell::global(cx).read(cx);
+    if cx.windows().is_empty() && !s.in_call() && !s.home_pending {
+        cx.quit();
     }
 }
 
@@ -610,6 +628,7 @@ fn main() {
             call: None,
             home: None,
             home_pending: false,
+            naming: false,
             quitting: false,
         });
         cx.set_global(GlobalShell(shell.clone()));
@@ -648,10 +667,7 @@ fn main() {
                     s.home = None;
                 }
             });
-            let s = shell.read(cx);
-            if cx.windows().is_empty() && !s.in_call() && !s.home_pending {
-                cx.quit();
-            }
+            quit_if_idle(cx);
         })
         .detach();
 
