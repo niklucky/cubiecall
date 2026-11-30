@@ -1070,6 +1070,23 @@ impl Call {
         }
     }
 
+    /// The call window: brought to the front if it's open, else opened in
+    /// place of the pill.
+    pub fn show_window(&mut self, cx: &mut Context<Self>) {
+        match self.windows.regular {
+            Some(handle) if self.mode == Mode::Regular => cx.defer(move |cx| {
+                let _ = handle.update(cx, |_, window, _| window.activate_window());
+            }),
+            _ => self.set_mode(Mode::Regular, cx),
+        }
+    }
+
+    /// Home in front, opened if it isn't; the call stays as it is.
+    pub fn show_home(&self, cx: &mut Context<Self>) {
+        // Deferred: the shell reads the call while opening Home.
+        cx.defer(|cx| crate::Shell::global(cx).update(cx, |s, cx| s.show_home(cx)));
+    }
+
     pub fn dismiss_error(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         self.error_action = None;

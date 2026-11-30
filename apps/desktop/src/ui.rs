@@ -156,6 +156,29 @@ pub fn button(
     kind: Kind,
     small: bool,
 ) -> Stateful<Div> {
+    button_look(id, label, leading, kind, small)
+        .cursor_pointer()
+        .hover(|s| s.opacity(0.88))
+}
+
+/// [`button`] that can't be pressed for now: dimmed, and still on hover.
+pub fn dimmed_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    leading: Option<Icon>,
+    kind: Kind,
+    small: bool,
+) -> Stateful<Div> {
+    button_look(id, label, leading, kind, small).opacity(0.4)
+}
+
+fn button_look(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    leading: Option<Icon>,
+    kind: Kind,
+    small: bool,
+) -> Stateful<Div> {
     let (bg, fg): (Rgba, Rgba) = match kind {
         Kind::Primary => (rgb(ACCENT), rgb(0xffffff)),
         Kind::Secondary => (rgb(RAISED), rgb(TEXT)),
@@ -176,8 +199,6 @@ pub fn button(
         .text_size(px(if small { 12.0 } else { 12.5 }))
         .font_weight(FontWeight::SEMIBOLD)
         .whitespace_nowrap()
-        .cursor_pointer()
-        .hover(|s| s.opacity(0.88))
         .when_some(leading, |el, i| el.child(icon(i, 13.0, fg)))
         .child(label.into())
 }

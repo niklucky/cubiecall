@@ -578,6 +578,12 @@ impl Regular {
             }))
             .child(div().flex_1())
             .child(avatar_stack(&names, 20.0, 5, STAGE))
+            .child({
+                let call = self.call.clone();
+                ui::icon_button("home", Icon::House, 28.0)
+                    .tooltip(tooltip("Home: your rooms and history"))
+                    .on_click(move |_, _, cx| call.update(cx, |c, cx| c.show_home(cx)))
+            })
             .child(
                 button(
                     "invite",

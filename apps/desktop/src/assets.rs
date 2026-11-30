@@ -33,6 +33,7 @@ icons! {
     Copy => "copy",
     Download => "download",
     Ellipsis => "ellipsis",
+    House => "house",
     Link => "link",
     LogIn => "log-in",
     LogOut => "log-out",

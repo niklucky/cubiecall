@@ -2,10 +2,15 @@
 
 ## gpui-pre-macos 0.3.11
 
-GPUI's macOS backend, copied from crates.io with five window fixes. Search
-for `cubie patch` to locate each modification in `src/window.rs`,
-`src/display_link.rs`, `src/gpui_macos.rs`, `src/accessibility.rs`,
-`Cargo.toml`, and `tests/accessibility.rs`.
+GPUI's macOS backend, copied from crates.io with five window fixes and one
+app fix. Search for `cubie patch` to locate each modification in
+`src/window.rs`, `src/display_link.rs`, `src/gpui_macos.rs`,
+`src/accessibility.rs`, `src/platform.rs`, `Cargo.toml`, and
+`tests/accessibility.rs`.
+
+A click on the Dock icon reaches the app's `on_reopen` handler every time.
+Upstream calls it only when no window is on show, but during a call the
+pill or the call window always is, and that click is how Home comes back.
 
 Title-less `PopUp` windows are created borderless. Upstream creates every
 window titled, so our floating circles and toolbar had to switch the style

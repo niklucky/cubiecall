@@ -24,11 +24,21 @@ pub fn open_profile(cx: &mut App) {
 }
 
 fn open(first_run: bool, cx: &mut App) {
-    // One at a time.
+    // One at a time. A first run asked for replaces a rename left open
+    // (from before a sign-out); a rename asked for gives way to a first run.
     for handle in cx.windows() {
         if let Some(existing) = handle.downcast::<Onboarding>() {
-            let _ = existing.update(cx, |_, window, _| window.activate_window());
-            return;
+            let replace = first_run && existing.read(cx).is_ok_and(|o| !o.first_run);
+            let _ = existing.update(cx, |_, window, _| {
+                if replace {
+                    window.remove_window();
+                } else {
+                    window.activate_window();
+                }
+            });
+            if !replace {
+                return;
+            }
         }
     }
     let bounds = Bounds::centered(None, size(px(400.0), px(500.0)), cx);
@@ -42,11 +52,13 @@ fn open(first_run: bool, cx: &mut App) {
         is_resizable: false,
         ..Default::default()
     };
-    let _ = cx
-        .open_window(options, |window, cx| {
-            cx.new(|cx| Onboarding::new(first_run, window, cx))
-        })
-        .inspect_err(|e| tracing::warn!("open onboarding: {e:#}"));
+    let opened = cx.open_window(options, |window, cx| {
+        cx.new(|cx| Onboarding::new(first_run, window, cx))
+    });
+    if let Err(e) = opened {
+        tracing::warn!("open onboarding: {e:#}");
+        crate::quit_if_idle(cx);
+    }
 }
 
 /// Test scripts answer for the person.
@@ -104,6 +116,7 @@ impl Onboarding {
         Shell::global(cx).update(cx, |s, cx| {
             s.set_name(&name, cx);
             if first_run {
+                s.naming = false;
                 s.enter(cx);
             }
         });

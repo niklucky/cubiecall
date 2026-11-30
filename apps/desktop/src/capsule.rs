@@ -154,7 +154,7 @@ pub fn open(call: Entity<Call>, cx: &mut App) -> Option<WindowHandle<Capsule>> {
 /// The card floating by the pill.
 #[derive(Clone, PartialEq)]
 enum Drawer {
-    /// The ⋯ menu: camera, invite, call window, record, transcribe.
+    /// The ⋯ menu: camera, invite, call window, home, record, transcribe.
     Menu,
     /// Everyone in the stack.
     People,
@@ -1640,6 +1640,7 @@ impl Capsule {
             None,
             Some(("Copy Invite Link".to_owned(), false)),
             Some(("Open Call Window".to_owned(), false)),
+            Some(("Open Home".to_owned(), false)),
             None,
             Some(("Leave Call".to_owned(), false)),
         ];
@@ -1656,7 +1657,8 @@ impl Capsule {
                     2 => c.toggle_share(cx),
                     4 => c.copy_link(cx),
                     5 => c.set_mode(Mode::Regular, cx),
-                    7 => c.leave(cx),
+                    6 => c.show_home(cx),
+                    8 => c.leave(cx),
                     _ => {}
                 })
             });
@@ -1982,7 +1984,7 @@ fn card_height(drawer: &Drawer, plan: &Plan) -> f32 {
     2.0 + match drawer {
         Drawer::Menu => {
             let rule = if plan.menu_extras > 0 { 9.0 } else { 0.0 };
-            12.0 + MENU_HEAD + (3 + plan.menu_extras) as f32 * MENU_ITEM + rule
+            12.0 + MENU_HEAD + (4 + plan.menu_extras) as f32 * MENU_ITEM + rule
         }
         Drawer::Recording | Drawer::Transcript => BUTTON_LINE_H,
         Drawer::RecordChoice | Drawer::TranscribeChoice | Drawer::Prompt => CHOICE_H,
@@ -2937,7 +2939,7 @@ impl Capsule {
     }
 
     /// The ⋯ menu: the room and how long you've been in it, then Camera,
-    /// Invite, Call window, and Record and Transcribe while the call has
+    /// Invite, Call window, Home, and Record and Transcribe while the call has
     /// neither. Those two ask their question in the same card.
     fn menu(&self, cx: &mut Context<Self>) -> Div {
         type Action = Box<dyn Fn(&mut Capsule, &mut Window, &mut Context<Capsule>)>;
@@ -3049,6 +3051,17 @@ impl Capsule {
                 Box::new(|this, window, cx| {
                     this.set_open(None, window, cx);
                     this.call.update(cx, |c, cx| c.set_mode(Mode::Regular, cx));
+                }),
+            ))
+            .child(item(
+                "home",
+                Icon::House,
+                "Home",
+                None,
+                false,
+                Box::new(|this, window, cx| {
+                    this.set_open(None, window, cx);
+                    this.call.update(cx, |c, cx| c.show_home(cx));
                 }),
             ))
             .when(can_record || can_transcribe, |el| {

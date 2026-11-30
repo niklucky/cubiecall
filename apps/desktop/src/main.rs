@@ -22,6 +22,8 @@ mod fullscreen;
 mod geometry;
 mod handle;
 mod home;
+#[cfg(target_os = "macos")]
+mod menus;
 mod models;
 mod onboarding;
 /// Window shapes and placement, the cursor and system sounds: what GPUI
@@ -241,6 +243,9 @@ pub struct Shell {
     call: Option<(Entity<Call>, Subscription)>,
     home: Option<WindowHandle<Home>>,
     home_pending: bool,
+    /// Signed in with an account that has no name yet: Home waits for
+    /// "What should people call you?".
+    naming: bool,
     quitting: bool,
 }
 
@@ -412,6 +417,8 @@ impl Shell {
             shell.call_ended(ended.clone(), cx)
         });
         self.call = Some((call, subscription));
+        #[cfg(target_os = "macos")]
+        menus::set(true);
         // The call's windows open first (deferred), then home goes away.
         if let Some(home) = self.home.take() {
             cx.defer(move |cx| {
@@ -427,8 +434,38 @@ impl Shell {
         // Keep the model alive until its windows have closed.
         let call = self.call.take();
         cx.defer(move |_| drop(call));
-        self.open_home(cx);
+        // Home opens on the call you left; one opened during it turns to it.
+        if self.home.is_some() {
+            home::with_home(cx, |home, window, cx| {
+                home.select_latest(cx);
+                window.activate_window();
+            });
+        } else {
+            self.open_home(cx);
+        }
+        #[cfg(target_os = "macos")]
+        menus::set(false);
         cx.notify();
+    }
+
+    /// Home in front, opened if it isn't open. A call goes on as it is:
+    /// the pill or the call window stays where it was.
+    pub fn show_home(&mut self, cx: &mut Context<Self>) {
+        // Signed out, the sign-in window is the app's one window.
+        if self.args.session.is_none() && !self.args.name_given {
+            return;
+        }
+        cx.activate(true);
+        if self.naming {
+            cx.defer(onboarding::open_first_run);
+            return;
+        }
+        match self.home {
+            Some(home) => {
+                let _ = home.update(cx, |_, window, _| window.activate_window());
+            }
+            None => self.open_home(cx),
+        }
     }
 
     /// Quitting mid-call: leave properly, or the server shows a ghost of you
@@ -454,11 +491,25 @@ impl Shell {
         let shell = cx.entity();
         cx.defer(move |cx| {
             let home = home::open(cx);
+            let failed = home.is_none();
             shell.update(cx, |s, _| {
                 s.home = home;
                 s.home_pending = false;
             });
+            if failed {
+                quit_if_idle(cx);
+            }
         });
+    }
+}
+
+/// Quit once home is closed and there's no call. Not merely when no window
+/// is open: switching call modes swaps windows. Checked when a window closes
+/// and when one fails to open (which closes nothing).
+pub fn quit_if_idle(cx: &mut App) {
+    let s = Shell::global(cx).read(cx);
+    if cx.windows().is_empty() && !s.in_call() && !s.home_pending {
+        cx.quit();
     }
 }
 
@@ -540,7 +591,12 @@ fn main() {
         args.server
     );
 
-    let app = gpui_platform::application().with_assets(assets::Assets);
+    // Cubie quits by its own rule (`on_window_closed` below), not GPUI's
+    // on Windows of quitting with the last window: a call's windows swap,
+    // and a call ending may have none open while its last words come in.
+    let app = gpui_platform::application()
+        .with_assets(assets::Assets)
+        .with_quit_mode(gpui::QuitMode::Explicit);
     // Call links (`cubie://join/<room>`) arrive here, before or after launch.
     let (links_tx, links) = async_channel::unbounded::<String>();
     app.on_open_urls(move |urls| {
@@ -548,6 +604,8 @@ fn main() {
             let _ = links_tx.try_send(url);
         }
     });
+    #[cfg(target_os = "macos")]
+    app.on_reopen(menus::reopen);
     app.run(move |cx: &mut App| {
         let store = Store::load();
         let mut args = args.clone();
@@ -570,6 +628,7 @@ fn main() {
             call: None,
             home: None,
             home_pending: false,
+            naming: false,
             quitting: false,
         });
         cx.set_global(GlobalShell(shell.clone()));
@@ -581,6 +640,8 @@ fn main() {
         text_input::bind_keys(cx);
         #[cfg(target_os = "macos")]
         quit::start(cx);
+        #[cfg(target_os = "macos")]
+        menus::start(cx);
         platform::log_window_events();
 
         shell.update(cx, |shell, cx| match shell.args.room.clone() {
@@ -598,12 +659,15 @@ fn main() {
 
         // Quit once home is closed and there's no call. Not merely when no
         // window is open: switching call modes swaps windows.
-        cx.on_window_closed(|cx, _| {
+        cx.on_window_closed(|cx, closed| {
             let shell = Shell::global(cx);
-            let s = shell.read(cx);
-            if cx.windows().is_empty() && !s.in_call() && !s.home_pending {
-                cx.quit();
-            }
+            // Home closed during a call: open a new one next time.
+            shell.update(cx, |s, _| {
+                if s.home.is_some_and(|h| h.window_id() == closed) {
+                    s.home = None;
+                }
+            });
+            quit_if_idle(cx);
         })
         .detach();
 

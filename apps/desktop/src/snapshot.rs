@@ -35,7 +35,11 @@
 //!   `sign-in-email=<address>` (types it in the sign-in window and presses
 //!   Continue), `sign-in-code=<file>` (types the code in that file, a local
 //!   mail outbox's "Your Cubie code: 482913"; a wrong one if there is no
-//!   such file), `name=<name>` (answers "What should people call you?").
+//!   such file), `name=<name>` (answers "What should people call you?"),
+//!   `home` (Window › Show Home), `call-home` (the pill's and the call
+//!   window's Home), `dock` (a click on the Dock icon), `close-home`,
+//!   `call-window` (Window › Call Window), `minimize` (Window › Minimize,
+//!   on the active window).
 
 use std::time::Duration;
 
@@ -328,6 +332,34 @@ fn act(action: &str, cx: &mut App) {
         cx.quit();
         return;
     }
+    // Home during a call: Window › Show Home (`home`), the Dock icon
+    // (`dock`), and closing it again (`close-home`).
+    if action == "home" {
+        #[cfg(target_os = "macos")]
+        cx.dispatch_action(&crate::menus::ShowHome);
+        #[cfg(not(target_os = "macos"))]
+        Shell::global(cx).update(cx, |s, cx| s.show_home(cx));
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if action == "minimize" {
+        tracing::info!("minimize: active window {:?}", cx.active_window());
+        cx.dispatch_action(&crate::menus::Minimize);
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if action == "dock" {
+        crate::menus::reopen(cx);
+        return;
+    }
+    if action == "close-home" {
+        for handle in cx.windows() {
+            if let Some(home) = handle.downcast::<crate::home::Home>() {
+                let _ = home.update(cx, |_, window, _| window.remove_window());
+            }
+        }
+        return;
+    }
     let shell = Shell::global(cx);
     if action == "quick" {
         shell.update(cx, |s, cx| s.quick_call(cx));
@@ -339,6 +371,8 @@ fn act(action: &str, cx: &mut App) {
     };
     call.update(cx, |c: &mut Call, cx| match action {
         "regular" => c.set_mode(Mode::Regular, cx),
+        "call-window" => c.show_window(cx),
+        "call-home" => c.show_home(cx),
         "minimal" => c.set_mode(Mode::Minimal, cx),
         "leave" => c.leave(cx),
         "mic" => c.toggle_mic(cx),
