@@ -38,7 +38,8 @@
 //!   such file), `name=<name>` (answers "What should people call you?"),
 //!   `home` (Window › Show Home), `call-home` (the pill's and the call
 //!   window's Home), `dock` (a click on the Dock icon), `close-home`,
-//!   `call-window` (Window › Call Window).
+//!   `call-window` (Window › Call Window), `minimize` (Window › Minimize,
+//!   on the active window).
 
 use std::time::Duration;
 
@@ -338,6 +339,12 @@ fn act(action: &str, cx: &mut App) {
         cx.dispatch_action(&crate::menus::ShowHome);
         #[cfg(not(target_os = "macos"))]
         Shell::global(cx).update(cx, |s, cx| s.show_home(cx));
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if action == "minimize" {
+        tracing::info!("minimize: active window {:?}", cx.active_window());
+        cx.dispatch_action(&crate::menus::Minimize);
         return;
     }
     #[cfg(target_os = "macos")]

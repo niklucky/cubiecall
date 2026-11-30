@@ -131,7 +131,6 @@ fn update_url(url: &str, primary: &str, origin: &str) -> Option<String> {
 thread_local! {
     // The menu and Sparkle hold their target and delegate weakly.
     static UPDATER: OnceCell<(Retained<AnyObject>, Retained<UpdateDelegate>)> = const { OnceCell::new() };
-    static MENU_ITEM: OnceCell<Retained<NSMenuItem>> = const { OnceCell::new() };
 }
 
 pub fn start(cx: &mut App) {
@@ -202,30 +201,8 @@ fn start_updater(
             item.setAction(Some(sel!(checkForUpdates:)));
         }
         app_menu(mtm).insertItem_atIndex(&item, 0);
-        MENU_ITEM.with(|cell| {
-            let _ = cell.set(item);
-        });
     });
     Ok(())
-}
-
-/// The menu bar was built again (`menus.rs`): put "Check for Updates…"
-/// back at the top of the Cubie menu.
-pub fn menu_rebuilt() {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    MENU_ITEM.with(|cell| {
-        let Some(item) = cell.get() else {
-            return;
-        };
-        // An item belongs to one menu at a time, and the old bar keeps it.
-        // SAFETY: a plain getter, on the main thread.
-        if let Some(old) = unsafe { item.menu() } {
-            old.removeItem(item);
-        }
-        app_menu(mtm).insertItem_atIndex(item, 0);
-    });
 }
 
 fn app_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {

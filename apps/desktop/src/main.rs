@@ -415,7 +415,7 @@ impl Shell {
         });
         self.call = Some((call, subscription));
         #[cfg(target_os = "macos")]
-        menus::set(true, cx);
+        menus::set(true);
         // The call's windows open first (deferred), then home goes away.
         if let Some(home) = self.home.take() {
             cx.defer(move |cx| {
@@ -441,7 +441,7 @@ impl Shell {
             self.open_home(cx);
         }
         #[cfg(target_os = "macos")]
-        menus::set(false, cx);
+        menus::set(false);
         cx.notify();
     }
 

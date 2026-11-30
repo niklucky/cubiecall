@@ -339,8 +339,10 @@ impl Home {
         } else {
             Side::History
         };
+        // The call just ended took index 0 of its room, which may be where
+        // Home already was: start over, or the last call's player stays.
+        self.selected = None;
         self.select(room, 0, cx);
-        cx.notify();
     }
 
     pub fn forget_room(&mut self, id: &str, cx: &mut Context<Self>) {
