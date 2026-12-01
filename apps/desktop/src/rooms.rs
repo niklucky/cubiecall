@@ -31,13 +31,41 @@ struct Invitation {
     email: Option<String>,
     expires: i64,
 }
+/// An account that can join the room.
+#[derive(Clone, Deserialize)]
+struct Person {
+    id: String,
+    name: String,
+}
 #[derive(Clone, Deserialize)]
 struct Detail {
     room: SavedRoom,
+    /// Everyone else with an account who can join: who to poke. The server
+    /// says it only to someone in the room's call.
+    #[serde(default)]
+    people: Option<Vec<Person>>,
     #[serde(default)]
     members: Vec<Member>,
     #[serde(default)]
     invites: Vec<Invitation>,
+}
+/// How often a room is asked who can be poked, per call, and how long
+/// between two asks.
+const PEOPLE_TRIES: u8 = 3;
+const PEOPLE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+#[derive(Default)]
+struct People {
+    call: Option<gpui::EntityId>,
+    asked: u8,
+    asking: bool,
+    /// The room's detail has them, from this call.
+    known: bool,
+    /// Counts the room's loads: an answer asked for before the last one
+    /// is older than what's shown (someone may have been removed since).
+    loads: u64,
+    /// Counts the asks, across calls: an answer to any but the last is
+    /// nobody's.
+    asks: u64,
 }
 #[derive(Clone, PartialEq)]
 enum Confirm {
@@ -125,6 +153,12 @@ pub struct RoomAccess {
     link: Option<String>,
     copied: Option<String>,
     confirm: Option<Confirm>,
+    /// The call you're in, if it's in this room: who's in it, and what
+    /// became of your pokes.
+    call: Option<(Entity<crate::call::Call>, Subscription)>,
+    /// Asking who can be poked: the call it's for, how many times it's
+    /// been asked in it, and whether an ask is under way.
+    people: People,
     _subscriptions: Vec<Subscription>,
 }
 impl RoomAccess {
@@ -162,6 +196,8 @@ impl RoomAccess {
                     this.confirm = None;
                     this.error = Some("Your account changed. Close and reopen this window.".into());
                 }
+                this.watch_call(cx);
+                this.load_people(cx);
                 cx.notify();
             }),
         ];
@@ -180,12 +216,134 @@ impl RoomAccess {
             link: None,
             copied: None,
             confirm: None,
+            call: None,
+            people: People::default(),
             _subscriptions: subscriptions,
         };
+        this.watch_call(cx);
         if this.id.is_some() {
             this.run(Action::Load, cx);
         }
         this
+    }
+    /// Follow the call you're in while it's in this room.
+    fn watch_call(&mut self, cx: &mut Context<Self>) {
+        let call = Shell::global(cx)
+            .read(cx)
+            .call()
+            .filter(|call| Some(&call.read(cx).room.id) == self.id.as_ref());
+        if self.call.as_ref().map(|(call, _)| call.entity_id())
+            != call.as_ref().map(Entity::entity_id)
+        {
+            self.call = call.map(|call| {
+                let changed = cx.observe(&call, |this, _, cx| {
+                    this.load_people(cx);
+                    cx.notify();
+                });
+                (call, changed)
+            });
+        }
+    }
+    /// The call you're in here, once it's connected.
+    fn connected_call(&self, cx: &App) -> Option<gpui::EntityId> {
+        let (call, _) = self.call.as_ref()?;
+        (call.read(cx).status == crate::call::Status::Connected).then(|| call.entity_id())
+    }
+    /// Who can be poked comes only to someone in the call, so a room loaded
+    /// before you were in it is asked about once more. By itself, without
+    /// touching what the window shows or asks: a few tries, for when the
+    /// call service can't say who's in the call just then.
+    fn load_people(&mut self, cx: &mut Context<Self>) {
+        let (Some(call), Some(id)) = (self.connected_call(cx), self.id.clone()) else {
+            return;
+        };
+        if self.people.call != Some(call) {
+            self.people = People {
+                call: Some(call),
+                loads: self.people.loads,
+                asks: self.people.asks,
+                ..People::default()
+            };
+        }
+        if self.people.known || self.people.asking || self.people.asked >= PEOPLE_TRIES {
+            return;
+        }
+        // An action under way ends by loading the room: that may do.
+        if self.busy || self.invalid_session || self.closed {
+            return;
+        }
+        self.people.asking = true;
+        self.people.asked += 1;
+        self.people.asks += 1;
+        let (loads, ask) = (self.people.loads, self.people.asks);
+        let args = self.args.clone();
+        cx.spawn(async move |this, cx| {
+            let people = auth::request(
+                &args.server,
+                args.session.as_deref(),
+                &format!("/rooms/{id}"),
+                None,
+                "GET",
+            )
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value::<Detail>(v).ok())
+            .and_then(|detail| detail.people);
+            // Not at once again: the call tells of every change in it.
+            if people.is_none() {
+                cx.background_executor().timer(PEOPLE_RETRY).await;
+            }
+            let _ = this.update(cx, |v, cx| {
+                // Another call, or asked again since (out of this call and
+                // back in): that ask has its own answer coming.
+                if v.people.call != Some(call) || v.people.asks != ask {
+                    return;
+                }
+                v.people.asking = false;
+                if v.people.loads != loads {
+                    // The room was loaded since: this try doesn't count.
+                    v.people.asked = v.people.asked.saturating_sub(1);
+                } else if let (Some(people), Some(detail)) = (people, v.detail.as_mut()) {
+                    detail.people = Some(people);
+                    v.people.known = true;
+                }
+                v.load_people(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Who can be poked into the call you're in here: everyone with an
+    /// account who can join and isn't in it, or stepped away from it. Each
+    /// with whether they're away, and what became of your poke.
+    fn pokeable(&self, cx: &App) -> Vec<(Person, bool, Option<crate::call::Poked>)> {
+        let (Some((call, _)), Some(detail)) = (&self.call, &self.detail) else {
+            return Vec::new();
+        };
+        let call = call.read(cx);
+        if call.status != crate::call::Status::Connected || call.away {
+            return Vec::new();
+        }
+        // Someone here on one device and away on another is here.
+        let here = |id: &str, away: bool| {
+            call.others.iter().any(|m| {
+                let m = m.read(cx);
+                crate::call::principal_of(&m.identity) == id && m.away == away
+            })
+        };
+        detail
+            .people
+            .iter()
+            .flatten()
+            .filter(|person| !here(&person.id, false))
+            .map(|person| {
+                (
+                    person.clone(),
+                    here(&person.id, true),
+                    call.poked.get(&person.id).copied(),
+                )
+            })
+            .collect()
     }
     fn owner(&self, cx: &App) -> bool {
         self.detail.as_ref().is_some_and(|d| {
@@ -261,7 +419,29 @@ impl RoomAccess {
                                 s.store.save();
                                 cx.notify();
                             });
+                            // Loaded in the call, it says who can be poked;
+                            // if not, what was known of that still holds.
+                            let mut detail = detail;
+                            v.people.loads += 1;
+                            match &detail.people {
+                                Some(_) => {
+                                    let call = v.connected_call(cx);
+                                    if v.people.call != call {
+                                        v.people = People {
+                                            call,
+                                            loads: v.people.loads,
+                                            asks: v.people.asks,
+                                            ..People::default()
+                                        };
+                                    }
+                                    v.people.known = call.is_some();
+                                }
+                                None => {
+                                    detail.people = v.detail.take().and_then(|d| d.people);
+                                }
+                            }
                             v.detail = Some(detail);
+                            v.load_people(cx);
                             if created {
                                 let id = room.id;
                                 crate::home::with_home(cx, move |home, _, cx| {
@@ -343,6 +523,21 @@ impl RoomAccess {
                 self.run(Action::InviteMember, cx);
             }
             "room-refresh" => self.run(Action::Load, cx),
+            // "room-poke", or "room-poke=Max" for whoever's name starts so.
+            poke if poke.starts_with("room-poke") => {
+                let who = poke.strip_prefix("room-poke=").unwrap_or_default();
+                let call = self.call.as_ref().map(|(call, _)| call.clone());
+                let person = self
+                    .pokeable(cx)
+                    .into_iter()
+                    .find(|(person, ..)| person.name.starts_with(who));
+                match (person, call) {
+                    (Some((person, ..)), Some(call)) => {
+                        call.update(cx, |c, cx| c.poke_someone(&person.id, &person.name, cx))
+                    }
+                    _ => tracing::warn!("script: nobody to poke"),
+                }
+            }
             "room-remove" => {
                 if let Some(m) = self
                     .detail
@@ -416,6 +611,7 @@ async fn execute(
         return Ok(Reply {
             detail: Some(Detail {
                 room,
+                people: None,
                 members: vec![],
                 invites: vec![],
             }),
@@ -670,6 +866,67 @@ impl Render for RoomAccess {
                 body = body.child(note(
                     "The room address is for people who already have access.",
                 ));
+            }
+            // In a call here: whoever can join and isn't in it can be poked.
+            let pokeable = self.pokeable(cx);
+            if !pokeable.is_empty() {
+                body = body.child(heading("Not in the call")).child(note(
+                    "A poke reaches someone who is in another call: their Cubie chimes and offers to bring them here.",
+                ));
+            }
+            for (index, (person, away, poked)) in pokeable.into_iter().enumerate() {
+                use crate::call::Poked;
+                let call = self.call.as_ref().map(|(call, _)| call.clone());
+                let (id, name) = (person.id.clone(), person.name.clone());
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(person.name.clone()))
+                                .child(note(match poked {
+                                    Some(Poked::Reached) => {
+                                        "Poked. They can join from the card by their call."
+                                    }
+                                    Some(Poked::NotInACall) => {
+                                        "Not in a call now, so a poke can't reach them yet. Send them the room address."
+                                    }
+                                    _ if away => "Stepped away into another call",
+                                    _ => "Can join this room",
+                                })),
+                        )
+                        .child(
+                            button(
+                                ("poke", index),
+                                match poked {
+                                    None => "Poke",
+                                    Some(Poked::Sending) => "Poking…",
+                                    Some(Poked::Reached) => "Poked",
+                                    Some(Poked::NotInACall) => "Not reached",
+                                },
+                                Some(if poked == Some(Poked::Reached) {
+                                    Icon::Check
+                                } else {
+                                    Icon::BellRing
+                                }),
+                                if poked.is_none() {
+                                    Kind::Primary
+                                } else {
+                                    Kind::Secondary
+                                },
+                                true,
+                            )
+                            .on_click(move |_, _, cx| {
+                                if let Some(call) = &call {
+                                    call.update(cx, |c, cx| c.poke_someone(&id, &name, cx));
+                                }
+                            }),
+                        ),
+                );
             }
             if owner && d.room.kind == RoomKind::Private {
                 body=body.child(heading("Invite someone"))

@@ -25,6 +25,7 @@ macro_rules! icons {
 }
 
 icons! {
+    BellRing => "bell-ring",
     Captions => "captions",
     Check => "check",
     ChevronLeft => "chevron-left",
@@ -57,6 +58,7 @@ icons! {
     Minimize => "minimize-2",
     MonitorOff => "monitor-off",
     MonitorUp => "monitor-up",
+    Moon => "moon",
     PhoneOff => "phone-off",
     Plus => "plus",
     Settings => "settings",

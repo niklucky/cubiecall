@@ -4,7 +4,7 @@
 //! Windows are views onto this model. Which windows exist follows from the
 //! mode and the participants; `sync_windows` opens and closes them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -177,12 +177,16 @@ pub struct Member {
     pub last_active: Option<Instant>,
     /// Their Mac could transcribe the call, with this model.
     pub can_transcribe: Option<&'static ModelInfo>,
+    /// They stepped away into another call, without leaving this one.
+    pub away: bool,
 }
 
 impl Member {
-    /// Speaking now, or active within `quiet`, and not muted.
+    /// Speaking now, or active within `quiet`, and not muted or away.
     pub fn is_active(&self, quiet: Duration) -> bool {
-        !self.mic_muted && (self.speaking || self.last_active.is_some_and(|t| t.elapsed() <= quiet))
+        !self.mic_muted
+            && !self.away
+            && (self.speaking || self.last_active.is_some_and(|t| t.elapsed() <= quiet))
     }
 }
 
@@ -232,6 +236,62 @@ pub enum PromptKind {
     /// Their Mac transcribed and they left: carry on with yours?
     TakeOver,
 }
+
+/// Someone wants you in another call: the server passed it on to this one.
+/// By the pill (or in the call window's title bar) until you answer, its
+/// call ends, or [`POKE_LIFETIME`] is up.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Poke {
+    /// The room to join.
+    pub room: String,
+    pub room_name: String,
+    /// Who asks, by name.
+    pub from: String,
+    /// It's the call you stepped away from: joining takes you back.
+    pub back: bool,
+    /// When it was sent, by the server's clock (unix ms): the same poke
+    /// comes once per call you're in, and "over" takes back the ones before it.
+    pub at: u64,
+}
+
+/// "Anna wants you in Family", or back in it.
+pub fn poke_question(poke: &Poke) -> String {
+    let who = first_name(&poke.from);
+    if poke.back {
+        format!("{who} wants you back in {}", poke.room_name)
+    } else {
+        format!("{who} wants you in {}", poke.room_name)
+    }
+}
+
+/// What saying yes to a poke is called.
+pub fn poke_yes(poke: &Poke) -> &'static str {
+    if poke.back { "Go back" } else { "Join" }
+}
+
+/// What became of a poke you sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Poked {
+    /// On its way to the server.
+    Sending,
+    /// They're in another call, and have been told.
+    Reached,
+    /// They aren't in any call: nothing can reach them there yet.
+    NotInACall,
+}
+
+/// How long "Poked" stays on a button before they can be poked again: the
+/// server takes one poke per person every ten seconds.
+const POKED_FOR: Duration = Duration::from_secs(12);
+
+/// Who a call identity belongs to: the server names each connection
+/// "<account>:<connection>".
+pub fn principal_of(identity: &str) -> &str {
+    identity.split_once(':').map_or(identity, |(p, _)| p)
+}
+
+/// How long a poke stays if nothing takes it away.
+const POKE_LIFETIME: Duration = Duration::from_millis(cubie_core::protocol::POKE_LIFETIME_MS);
 
 /// Getting ready to transcribe on this Mac.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -351,6 +411,22 @@ pub struct Call {
     pub transcript_open: bool,
     /// Asked to transcribe, or to take over: waits for your answer.
     pub prompt: Option<Prompt>,
+    /// Someone wants you in another call: waits for your answer.
+    pub poke: Option<Poke>,
+    /// The people you poked (by account), and what became of it.
+    pub poked: HashMap<String, Poked>,
+    /// You stepped away into another call: this one waits, with no window,
+    /// nothing of it heard or seen, and everyone in it told you're away.
+    pub away: bool,
+    /// The shares that were on as you stepped away: back, they're shown
+    /// again without the timeline saying they started.
+    shared_before_away: HashSet<TrackKey>,
+    /// How you come back: unmuted, and with your camera on.
+    back_unmuted: bool,
+    back_with_camera: bool,
+    /// The call you stepped away from to be in this one (its room's name):
+    /// leaving this one takes you back there.
+    pub waiting: Option<String>,
     /// The next start takes over from the Mac that asked.
     handover: Option<Handover>,
     /// Left while your Mac transcribed: the call goes into history once its
@@ -429,7 +505,7 @@ impl Call {
                 cx.background_executor().timer(wait).await;
                 let next = this.update(cx, |call, cx| {
                     let on = Shell::global(cx).read(cx).store.call.hold_to_talk;
-                    let watching = on && call.status == Status::Connected;
+                    let watching = on && call.status == Status::Connected && !call.away;
                     if watching || call.key_held {
                         let down = watching && crate::platform::key_down(crate::platform::HOLD_KEY);
                         let since_press = crate::platform::since_press();
@@ -490,6 +566,7 @@ impl Call {
             mic_muted: true,
             last_active: None,
             can_transcribe: None,
+            away: false,
         });
 
         let mut call = Self {
@@ -524,6 +601,13 @@ impl Call {
             transcript,
             transcript_open: false,
             prompt: None,
+            poke: None,
+            poked: HashMap::new(),
+            away: false,
+            shared_before_away: HashSet::new(),
+            back_unmuted: false,
+            back_with_camera: false,
+            waiting: None,
             handover: None,
             ending: None,
             flash: None,
@@ -1159,7 +1243,10 @@ impl Call {
 
     /// Stop your recording; only you can.
     pub fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        if self.recording.as_ref().is_some_and(Recording::is_mine) {
+        // One that's still starting never starts, and the engine says
+        // nothing more about it.
+        let starting = std::mem::take(&mut self.record_starting);
+        if starting || self.recording.as_ref().is_some_and(Recording::is_mine) {
             self.engine.stop_recording();
             cx.notify();
         }
@@ -1167,13 +1254,17 @@ impl Call {
 
     /// Nobody transcribes yet, so your Mac could.
     pub fn can_transcribe(&self) -> bool {
-        self.transcription.is_none() && self.preparing.is_none() && self.status == Status::Connected
+        self.transcription.is_none()
+            && self.preparing.is_none()
+            && self.status == Status::Connected
+            && !self.away
     }
 
     /// Tell everyone whether this Mac could transcribe: its model is here.
     fn advertise(&self, cx: &mut Context<Self>) {
         let model = Shell::global(cx).read(cx).store.transcription.model();
-        let ready = Models::global(cx).read(cx).is_ready(model);
+        // Away, this Mac hears nothing of the call to transcribe.
+        let ready = !self.away && Models::global(cx).read(cx).is_ready(model);
         self.engine.set_can_transcribe(ready.then_some(model));
     }
 
@@ -1262,6 +1353,7 @@ impl Call {
         let taking_over = self.handover.is_some()
             && self.preparing.is_none()
             && self.status == Status::Connected
+            && !self.away
             && self.transcription.as_ref().is_some_and(|t| !t.mine);
         if !self.can_transcribe() && !taking_over {
             return;
@@ -1325,6 +1417,278 @@ impl Call {
             (None, Some(Preparing::Loading)) => "Starting…".into(),
             (None, None) => "Stopped".into(),
         }
+    }
+
+    // ---- pokes, and stepping away ----------------------------------------
+
+    /// Poke `principal` (an account with access to this room, called
+    /// `name`), who isn't here: wherever they are in a call, their app says
+    /// you want them in this one. What became of it shows here.
+    pub fn poke_someone(&mut self, principal: &str, name: &str, cx: &mut Context<Self>) {
+        if self.status != Status::Connected || self.away || self.poked.contains_key(principal) {
+            return;
+        }
+        self.poked.insert(principal.to_owned(), Poked::Sending);
+        cx.notify();
+        let args = self.args.clone();
+        let path = format!("/rooms/{}/poke", self.room.id);
+        let (principal, first) = (principal.to_owned(), first_name(name).to_owned());
+        cx.spawn(async move |this, cx| {
+            let result = crate::auth::request(
+                &args.server,
+                args.session.as_deref(),
+                &path,
+                Some(serde_json::json!({"principal":principal})),
+                "POST",
+            )
+            .await;
+            let kept = this.update(cx, |call, cx| {
+                let (state, text, error) = match &result {
+                    Ok(v) if v["reached"] == true => {
+                        (Some(Poked::Reached), format!("{first} is poked"), false)
+                    }
+                    Ok(v) if v["here"] == true => {
+                        (None, format!("{first} is in the call already"), false)
+                    }
+                    Ok(_) => (
+                        Some(Poked::NotInACall),
+                        format!("Can't reach {first}: not in a call"),
+                        false,
+                    ),
+                    Err(e) => (None, format!("Couldn't poke {first}: {e}"), true),
+                };
+                tracing::info!(%principal, ?state, "poke: {text}");
+                match state {
+                    Some(state) => call.poked.insert(principal.clone(), state),
+                    None => call.poked.remove(&principal),
+                };
+                call.flash(
+                    Notice {
+                        text,
+                        error,
+                        action: None,
+                    },
+                    cx,
+                );
+                state.is_some()
+            });
+            if !matches!(kept, Ok(true)) {
+                return;
+            }
+            cx.background_executor().timer(POKED_FOR).await;
+            let _ = this.update(cx, |call, cx| {
+                call.poked.remove(&principal);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Someone wants you in another call: say so, with a chime, until you
+    /// answer. The same poke again (it came by the call on hold too)
+    /// changes nothing; pressed again, it chimes again.
+    pub fn show_poke(&mut self, poke: Poke, cx: &mut Context<Self>) {
+        // Shown already, or this call is over and has nowhere to show it.
+        if self.poke.as_ref() == Some(&poke) || self.status == Status::Ended {
+            return;
+        }
+        // Older than the one on show: it arrived late, and changes nothing.
+        if self.poke.as_ref().is_some_and(|shown| poke.at < shown.at) {
+            return;
+        }
+        tracing::info!(room = %poke.room, from = %poke.from, "poked");
+        crate::platform::chime();
+        let shown = poke.clone();
+        self.poke = Some(poke);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(POKE_LIFETIME).await;
+            let _ = this.update(cx, |call, cx| {
+                if call.poke.take_if(|p| *p == shown).is_some() {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The call in `room` is over: a poke into it has nothing to join.
+    pub fn poke_over(&mut self, room: &str, at: u64, cx: &mut Context<Self>) {
+        // One sent since is for a call that's on again.
+        if self
+            .poke
+            .take_if(|p| p.room == room && p.at <= at)
+            .is_some()
+        {
+            tracing::info!(room, "the call you were poked into is over");
+            cx.notify();
+        }
+    }
+
+    /// Yes to the poke: step into that call. This one waits if there's
+    /// anyone in it, and everyone here sees you're away.
+    pub fn accept_poke(&mut self, cx: &mut Context<Self>) {
+        let Some(poke) = self.poke.take() else {
+            return;
+        };
+        cx.notify();
+        let room = RoomRef {
+            id: poke.room,
+            name: poke.room_name,
+            one_time: false,
+        };
+        // Deferred: the shell reads and changes this call.
+        cx.defer(move |cx| Shell::global(cx).update(cx, |s, cx| s.switch_to(room, cx)));
+    }
+
+    pub fn decline_poke(&mut self, cx: &mut Context<Self>) {
+        if self.poke.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    /// There's a call to come back to: you're in it, with someone else.
+    pub fn can_wait(&self) -> bool {
+        self.status == Status::Connected && !self.away && !self.others.is_empty()
+    }
+
+    /// Step away into another call without leaving this one. Your
+    /// microphone, camera and share stop here, your recording and your
+    /// Mac's transcript too (it hears nothing more to keep), the call's
+    /// windows close, and everyone sees you're away. [`Call::come_back`]
+    /// undoes it.
+    pub fn step_away(&mut self, cx: &mut Context<Self>) {
+        if !self.can_wait() {
+            return;
+        }
+        tracing::info!(room = %self.room.id, "stepping away");
+        self.away = true;
+        self.shared_before_away = self
+            .screens
+            .iter()
+            .map(|s| s.read(cx).key.clone())
+            .collect();
+        self.back_unmuted = self.mic_on && !self.held;
+        self.back_with_camera = self.camera != Camera::Off;
+        self.held = false;
+        self.key_held = false;
+        self.hold_key.spoil();
+        self.nudged = None;
+        self.poke = None;
+        self.engine.set_mic_enabled(false);
+        if self.camera != Camera::Off {
+            self.engine.stop_camera();
+            self.camera = Camera::Off;
+            self.me.update(cx, |me, cx| {
+                me.video = None;
+                cx.notify();
+            });
+        }
+        // One that's still starting too: it has its preview already.
+        self.engine.stop_screen_share();
+        self.drop_preview(cx);
+        #[cfg(target_os = "macos")]
+        if let Some(picker) = self.picker.take() {
+            close(&picker, cx);
+        }
+        self.stop_recording(cx);
+        // Yours stops for everyone; one still getting ready never starts
+        // (a download goes on, for next time).
+        if self.transcription.as_ref().is_some_and(|t| t.mine)
+            || self.preparing == Some(Preparing::Loading)
+        {
+            self.engine.stop_transcribing();
+        }
+        self.preparing
+            .take_if(|p| matches!(p, Preparing::Download(_)));
+        self.transcribe_on_connect = false;
+        self.handover = None;
+        self.decline_prompt(cx);
+        // Away, this Mac hears nothing of the call to transcribe.
+        self.engine.set_can_transcribe(None);
+        self.engine.set_away(true);
+        let me = self.me.read(cx).name.clone();
+        self.log(me, Happened::SteppedAway, cx);
+        cx.notify();
+        schedule_sync(&cx.entity(), cx);
+    }
+
+    /// The call you stepped away from has nobody else in it: leave it, in
+    /// a moment, if that's still so. And not while the connection is being
+    /// made anew, when everyone seems to go and is back once it's up. A
+    /// connection that doesn't come back ends the call by itself.
+    fn leave_if_alone(&mut self, cx: &mut Context<Self>) {
+        if !self.away || !self.others.is_empty() || self.status == Status::Ended {
+            return;
+        }
+        // Not at once: as a connection starts anew, the room empties a
+        // moment before it says it's reconnecting.
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let again = this.update(cx, |call, cx| {
+                    let alone = call.away && call.others.is_empty() && call.status != Status::Ended;
+                    if alone && !call.engine.reconnecting() {
+                        call.leave(cx);
+                    }
+                    alone && call.status != Status::Ended
+                });
+                if !again.unwrap_or(false) {
+                    return;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Back in the call you stepped away from, as you were: its windows
+    /// open, everyone is heard and seen again, your microphone and camera
+    /// come back.
+    pub fn come_back(&mut self, cx: &mut Context<Self>) {
+        if !self.away || self.status == Status::Ended {
+            return;
+        }
+        tracing::info!(room = %self.room.id, "back in the call");
+        self.away = false;
+        self.engine.set_away(false);
+        self.engine
+            .set_mic_enabled(std::mem::take(&mut self.back_unmuted));
+        if std::mem::take(&mut self.back_with_camera) {
+            self.toggle_camera(cx);
+        }
+        // Deferred: it reads the shell, which may be what brought you back.
+        let call = cx.entity();
+        cx.defer(move |cx| call.update(cx, |c, cx| c.advertise(cx)));
+        let me = self.me.read(cx).name.clone();
+        self.log(me, Happened::CameBack, cx);
+        self.flash(
+            Notice {
+                text: format!("Back in {}", self.room.name),
+                error: false,
+                action: None,
+            },
+            cx,
+        );
+        schedule_sync(&cx.entity(), cx);
+    }
+
+    /// The call that waited for you ended while you were here.
+    pub fn waiting_ended(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.status != Status::Ended {
+            self.flash(
+                Notice {
+                    text: format!("The call in {name} ended"),
+                    error: false,
+                    action: None,
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Leave the call that waits for you, and stay in this one.
+    pub fn leave_waiting(&self, cx: &mut Context<Self>) {
+        cx.defer(|cx| Shell::global(cx).update(cx, |s, cx| s.leave_waiting(cx)));
     }
 
     /// Resolves once the server knows you left (see [`Call::leave`]).
@@ -1545,10 +1909,23 @@ impl Call {
                     self.toggle_camera(cx);
                 }
             }
+            // Away, there's nobody at this call to tell, and joining again
+            // would bring its sound into the call you're in: it's left.
+            Event::Disconnected { reason, .. } if self.away => {
+                tracing::warn!(reason, "the call you stepped away from is gone");
+                self.leave(cx);
+                return;
+            }
             Event::Disconnected { reason, lost } => {
                 if lost && self.status == Status::Connected {
                     self.rejoin(&reason, cx);
                     windows_changed = true;
+                } else if self.status != Status::Ended && self.waiting.is_some() {
+                    // Gone for good (the room was closed, say), and a call
+                    // waits for you: back to it, not stuck here until Leave.
+                    tracing::warn!(reason, "the call is gone: back to the one on hold");
+                    self.leave(cx);
+                    return;
                 } else if self.status != Status::Ended {
                     self.fail(format!("disconnected: {reason}"), cx);
                 }
@@ -1573,6 +1950,7 @@ impl Call {
                         mic_muted: false,
                         last_active: Some(Instant::now()),
                         can_transcribe: None,
+                        away: false,
                     });
                     self.others.push(member);
                     windows_changed = true;
@@ -1607,7 +1985,10 @@ impl Call {
                     // Whoever's Mac can carry on is asked; the first to
                     // start wins.
                     let model = Shell::global(cx).read(cx).store.transcription.model();
-                    if Models::global(cx).read(cx).is_ready(model) && self.preparing.is_none() {
+                    if Models::global(cx).read(cx).is_ready(model)
+                        && self.preparing.is_none()
+                        && !self.away
+                    {
                         self.prompt = Some(Prompt {
                             identity: t.identity.clone(),
                             name: t.name.clone(),
@@ -1639,6 +2020,12 @@ impl Call {
                 self.screens
                     .retain(|s| s.read(cx).key.participant != identity);
                 windows_changed = before != self.others.len() + self.screens.len();
+                // Everyone left the call you stepped away from: there's
+                // nothing to come back to.
+                if self.away && self.others.is_empty() {
+                    self.leave_if_alone(cx);
+                    return;
+                }
             }
             Event::VideoTrackAdded { key, kind, track } => match kind {
                 VideoKind::Camera => {
@@ -1658,7 +2045,11 @@ impl Call {
                         .member(&key.participant, cx)
                         .map(|m| m.read(cx).name.clone())
                         .unwrap_or_else(|| key.participant.clone());
-                    self.log(owner.clone(), Happened::StartedSharing, cx);
+                    // Back from away, a share that was on before you went
+                    // didn't start now.
+                    if !self.shared_before_away.remove(&key) {
+                        self.log(owner.clone(), Happened::StartedSharing, cx);
+                    }
                     let engine = &self.engine;
                     let screen = cx.new(|cx| {
                         let (mut video, sink) = Video::new(
@@ -1675,7 +2066,10 @@ impl Call {
                 }
             },
             Event::VideoTrackRemoved { key } => {
-                if let Some(screen) = self.screens.iter().find(|s| s.read(cx).key == key) {
+                // Away, it's you who stopped watching, not they who stopped.
+                if !self.away
+                    && let Some(screen) = self.screens.iter().find(|s| s.read(cx).key == key)
+                {
                     let owner = screen.read(cx).owner.clone();
                     self.log(owner, Happened::StoppedSharing, cx);
                 }
@@ -2002,8 +2396,11 @@ impl Call {
                     .map(|m| m.read(cx).name.clone())
                     .unwrap_or_else(|| from.clone());
                 let accept_asks = Shell::global(cx).read(cx).store.transcription.accept_asks;
+                // Away, this Mac hears nothing of the call to transcribe.
                 let free = self.can_transcribe()
-                    || (handover && self.transcription.as_ref().is_some_and(|t| !t.mine));
+                    || (handover
+                        && !self.away
+                        && self.transcription.as_ref().is_some_and(|t| !t.mine));
                 if !free {
                     self.engine.answer_transcript_ask(&from, false);
                 } else {
@@ -2105,6 +2502,57 @@ impl Call {
                     }
                 }
             }
+            Event::ParticipantAway { identity, away } => {
+                if let Some(member) = self.member(&identity, cx) {
+                    let changed = member.update(cx, |m, cx| {
+                        let changed = m.away != away;
+                        m.away = away;
+                        m.speaking &= !away;
+                        if !away {
+                            m.last_active = Some(Instant::now());
+                        }
+                        cx.notify();
+                        changed
+                    });
+                    if changed {
+                        let name = member.read(cx).name.clone();
+                        let first = first_name(&name).to_owned();
+                        let (what, text) = if away {
+                            (Happened::SteppedAway, format!("{first} stepped away"))
+                        } else {
+                            (Happened::CameBack, format!("{first} is back"))
+                        };
+                        self.log(name, what, cx);
+                        self.flash(
+                            Notice {
+                                text,
+                                error: false,
+                                action: None,
+                            },
+                            cx,
+                        );
+                    }
+                }
+            }
+            // Pokes are the app's, not this call's: which call shows one
+            // (the one you're in) is the shell's to say.
+            Event::Poked {
+                room,
+                room_name,
+                from,
+                at,
+            } => {
+                cx.defer(move |cx| {
+                    Shell::global(cx).update(cx, |s, cx| s.poked(room, room_name, from, at, cx))
+                });
+                return;
+            }
+            Event::PokeOver { room, at } => {
+                cx.defer(move |cx| {
+                    Shell::global(cx).update(cx, |s, cx| s.poke_over(&room, at, cx))
+                });
+                return;
+            }
             // The network may still be waking up.
             Event::ConnectFailed { message, retry } => {
                 if retry && self.rejoin.is_some() && self.status == Status::Joining {
@@ -2188,7 +2636,8 @@ fn sync_windows(call: &Entity<Call>, cx: &mut App) {
     });
     let (minimal, regular, transcript, screens, fullscreen, shares, mut screen_frames, mut windows) = {
         let c = call.read(cx);
-        let live = c.status != Status::Ended;
+        // A call you stepped away from has no windows until you're back.
+        let live = c.status != Status::Ended && !c.away;
         let minimal = live && c.mode == Mode::Minimal;
         let regular = live && c.mode == Mode::Regular;
         // In the call window, the transcript is in the side panel.
@@ -2365,6 +2814,35 @@ fn visible_area(cx: &App) -> Bounds<Pixels> {
     cx.primary_display()
         .map(|d| d.visible_bounds())
         .unwrap_or_else(|| Bounds::new(point(px(0.0), px(0.0)), size(px(1440.0), px(900.0))))
+}
+
+#[cfg(test)]
+mod poke_tests {
+    use super::*;
+
+    #[test]
+    fn a_connection_belongs_to_its_account() {
+        assert_eq!(principal_of("272a1fc7:b4dd1125"), "272a1fc7");
+        // An identity from before connections had their own.
+        assert_eq!(principal_of("272a1fc7"), "272a1fc7");
+    }
+
+    #[test]
+    fn a_poke_asks_by_first_name_and_says_where() {
+        let mut poke = Poke {
+            room: "family".into(),
+            room_name: "Family".into(),
+            from: "Anna Admin".into(),
+            back: false,
+            at: 0,
+        };
+        assert_eq!(poke_question(&poke), "Anna wants you in Family");
+        assert_eq!(poke_yes(&poke), "Join");
+        // The call you stepped away from.
+        poke.back = true;
+        assert_eq!(poke_question(&poke), "Anna wants you back in Family");
+        assert_eq!(poke_yes(&poke), "Go back");
+    }
 }
 
 #[cfg(test)]

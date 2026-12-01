@@ -170,6 +170,8 @@ enum Drawer {
     Transcript,
     /// A question until you answer it: transcribe on this Mac?
     Prompt,
+    /// Someone wants you in another call: join it, or not now.
+    Poke,
     /// "Joining…", a permission prompt or an error.
     Notice,
 }
@@ -253,6 +255,8 @@ struct Plan {
     captions: bool,
     /// Record and Transcribe in the menu, while the call has neither.
     menu_extras: usize,
+    /// A call waits for you: the menu has a way to leave it.
+    menu_waiting: bool,
     /// The notice has a button (Show in Finder, Settings).
     notice_button: bool,
 }
@@ -277,6 +281,7 @@ struct Sig {
     name: String,
     speaking: bool,
     muted: bool,
+    away: bool,
     video: bool,
     /// The shape of what they share, in hundredths.
     screen: Option<i32>,
@@ -288,6 +293,7 @@ impl Sig {
             name: m.name.clone(),
             speaking: m.speaking,
             muted: m.mic_muted,
+            away: m.away,
             video: m.video.is_some(),
             screen: m
                 .screen
@@ -355,6 +361,8 @@ pub struct Capsule {
     ghost_want: Option<Rect>,
     ghost_at: Option<Rect>,
     hover_task: Option<Task<()>>,
+    /// The poke the pill last came out of its edge for.
+    poke_seen: Option<crate::call::Poke>,
     /// Closes the open card once the cursor has left, or a click lands
     /// elsewhere.
     cursor_task: Option<Task<()>>,
@@ -379,7 +387,16 @@ impl Capsule {
         platform::make_shape(window, platform::Mask::Rounded(0.0), cx);
         let transcript = call.read(cx).transcript.clone();
         let subscriptions = vec![
-            cx.observe(&call, |this, _, cx| {
+            cx.observe(&call, |this, call, cx| {
+                // A poke is to be seen: tucked away, the call comes back
+                // for it, once (tuck it again and it stays).
+                let poke = call.read(cx).poke.clone();
+                if poke != this.poke_seen {
+                    this.poke_seen = poke;
+                    if this.poke_seen.is_some() {
+                        this.untuck(cx);
+                    }
+                }
                 this.watch(cx);
                 cx.notify();
             }),
@@ -443,6 +460,7 @@ impl Capsule {
             ghost_want: None,
             ghost_at: None,
             hover_task: None,
+            poke_seen: None,
             cursor_task: None,
             drag_task: None,
             hold_task: None,
@@ -664,6 +682,7 @@ impl Capsule {
             // The same items `menu` shows: Record only where recording is.
             menu_extras: usize::from(crate::call::RECORDS_HERE && call.recording.is_none())
                 + usize::from(call.can_transcribe()),
+            menu_waiting: call.waiting.is_some(),
             notice_button: call.notice().is_some_and(|n| n.action.is_some()),
         }
     }
@@ -677,6 +696,7 @@ impl Capsule {
         let c = self.call.read(cx);
         self.open
             .clone()
+            .or_else(|| c.poke.is_some().then_some(Drawer::Poke))
             .or_else(|| c.prompt.is_some().then_some(Drawer::Prompt))
             .or_else(|| c.notice().is_some().then_some(Drawer::Notice))
     }
@@ -1757,6 +1777,7 @@ impl Capsule {
             "transcribe-choice" => Some(Drawer::TranscribeChoice),
             "transcript" => Some(Drawer::Transcript),
             "prompt" => Some(Drawer::Prompt),
+            "poke" => Some(Drawer::Poke),
             "none" => None,
             _ => Some(Drawer::Menu),
         };
@@ -1984,10 +2005,15 @@ fn card_height(drawer: &Drawer, plan: &Plan) -> f32 {
     2.0 + match drawer {
         Drawer::Menu => {
             let rule = if plan.menu_extras > 0 { 9.0 } else { 0.0 };
-            12.0 + MENU_HEAD + (4 + plan.menu_extras) as f32 * MENU_ITEM + rule
+            let waiting = if plan.menu_waiting {
+                9.0 + MENU_ITEM
+            } else {
+                0.0
+            };
+            12.0 + MENU_HEAD + (4 + plan.menu_extras) as f32 * MENU_ITEM + rule + waiting
         }
         Drawer::Recording | Drawer::Transcript => BUTTON_LINE_H,
-        Drawer::RecordChoice | Drawer::TranscribeChoice | Drawer::Prompt => CHOICE_H,
+        Drawer::RecordChoice | Drawer::TranscribeChoice | Drawer::Prompt | Drawer::Poke => CHOICE_H,
         Drawer::Notice if plan.notice_button => BUTTON_LINE_H,
         Drawer::Name(_) | Drawer::Notice => LINE_H,
         Drawer::People => {
@@ -2023,6 +2049,9 @@ fn tail(text: &str, width: f32) -> String {
 fn status(m: &Member, sharing: bool) -> String {
     if m.is_local {
         return if m.mic_muted { "muted" } else { "unmuted" }.into();
+    }
+    if m.away {
+        return "away, in another call".into();
     }
     if sharing {
         return "sharing their screen".into();
@@ -2393,9 +2422,11 @@ impl Capsule {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let m = member.read(cx);
-        let speaking = m.speaking && !m.mic_muted;
+        let away = m.away;
+        let speaking = m.speaking && !m.mic_muted && !away;
         let sharing = !m.is_local && plan.sharers.contains(&m.identity);
-        let muted = m.mic_muted;
+        // Away says more than muted, and has the badge's place.
+        let muted = m.mic_muted && !away;
         let identity = m.identity.clone();
         let name = m.name.clone();
         let switch = m.is_local || m.video.is_some();
@@ -2447,11 +2478,12 @@ impl Capsule {
                         }
                     }))
             })
-            .child(avatar(&name, FACE))
+            .child(avatar(&name, FACE).when(away, |el| el.opacity(AWAY_DIM)))
             .when(speaking, |el| {
                 el.child(ring(FACE / 2.0, RING, rgb(SPEAKING)))
             })
             .when(muted, |el| el.child(mute_badge()))
+            .when(away, |el| el.child(away_badge()))
             .when(unseen, |el| {
                 el.child(
                     div()
@@ -2553,7 +2585,8 @@ impl Capsule {
                             .rounded_full()
                             .bg(rgb(EDGE))
                             .child(avatar(&front.name, FACE).opacity(0.7))
-                            .when(front.mic_muted, |el| el.child(mute_badge())),
+                            .when(front.mic_muted && !front.away, |el| el.child(mute_badge()))
+                            .when(front.away, |el| el.child(away_badge())),
                     ),
             )
             .when(n > 1, |el| {
@@ -2669,6 +2702,7 @@ impl Capsule {
             Drawer::TranscribeChoice => self.transcribe_choice(cx).into_any_element(),
             Drawer::Transcript => self.transcript_line(cx),
             Drawer::Prompt => self.prompt_view(cx).into_any_element(),
+            Drawer::Poke => self.poke_view(cx).into_any_element(),
             Drawer::Notice => self.notice_line(cx),
         };
         // The menu and the people have a width; the rest is as wide as its
@@ -2678,7 +2712,8 @@ impl Capsule {
             | Drawer::People
             | Drawer::RecordChoice
             | Drawer::TranscribeChoice
-            | Drawer::Prompt => CARD_RADIUS,
+            | Drawer::Prompt
+            | Drawer::Poke => CARD_RADIUS,
             _ => height / 2.0,
         };
         let centred = lying && matches!(drawer, Drawer::Name(_));
@@ -2753,8 +2788,13 @@ impl Capsule {
                         div()
                             .relative()
                             .size(px(34.0))
-                            .child(avatar(&m.name, 34.0).when(unseen, |el| el.opacity(0.5)))
-                            .when(m.mic_muted, |el| el.child(mute_badge())),
+                            .child(
+                                avatar(&m.name, 34.0)
+                                    .when(unseen, |el| el.opacity(0.5))
+                                    .when(m.away, |el| el.opacity(AWAY_DIM)),
+                            )
+                            .when(m.mic_muted && !m.away, |el| el.child(mute_badge()))
+                            .when(m.away, |el| el.child(away_badge())),
                     )
                     .child(
                         div()
@@ -2953,9 +2993,10 @@ impl Capsule {
             c.room.name.clone()
         };
         let time = c.elapsed().map(clock).unwrap_or_default();
+        let waiting = c.waiting.clone();
         let item = |id: &'static str,
                     glyph: Icon,
-                    label: &'static str,
+                    label: gpui::SharedString,
                     state: Option<&'static str>,
                     more: bool,
                     action: Action| {
@@ -3023,7 +3064,7 @@ impl Capsule {
                 } else {
                     Icon::Video
                 },
-                "Camera",
+                "Camera".into(),
                 Some(if camera_off { "Off" } else { "On" }),
                 false,
                 Box::new(|this, window, cx| {
@@ -3034,7 +3075,7 @@ impl Capsule {
             .child(item(
                 "invite",
                 Icon::UserPlus,
-                "Invite",
+                "Invite".into(),
                 None,
                 false,
                 Box::new(|this, window, cx| {
@@ -3045,7 +3086,7 @@ impl Capsule {
             .child(item(
                 "window",
                 Icon::Maximize,
-                "Call window",
+                "Call window".into(),
                 None,
                 false,
                 Box::new(|this, window, cx| {
@@ -3056,7 +3097,7 @@ impl Capsule {
             .child(item(
                 "home",
                 Icon::House,
-                "Home",
+                "Home".into(),
                 None,
                 false,
                 Box::new(|this, window, cx| {
@@ -3072,7 +3113,7 @@ impl Capsule {
                 el.child(item(
                     "record",
                     Icon::CircleDot,
-                    "Record",
+                    "Record".into(),
                     None,
                     true,
                     Box::new(|this, window, cx| {
@@ -3085,13 +3126,29 @@ impl Capsule {
                 el.child(item(
                     "transcribe",
                     Icon::Captions,
-                    "Transcribe",
+                    "Transcribe".into(),
                     None,
                     true,
                     Box::new(|this, window, cx| {
                         this.set_open(Some(Drawer::TranscribeChoice), window, cx)
                     }),
                 ))
+            })
+            // The call you stepped away from: leaving this one takes you
+            // back to it, and this leaves it instead.
+            .when_some(waiting, |el, name| {
+                el.child(div().h(px(1.0)).my(px(4.0)).mx(px(10.0)).bg(white(0.07)))
+                    .child(item(
+                        "leave-waiting",
+                        Icon::PhoneDown,
+                        format!("Leave {name}").into(),
+                        Some("On hold"),
+                        false,
+                        Box::new(|this, window, cx| {
+                            this.set_open(None, window, cx);
+                            this.call.update(cx, |c, cx| c.leave_waiting(cx));
+                        }),
+                    ))
             })
     }
 
@@ -3258,6 +3315,53 @@ impl Capsule {
             )
     }
 
+    /// "Anna wants you in Family" [Join] [Not now].
+    fn poke_view(&self, cx: &mut Context<Self>) -> Div {
+        let Some(poke) = self.call.read(cx).poke.clone() else {
+            return div();
+        };
+        div()
+            .px(px(12.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .h(px(18.0))
+                    .max_w_full()
+                    .truncate()
+                    .text_size(px(12.0))
+                    .text_color(rgb(TEXT))
+                    .child(crate::call::poke_question(&poke)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.0))
+                    .child(
+                        button(
+                            "poke-yes",
+                            crate::call::poke_yes(&poke),
+                            Some(Icon::BellRing),
+                            Kind::Primary,
+                            true,
+                        )
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.call.update(cx, |c, cx| c.accept_poke(cx))
+                        })),
+                    )
+                    .child(
+                        button("poke-no", "Not now", None, Kind::Secondary, true)
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.call.update(cx, |c, cx| c.decline_poke(cx))
+                            })),
+                    ),
+            )
+    }
+
     /// "● Transcribing on your Mac · Parakeet v3 [Stop]", someone else's, or
     /// the download on its way.
     fn transcript_line(&self, cx: &App) -> AnyElement {
@@ -3401,6 +3505,24 @@ impl Capsule {
                     )),
             )
     }
+}
+
+/// How faint the face of someone away is.
+const AWAY_DIM: f32 = 0.4;
+
+/// On the face of someone who stepped away into another call.
+fn away_badge() -> Div {
+    div()
+        .absolute()
+        .right(px(-2.0))
+        .bottom(px(-2.0))
+        .size(px(14.0))
+        .rounded_full()
+        .bg(rgb(0x4a4f5c))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(icon(Icon::Moon, 8.0, rgb(0xffffff)))
 }
 
 fn mute_badge() -> Div {

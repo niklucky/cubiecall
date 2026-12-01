@@ -246,6 +246,14 @@ pub fn soft_beep() {
     }
 }
 
+/// A chime that's meant to be heard: someone wants you in another call.
+pub fn chime() {
+    if let Some(sound) = NSSound::soundNamed(&NSString::from_str("Glass")) {
+        sound.setVolume(0.6);
+        sound.play();
+    }
+}
+
 struct MenuIvars {
     picked: async_channel::Sender<usize>,
 }

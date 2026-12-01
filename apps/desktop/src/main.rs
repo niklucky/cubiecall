@@ -241,6 +241,17 @@ pub struct Shell {
     pub args: Args,
     pub store: Store,
     call: Option<(Entity<Call>, Subscription)>,
+    /// The call you stepped away from to be in `call`: it waits, with
+    /// everyone in it told you're away, and leaving `call` takes you back.
+    /// One at most.
+    waiting: Option<(Entity<Call>, Subscription)>,
+    /// Calls you left for another, until they're in history (a transcript's
+    /// last words may still be on the way).
+    leaving: Vec<(Entity<Call>, Subscription)>,
+    /// Per room, up to when (the server's clock, unix ms) the pokes into
+    /// its call were said to be over: one from before that, arriving late,
+    /// isn't shown.
+    pokes_over: std::collections::HashMap<String, u64>,
     home: Option<WindowHandle<Home>>,
     home_pending: bool,
     /// Signed in with an account that has no name yet: Home waits for
@@ -413,10 +424,11 @@ impl Shell {
             return;
         }
         let call = Call::start(room, &self.args, cx);
-        let subscription = cx.subscribe(&call, |shell, _, ended: &Ended, cx| {
-            shell.call_ended(ended.clone(), cx)
+        let subscription = cx.subscribe(&call, |shell, call, ended: &Ended, cx| {
+            shell.call_ended(&call, ended.clone(), cx)
         });
         self.call = Some((call, subscription));
+        self.name_waiting(cx);
         #[cfg(target_os = "macos")]
         menus::set(true);
         // The call's windows open first (deferred), then home goes away.
@@ -428,12 +440,43 @@ impl Shell {
         cx.notify();
     }
 
-    fn call_ended(&mut self, ended: Ended, cx: &mut Context<Self>) {
+    fn call_ended(&mut self, call: &Entity<Call>, ended: Ended, cx: &mut Context<Self>) {
         self.store.record(&ended);
         self.store.save();
+        let is = |slot: &Option<(Entity<Call>, Subscription)>| {
+            slot.as_ref().is_some_and(|(c, _)| c == call)
+        };
         // Keep the model alive until its windows have closed.
+        if !is(&self.call) {
+            let ended = if is(&self.waiting) {
+                // The call you stepped away from ended without you: the
+                // one you're in says so.
+                let name = ended.room.name.clone();
+                if let Some(current) = self.call() {
+                    current.update(cx, |c, cx| c.waiting_ended(&name, cx));
+                }
+                self.waiting.take()
+            } else {
+                let at = self.leaving.iter().position(|(c, _)| c == call);
+                at.map(|at| self.leaving.swap_remove(at))
+            };
+            cx.defer(move |_| drop(ended));
+            self.name_waiting(cx);
+            // Its history is new; Home shows what it showed.
+            cx.notify();
+            return;
+        }
         let call = self.call.take();
         cx.defer(move |_| drop(call));
+        self.forget_ended_waiting(cx);
+        // Back to the call that waited for you.
+        if let Some(waiting) = self.waiting.take() {
+            waiting.0.update(cx, |c, cx| c.come_back(cx));
+            self.call = Some(waiting);
+            self.name_waiting(cx);
+            cx.notify();
+            return;
+        }
         // Home opens on the call you left; one opened during it turns to it.
         if self.home.is_some() {
             home::with_home(cx, |home, window, cx| {
@@ -446,6 +489,139 @@ impl Shell {
         #[cfg(target_os = "macos")]
         menus::set(false);
         cx.notify();
+    }
+
+    /// Someone wants you in `room`'s call: the call you're in says so,
+    /// unless that's the one.
+    pub fn poked(
+        &mut self,
+        room: String,
+        room_name: String,
+        from: String,
+        at: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(call) = self.call() else {
+            return;
+        };
+        if call.read(cx).room.id == room {
+            return;
+        }
+        // It was on its way while its call ended: said to be over already.
+        if self.pokes_over.get(&room).is_some_and(|over| at <= *over) {
+            return;
+        }
+        self.forget_ended_waiting(cx);
+        let back = self
+            .waiting
+            .as_ref()
+            .is_some_and(|(waiting, _)| waiting.read(cx).room.id == room);
+        let poke = call::Poke {
+            room,
+            room_name,
+            from,
+            back,
+            at,
+        };
+        call.update(cx, |c, cx| c.show_poke(poke, cx));
+    }
+
+    /// The call in `room` you were poked into is over.
+    pub fn poke_over(&mut self, room: &str, at: u64, cx: &mut Context<Self>) {
+        // Remembered: a poke from before it may still be on its way.
+        let over = self.pokes_over.entry(room.to_owned()).or_insert(at);
+        *over = at.max(*over);
+        if let Some(call) = self.call() {
+            call.update(cx, |c, cx| c.poke_over(room, at, cx));
+        }
+    }
+
+    /// Step from the call you're in into `room`'s. The one you're in waits
+    /// for you, with everyone told you're away, if there's anyone in it
+    /// and no other call waits already; otherwise you leave it. Into the
+    /// call that waits, the two change places.
+    pub fn switch_to(&mut self, room: RoomRef, cx: &mut Context<Self>) {
+        if self.args.session.is_none() {
+            return;
+        }
+        let Some(current) = self.call.take() else {
+            return self.start_call(room, cx);
+        };
+        if current.0.read(cx).room.id == room.id {
+            self.call = Some(current);
+            return;
+        }
+        self.forget_ended_waiting(cx);
+        let back = self
+            .waiting
+            .take_if(|(waiting, _)| waiting.read(cx).room.id == room.id);
+        let waits = current.0.read(cx).can_wait() && self.waiting.is_none();
+        let mode = current.0.read(cx).mode;
+        current.0.update(
+            cx,
+            |c, cx| {
+                if waits { c.step_away(cx) } else { c.leave(cx) }
+            },
+        );
+        if waits {
+            self.waiting = Some(current);
+        } else {
+            self.leaving.push(current);
+        }
+        match back {
+            Some(waiting) => {
+                waiting.0.update(cx, |c, cx| c.come_back(cx));
+                self.call = Some(waiting);
+                self.name_waiting(cx);
+            }
+            None => {
+                self.start_call(room, cx);
+                // As the call you were looking at: the pill, or its window.
+                if let Some(call) = self.call() {
+                    call.update(cx, |c, cx| c.set_mode(mode, cx));
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Leave the call that waits for you; you stay in the one you're in.
+    pub fn leave_waiting(&mut self, cx: &mut Context<Self>) {
+        if let Some(waiting) = self.waiting.take() {
+            waiting.0.update(cx, |c, cx| c.leave(cx));
+            self.leaving.push(waiting);
+            self.name_waiting(cx);
+            cx.notify();
+        }
+    }
+
+    /// The call on hold may have ended and still be here: it keeps its
+    /// place until its last words are in (your Mac transcribed it). It's
+    /// no call to come back to, so it goes with the ones being left.
+    fn forget_ended_waiting(&mut self, cx: &mut Context<Self>) {
+        let ended = self
+            .waiting
+            .take_if(|(waiting, _)| waiting.read(cx).status == call::Status::Ended);
+        if let Some(ended) = ended {
+            self.leaving.push(ended);
+            self.name_waiting(cx);
+        }
+    }
+
+    /// The call you're in knows which one waits for you.
+    fn name_waiting(&mut self, cx: &mut Context<Self>) {
+        let name = self
+            .waiting
+            .as_ref()
+            .map(|(waiting, _)| waiting.read(cx).room.name.clone());
+        if let Some(call) = self.call() {
+            call.update(cx, |c, cx| {
+                if c.waiting != name {
+                    c.waiting = name;
+                    cx.notify();
+                }
+            });
+        }
     }
 
     /// Home in front, opened if it isn't open. A call goes on as it is:
@@ -475,11 +651,30 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<impl Future<Output = ()> + use<>> {
         self.quitting = true;
-        let call = self.call()?;
-        Some(call.update(cx, |call, cx| {
-            call.leave_now(cx);
-            call.closed()
-        }))
+        // The call that waits for you too, and any still saying goodbye.
+        let calls: Vec<Entity<Call>> = [&self.call, &self.waiting]
+            .into_iter()
+            .flatten()
+            .chain(&self.leaving)
+            .map(|(call, _)| call.clone())
+            .collect();
+        if calls.is_empty() {
+            return None;
+        }
+        let closed: Vec<_> = calls
+            .iter()
+            .map(|call| {
+                call.update(cx, |call, cx| {
+                    call.leave_now(cx);
+                    call.closed()
+                })
+            })
+            .collect();
+        Some(async move {
+            for closed in closed {
+                closed.await;
+            }
+        })
     }
 
     /// Deferred: the home window reads the shell while it's being built.
@@ -626,6 +821,9 @@ fn main() {
             args,
             store,
             call: None,
+            waiting: None,
+            leaving: Vec::new(),
+            pokes_over: Default::default(),
             home: None,
             home_pending: false,
             naming: false,

@@ -52,7 +52,7 @@ use parking_lot::Mutex;
 pub use audio_tap::{Listener, Speaker, VoiceFrame};
 pub use cubie_protocol as protocol;
 pub use cubie_protocol::TranscriptLine;
-use cubie_protocol::{TRANSCRIPT_TOPIC, TranscriptMessage};
+use cubie_protocol::{AWAY, POKE_TOPIC, PokeMessage, TRANSCRIPT_TOPIC, TranscriptMessage};
 pub use livekit;
 pub use livekit::track::VideoQuality;
 #[cfg(feature = "transcribe")]
@@ -218,6 +218,27 @@ pub enum Event {
         from: String,
         accepted: bool,
     },
+    /// Someone stepped away from the call into another one, without
+    /// leaving (see [`Engine::set_away`]), or is back.
+    ParticipantAway {
+        identity: String,
+        away: bool,
+    },
+    /// `from` (a name) wants you in `room`, where a call is on. From the
+    /// server, to whichever call you're in.
+    Poked {
+        room: String,
+        room_name: String,
+        from: String,
+        /// When, by the server's clock (unix ms).
+        at: u64,
+    },
+    /// The call in `room` that you were poked into is over: the pokes into
+    /// it up to `at` have nothing to join. One sent since still stands.
+    PokeOver {
+        room: String,
+        at: u64,
+    },
     Error(String),
 }
 
@@ -230,7 +251,8 @@ impl Event {
             | Event::ParticipantMic { identity, .. }
             | Event::ParticipantRecording { identity, .. }
             | Event::ParticipantTranscribing { identity, .. }
-            | Event::ParticipantCanTranscribe { identity, .. } => Some(identity),
+            | Event::ParticipantCanTranscribe { identity, .. }
+            | Event::ParticipantAway { identity, .. } => Some(identity),
             Event::VideoTrackAdded { key, .. } | Event::VideoTrackRemoved { key } => {
                 Some(&key.participant)
             }
@@ -313,7 +335,26 @@ struct State {
     /// Turned off before that start was done: it stops when it's done,
     /// unless it's turned on again first.
     camera_unwanted: bool,
+    /// Where the camera's frames also go (your self-view), as last asked.
+    camera_preview: Option<Arc<dyn FrameSink>>,
     screen: Option<screen::ScreenShare>,
+    /// Counts every share start and every Stop: a start that finds the
+    /// count moved on was overtaken, and takes its share down again.
+    screen_asks: u64,
+    /// The same for your recording.
+    recording_asks: u64,
+    /// The recording in place has your screen in it.
+    recording_screen: bool,
+    /// The recording start under way, by its count: wanted while the count
+    /// hasn't moved on.
+    recording_starting: Option<u64>,
+    /// One at a time, what's told about you in attributes that follow your
+    /// state (recording, away): each looks at the state once it holds this,
+    /// so the last one sent is the truth.
+    notices: Arc<tokio::sync::Mutex<()>>,
+    /// What the server's pokes to you carry in this call
+    /// ([`JoinInfo::poke_key`]).
+    poke_key: Option<String>,
     /// Remote video publications, for per-tile quality control.
     videos: HashMap<TrackKey, RemoteTrackPublication>,
     /// Remote microphones, so someone listening (a recording) can hear them.
@@ -349,6 +390,9 @@ struct State {
     transcribing_id: u64,
     /// The model your Mac could transcribe with, told to everyone.
     can_transcribe: Option<String>,
+    /// You stepped away from this call into another ([`Engine::set_away`]):
+    /// nothing of it is received until you're back.
+    away: bool,
     /// `disconnect` saying goodbye to the server; see [`Engine::closed`].
     closing: Vec<Closing>,
     /// Delivery tasks for this connection, including a transcript already stopping.
@@ -499,8 +543,15 @@ impl Engine {
     pub fn disconnect(&self) {
         // Everything of this call leaves the state now, the audio device too:
         // a call connected before the goodbye below finishes has its own.
+        // LiveKit spawns tokio tasks internally; UI threads have no runtime.
+        let _rt = self.rt().enter();
         let (room, audio, screen, camera, recorder, transcribing, outgoing) = {
             let mut s = self.state.lock();
+            // Not a word more from you, from now: the goodbye below can
+            // take seconds, and the next call may have the microphone by then.
+            if let Some(mic) = &s.mic {
+                mic.mute();
+            }
             forget_call(&mut s);
             // Forget goodbyes already said. `peek` would only see ones
             // something awaited, so poll them.
@@ -597,6 +648,39 @@ impl Engine {
         }
     }
 
+    /// Step away from the call without leaving it, or come back. Away,
+    /// everyone sees you're there but elsewhere ([`AWAY`]), and nothing of
+    /// the call is received: no voice plays, no video is decoded. The call
+    /// you step into has the speaker and the microphone to itself, so mute
+    /// and stop the camera and a share here first; what's said in the room
+    /// (who joins and leaves, the transcript) still arrives.
+    pub fn set_away(&self, away: bool) {
+        // LiveKit spawns tokio tasks internally; UI threads have no runtime.
+        let _rt = self.rt().enter();
+        let room = {
+            let mut s = self.state.lock();
+            s.away = away;
+            s.room.clone()
+        };
+        let Some(room) = room else { return };
+        let mut tracks = 0;
+        for participant in room.remote_participants().values() {
+            for publication in participant.track_publications().values() {
+                // Silent at once: the server takes a moment to stop
+                // sending. Back, a voice comes on a track of its own.
+                if away && let Some(RemoteTrack::Audio(voice)) = publication.track() {
+                    voice.disable();
+                }
+                publication.set_subscribed(!away);
+                tracks += 1;
+            }
+        }
+        tracing::info!(away, tracks, "set away");
+        let state = self.state.clone();
+        self.tasks
+            .spawn(async move { tell_away(&room, &state).await });
+    }
+
     /// Open the camera and publish it. Frames also go to `preview` (self-view).
     pub fn start_camera(&self, preview: Option<Arc<dyn FrameSink>>) {
         let start = {
@@ -604,6 +688,9 @@ impl Engine {
             if s.camera.is_some() {
                 return;
             }
+            // Where its frames go, as of this call: the self-view of the
+            // one before may be gone.
+            s.camera_preview = preview;
             // One start at a time: the one under way is wanted again.
             if s.camera_starting.is_some() {
                 s.camera_unwanted = false;
@@ -617,7 +704,7 @@ impl Engine {
         let state = self.state.clone();
         let events = self.events.clone();
         self.tasks.spawn(async move {
-            let result = async {
+            let attempt = async || {
                 if !camera::synthetic() {
                     if permissions::status(MediaDevice::Camera) == Access::Undecided {
                         let _ = events
@@ -632,23 +719,36 @@ impl Engine {
                 }
                 // The room now: it may have connected while you were asked.
                 // Left or joined again meanwhile, and this start is forgotten.
-                let (room, connection) = {
+                let (room, connection, preview) = {
                     let s = state.lock();
                     anyhow::ensure!(s.camera_starting == Some(start) && !s.camera_unwanted, Gone);
-                    (s.room.clone().context("not in a call")?, s.connection)
+                    let room = s.room.clone().context("not in a call")?;
+                    (room, s.connection, s.camera_preview.clone())
                 };
+                // Still this start, wanted, and showing where it's wanted:
+                // turned off and on again meanwhile, the self-view is a
+                // new one, and this camera feeds the old.
+                let sink = |preview: &Option<Arc<dyn FrameSink>>| {
+                    preview
+                        .as_ref()
+                        .map(|p| Arc::as_ptr(p) as *const () as usize)
+                };
+                let shown = sink(&preview);
                 let ours = |s: &State| {
                     s.connection == connection
                         && s.camera_starting == Some(start)
                         && !s.camera_unwanted
+                        && sink(&s.camera_preview) == shown
                 };
-                let camera = camera::Camera::start(&room, preview)
+                let camera = camera::Camera::start(&room, preview, || ours(&state.lock()))
                     .await
                     .map_err(|e| if ours(&state.lock()) { e } else { Gone.into() })?;
-                // The call may have ended while the camera was starting.
+                // The call may have ended while the camera was starting, or
+                // it was turned off: then nobody saw a frame of it.
                 let stale = {
                     let mut s = state.lock();
                     if ours(&s) {
+                        camera.show();
                         s.camera = Some(camera);
                         None
                     } else {
@@ -659,9 +759,20 @@ impl Engine {
                     camera.stop(&room).await;
                     return Err(Gone.into());
                 }
-                Ok(())
-            }
-            .await;
+                anyhow::Ok(())
+            };
+            let result = loop {
+                let result = attempt().await;
+                // Turned off while it started, and on again while it was
+                // coming down: that start is spent, so once more.
+                let again = result.as_ref().is_err_and(|e| e.is::<Gone>()) && {
+                    let s = state.lock();
+                    s.room.is_some() && s.camera_starting == Some(start) && !s.camera_unwanted
+                };
+                if !again {
+                    break result;
+                }
+            };
             state.lock().camera_starting.take_if(|id| *id == start);
             // The next connection hears nothing of it.
             if result.as_ref().is_err_and(|e| e.is::<Gone>()) {
@@ -745,21 +856,33 @@ impl Engine {
         let state = self.state.clone();
         let events = self.events.clone();
         let handle = self.tasks.clone();
+        // Counted now, not in the task: a Stop right after this call
+        // overtakes it, whichever of the two runs first.
+        let ask = {
+            let mut s = self.state.lock();
+            s.screen_asks += 1;
+            s.screen_asks
+        };
         self.tasks.spawn(async move {
             let result = async {
                 let (room, connection, previous) = {
                     let mut s = state.lock();
+                    anyhow::ensure!(s.screen_asks == ask, Gone);
                     let room = s.room.clone().context("not in a call")?;
                     (room, s.connection, s.screen.take())
                 };
+                // Still this start: not stopped (or started again) since,
+                // and its call goes on.
+                let ours = move |s: &State| s.connection == connection && s.screen_asks == ask;
                 if let Some(previous) = previous {
                     previous.unpublish(&room).await;
                 }
-                // Failing later stops this share, not one of a later connection.
+                // Failing later stops this share, not one of a later
+                // connection, nor one started after it.
                 let on_fail = {
                     let (state, events) = (state.clone(), events.clone());
                     move || {
-                        handle.spawn(stop_screen_share(state, events, Some(connection)));
+                        handle.spawn(stop_screen_share(state, events, ask, Some(connection)));
                     }
                 };
                 let share = screen::ScreenShare::start(
@@ -769,21 +892,26 @@ impl Engine {
                     preview,
                     events.clone(),
                     on_fail,
+                    || ours(&state.lock()),
                 )
                 .await
-                // Failing for a connection that's gone tells the next nothing.
-                .map_err(|e| {
-                    if state.lock().connection == connection {
-                        e
-                    } else {
-                        Gone.into()
-                    }
-                })?;
-                // The connection may have gone while it started.
+                // Failing for a connection that's gone, or after Stop, tells
+                // nobody anything.
+                .map_err(|e| if ours(&state.lock()) { e } else { Gone.into() })?;
+                // The connection may have gone while it started, or Stop
+                // came (stepping away into another call stops it too): then
+                // nobody sees a frame of it.
                 let stale = {
                     let mut s = state.lock();
-                    if s.connection == connection {
+                    if ours(&s) {
+                        share.show();
                         s.screen = Some(share);
+                        // Under the lock, like Stop's: the two are told in
+                        // the order they happened.
+                        let _ = events.try_send(Event::ScreenShareChanged {
+                            active: true,
+                            preset: Some(preset),
+                        });
                         None
                     } else {
                         Some(share)
@@ -796,27 +924,46 @@ impl Engine {
                 anyhow::Ok(())
             }
             .await;
-            if result.as_ref().is_err_and(|e| e.is::<Gone>()) {
-                tracing::info!("a screen share for a connection that's gone");
-                return;
+            match result {
+                // Told as it took its place.
+                Ok(()) => {}
+                Err(e) if e.is::<Gone>() => {
+                    tracing::info!(
+                        "a screen share overtaken by Stop, or for a connection that's gone"
+                    );
+                }
+                Err(e) => {
+                    let _ = events
+                        .send(Event::Error(format!("screen share: {e:#}")))
+                        .await;
+                }
             }
-            let event = match result {
-                Ok(()) => Event::ScreenShareChanged {
-                    active: true,
-                    preset: Some(preset),
-                },
-                Err(e) => Event::Error(format!("screen share: {e:#}")),
-            };
-            let _ = events.send(event).await;
         });
     }
 
     pub fn stop_screen_share(&self) {
+        // A share still starting is stopped too: it sees the count moved on.
+        let ask = {
+            let mut s = self.state.lock();
+            s.screen_asks += 1;
+            s.screen_asks
+        };
         self.tasks.spawn(stop_screen_share(
             self.state.clone(),
             self.events.clone(),
+            ask,
             None,
         ));
+    }
+
+    /// The connection was lost and is being made anew: for a moment the
+    /// room looks empty, and isn't.
+    pub fn reconnecting(&self) -> bool {
+        self.state
+            .lock()
+            .room
+            .as_ref()
+            .is_some_and(|room| room.connection_state() == ConnectionState::Reconnecting)
     }
 
     /// Pick the simulcast layer for a remote video. The UI calls this from the
@@ -861,36 +1008,51 @@ impl Engine {
         let events = self.events.clone();
         let handle = self.tasks.clone();
         let with_screen = screen.is_some();
+        // Counted now, not in the task: a Stop right after this call
+        // overtakes it, whichever of the two runs first.
+        let ask = {
+            let mut s = self.state.lock();
+            s.recording_asks += 1;
+            s.recording_starting = Some(s.recording_asks);
+            s.recording_asks
+        };
         self.tasks.spawn(async move {
-            let event =
-                match start_recording(&state, &handle, &events, path, screen, each_voice).await {
-                    Ok(path) => Event::RecordingStarted {
-                        path,
-                        screen: with_screen,
-                    },
-                    Err(e) => Event::RecordingFailed {
-                        message: format!("{e:#}"),
-                        path: None,
-                    },
-                };
+            let started =
+                start_recording(&state, &handle, &events, path, screen, each_voice, ask).await;
+            let event = match started {
+                Ok(path) => Event::RecordingStarted {
+                    path,
+                    screen: with_screen,
+                },
+                // Stopped before it started: whoever stopped it knows.
+                Err(e) if e.is::<Gone>() => {
+                    tracing::info!("a recording overtaken by Stop");
+                    return;
+                }
+                Err(e) => Event::RecordingFailed {
+                    message: format!("{e:#}"),
+                    path: None,
+                },
+            };
             let _ = events.send(event).await;
         });
     }
 
-    /// Finish your recording; [`Event::RecordingSaved`] follows.
+    /// Finish your recording; [`Event::RecordingSaved`] follows. One that's
+    /// still starting never starts, and nothing follows.
     pub fn stop_recording(&self) {
         let (room, recorder) = {
             let mut s = self.state.lock();
+            s.recording_asks += 1;
             (s.room.clone(), s.recorder.take())
         };
         let Some(recorder) = recorder else { return };
         let events = self.events.clone();
+        let state = self.state.clone();
         self.tasks.spawn(async move {
             let event = stop_recorder(recorder).await;
-            if let Some(room) = room
-                && let Err(e) = set_attribute(&room, RECORDING, "").await
-            {
-                tracing::warn!("recording attribute: {e}");
+            if let Some(room) = room {
+                tell_recording(&room, &state).await;
             }
             let _ = events.send(event).await;
         });
@@ -1539,16 +1701,78 @@ async fn start_recording(
     path: PathBuf,
     screen: Option<(SourceId, ScreenSharePreset)>,
     each_voice: bool,
+    ask: u64,
 ) -> anyhow::Result<PathBuf> {
     let room = state.lock().room.clone().context("not in a call")?;
+    let started = try_recording(state, &room, handle, events, path, screen, each_voice, ask).await;
+    // This start is over, one way or the other.
+    let overtaken = {
+        let mut s = state.lock();
+        s.recording_starting.take_if(|id| *id == ask);
+        is_current(&s, &room) && s.recording_asks != ask
+    };
+    // Told once more, as it turned out: a start that failed or was stopped
+    // takes its notice back (unless a newer one stands), and one that made
+    // it says so again, in case the connection was made anew meanwhile and
+    // the first telling was lost.
+    tell_recording(&room, state).await;
+    // Whatever went wrong after Stop: stopped is all there is to say.
+    started.map_err(|e| if overtaken { Gone.into() } else { e })
+}
+
+/// Tell everyone in `room` whether you record, as it is now: that you do,
+/// if a recording is in place; nothing, while one is starting and still
+/// wanted (it says so itself); otherwise that you don't. Whatever ends a
+/// recording or a start comes here, and so does a connection made anew: a
+/// start that Stop overtook can't take back the notice of a newer one, and
+/// nothing told while the connection was down is lost.
+async fn tell_recording(room: &Arc<Room>, state: &Mutex<State>) {
+    let notices = state.lock().notices.clone();
+    let _one = notices.lock().await;
+    let kind = {
+        let s = state.lock();
+        if !is_current(&s, room) {
+            return;
+        }
+        match &s.recorder {
+            Some(_) if s.recording_screen => "screen",
+            Some(_) => "audio",
+            None if s.recording_starting == Some(s.recording_asks) => return,
+            None => "",
+        }
+    };
+    if let Err(e) = set_attribute(room, RECORDING, kind).await {
+        tracing::warn!("recording attribute: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_recording(
+    state: &Arc<Mutex<State>>,
+    room: &Arc<Room>,
+    handle: &tasks::Tasks,
+    events: &async_channel::Sender<Event>,
+    path: PathBuf,
+    screen: Option<(SourceId, ScreenSharePreset)>,
+    each_voice: bool,
+    ask: u64,
+) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(state.lock().recorder.is_none(), "you're already recording");
+    // Nothing is captured for a call that's over (nobody would see it),
+    // nor once Stop came: stepping away into another call stops it too.
+    let still = || -> anyhow::Result<()> {
+        let s = state.lock();
+        anyhow::ensure!(is_current(&s, room), "call ended");
+        anyhow::ensure!(s.recording_asks == ask, Gone);
+        Ok(())
+    };
     // "Design review 2026-11-10 10.02 voices/Anna Petrova.m4a".
     let voices = each_voice.then(|| {
         let stem = path.file_stem().map_or_else(
             || "Recording".to_owned(),
             |s| s.to_string_lossy().into_owned(),
         );
-        let weak = Arc::downgrade(&room);
+        let weak = Arc::downgrade(room);
         let name_of: record::NameOf = Arc::new(move |speaker: &Speaker| {
             let Some(room) = weak.upgrade() else {
                 return "Someone".to_owned();
@@ -1575,30 +1799,21 @@ async fn start_recording(
     }) {
         anyhow::bail!("{} is already recording this call", p.name());
     }
-    // Everyone sees it before a single frame is kept.
-    let kind = if screen.is_some() { "screen" } else { "audio" };
-    set_attribute(&room, RECORDING, kind)
-        .await
-        .context("couldn't let the others know, so nothing is recorded")?;
-    // Nothing is captured for a call that's over: nobody would see it.
-    let still = || -> anyhow::Result<()> {
-        anyhow::ensure!(is_current(&state.lock(), &room), "call ended");
-        Ok(())
-    };
-    let screen = match async {
-        still()?;
-        let screen = capture_for_recording(screen).await?;
-        still()?;
-        Ok(screen)
-    }
-    .await
+    // Everyone sees it before a single frame is kept. In turn with whatever
+    // takes the notice back, and only if this start is still wanted then.
+    let with_screen = screen.is_some();
+    let kind = if with_screen { "screen" } else { "audio" };
     {
-        Ok(screen) => screen,
-        Err(e) => {
-            let _ = set_attribute(&room, RECORDING, "").await;
-            return Err(e);
-        }
-    };
+        let notices = state.lock().notices.clone();
+        let _one = notices.lock().await;
+        still()?;
+        set_attribute(room, RECORDING, kind)
+            .await
+            .context("couldn't let the others know, so nothing is recorded")?;
+    }
+    still()?;
+    let screen = capture_for_recording(screen).await?;
+    still()?;
     let listener = listen(state, handle);
     // Writing can fail later (the encoder gave up): say so at once, and
     // stop telling everyone that you record.
@@ -1618,7 +1833,7 @@ async fn start_recording(
                 let Some(recorder) = recorder else { return };
                 let result = tokio::task::spawn_blocking(move || recorder.stop()).await;
                 if let Some(room) = room {
-                    let _ = set_attribute(&room, RECORDING, "").await;
+                    tell_recording(&room, &state).await;
                 }
                 let message = match result {
                     Ok(Err(e)) => format!("{e:#}"),
@@ -1633,30 +1848,34 @@ async fn start_recording(
         record::Recorder::start(listener, path, screen, voices, on_failed)
     })
     .await;
-    let recorder = match started {
-        Ok(Ok(recorder)) => recorder,
-        Ok(Err(e)) => {
-            let _ = set_attribute(&room, RECORDING, "").await;
-            return Err(e);
-        }
-        Err(e) => {
-            let _ = set_attribute(&room, RECORDING, "").await;
-            return Err(e.into());
-        }
-    };
+    let recorder = started??;
     let path = recorder.path().to_owned();
-    // The call may have ended while the file was being created.
+    // The call may have ended while the file was being created, or Stop
+    // came: under one lock with Stop, so it's one or the other.
     let stale = {
         let mut s = state.lock();
-        if is_current(&s, &room) {
+        if is_current(&s, room) && s.recording_asks == ask {
             s.recorder = Some(recorder);
+            s.recording_screen = with_screen;
             None
         } else {
             Some(recorder)
         }
     };
     if let Some(recorder) = stale {
-        let _ = tokio::task::spawn_blocking(move || recorder.stop()).await;
+        // Stopped before it began: what it wrote meanwhile is kept by
+        // nobody. A call that ended keeps its file, as ever.
+        let stopped = still();
+        let _ = tokio::task::spawn_blocking(move || {
+            if stopped.as_ref().is_err_and(|e| e.is::<Gone>()) {
+                recorder.discard();
+                Err(Gone.into())
+            } else {
+                recorder.stop().map(|_| ())
+            }
+        })
+        .await;
+        still()?;
         anyhow::bail!("call ended");
     }
     Ok(path)
@@ -1669,6 +1888,48 @@ async fn set_attribute(room: &Room, key: &str, value: &str) -> anyhow::Result<()
         .set_attributes(HashMap::from([(key.to_owned(), value.to_owned())]))
         .await?;
     Ok(())
+}
+
+/// Tell everyone in `room` whether you're away, as it is now and not as it
+/// was when this was asked: stepping away and straight back sends two of
+/// these, and the last one out has to be the truth.
+async fn tell_away(room: &Arc<Room>, state: &Mutex<State>) {
+    // In turn: looked at only once the one before has been sent.
+    let notices = state.lock().notices.clone();
+    let _one = notices.lock().await;
+    let away = {
+        let s = state.lock();
+        if !is_current(&s, room) {
+            return;
+        }
+        s.away
+    };
+    if let Err(e) = set_attribute(room, AWAY, if away { "1" } else { "" }).await {
+        tracing::warn!("away attribute: {e}");
+    }
+}
+
+/// What the server said on [`POKE_TOPIC`], if it's something this app
+/// knows and it carries `yours`, the key the server gave you for this call.
+/// Without a key (an older server) nothing is believed.
+fn poke_event(payload: &[u8], yours: Option<&str>) -> Option<Event> {
+    let yours = yours.filter(|key| !key.is_empty())?;
+    Some(match serde_json::from_slice(payload).ok()? {
+        PokeMessage::Poke {
+            room,
+            room_name,
+            from,
+            at,
+            key,
+        } if key == yours => Event::Poked {
+            room,
+            room_name,
+            from,
+            at,
+        },
+        PokeMessage::Over { room, at, key } if key == yours => Event::PokeOver { room, at },
+        _ => return None,
+    })
 }
 
 /// Whether `room` is still the call: not left, not lost.
@@ -1834,6 +2095,12 @@ fn attribute_events(
             model: (!v.is_empty()).then(|| v.to_owned()),
         });
     }
+    if let Some(v) = value(AWAY) {
+        events.push(Event::ParticipantAway {
+            identity: identity.to_owned(),
+            away: !v.is_empty(),
+        });
+    }
     events
 }
 
@@ -1946,27 +2213,40 @@ impl Drop for Engine {
 }
 
 /// Stop your screen share; only if it's still `connection`'s, if given.
+/// Stop the share, for the Stop counted `ask`, or because the share of
+/// start `ask` on `failed`'s connection stopped by itself. Nothing if a
+/// share was started (or stopped) since: that one took this one down, and
+/// what's shared now isn't this one's to take.
 async fn stop_screen_share(
     state: Arc<Mutex<State>>,
     events: async_channel::Sender<Event>,
-    connection: Option<u64>,
+    ask: u64,
+    failed: Option<u64>,
 ) {
-    let (room, share) = {
+    let (room, share, now) = {
         let mut s = state.lock();
-        if connection.is_some_and(|c| c != s.connection) {
+        if s.screen_asks != ask || failed.is_some_and(|c| c != s.connection) {
             return;
         }
-        (s.room.clone(), s.screen.take())
+        // Still starting when it failed: it doesn't go on to be the share.
+        if failed.is_some() {
+            s.screen_asks += 1;
+        }
+        (s.room.clone(), s.screen.take(), s.screen_asks)
     };
     if let (Some(room), Some(share)) = (room, share) {
         share.unpublish(&room).await;
     }
-    let _ = events
-        .send(Event::ScreenShareChanged {
+    // A share started while this one was coming down speaks for itself.
+    // Told under the lock, like a share taking its place: in the order
+    // they happened.
+    let s = state.lock();
+    if s.screen_asks == now {
+        let _ = events.try_send(Event::ScreenShareChanged {
             active: false,
             preset: None,
-        })
-        .await;
+        });
+    }
 }
 
 /// Skip the physical audio devices, including for test launches from before the rename.
@@ -2049,6 +2329,7 @@ async fn connect(
         if s.connection == connection {
             s.room = Some(room.clone());
             s.audio = audio.clone();
+            s.poke_key = join.poke_key.clone();
             s.mine
                 .insert(room.local_participant().identity().to_string());
             Some((
@@ -2097,7 +2378,7 @@ async fn connect(
         // stopped recording meanwhile.
         let attributes = p.attributes();
         let every = again.then(|| {
-            [RECORDING, TRANSCRIBING, CAN_TRANSCRIBE]
+            [RECORDING, TRANSCRIBING, CAN_TRANSCRIBE, AWAY]
                 .into_iter()
                 .map(|key| {
                     let value = attributes.get(key).cloned().unwrap_or_default();
@@ -2121,22 +2402,28 @@ async fn connect(
                 tracing::error!("noise suppression: {e}");
             }
             let mic = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
-            // Muted before it's published, if that was asked for: the server
-            // hears of a muted track, and no sound goes out first.
-            if state.lock().mic_opens_muted {
-                mic.mute();
-            }
+            // Muted until it's published and this is still the call: no
+            // sound goes out first, nor into a call left meanwhile (the
+            // next one may have the microphone by then).
+            mic.mute();
             let options = TrackPublishOptions {
                 source: TrackSource::Microphone,
                 dtx: true,
                 red: true,
                 ..Default::default()
             };
-            match room
+            // Left while the noise model loaded: nothing to publish into.
+            if !is_current(&state.lock(), &room) {
+                return;
+            }
+            let published = room
                 .local_participant()
                 .publish_track(LocalTrack::Audio(mic.clone()), options)
-                .await
-            {
+                .await;
+            // The SDK turns a track on as it finishes publishing it, muted
+            // or not: off again at once, until it's known to be wanted.
+            mic.disable();
+            match published {
                 Ok(_) => {
                     let mut s = state.lock();
                     if is_current(&s, &room) {
@@ -2144,8 +2431,6 @@ async fn connect(
                         let enabled = !s.mic_opens_muted;
                         if enabled {
                             mic.unmute();
-                        } else {
-                            mic.mute();
                         }
                         s.mic = Some(mic);
                         audio_tap::set_mic_live(&s.hub, enabled);
@@ -2153,6 +2438,8 @@ async fn connect(
                         let _ = events.try_send(Event::MicChanged { enabled });
                     }
                 }
+                // A call left meanwhile fails to publish: no news.
+                Err(_) if !is_current(&state.lock(), &room) => {}
                 Err(e) => {
                     let _ = events.send(Event::Error(format!("microphone: {e}"))).await;
                 }
@@ -2182,6 +2469,22 @@ async fn connect(
                 "track mute changed"
             );
         }
+        // Away, nothing of the call comes in. A track subscribed all the
+        // same (it was on its way, or published since and subscribed before
+        // it could be turned away) is silenced and sent back, and the app
+        // never hears of it: nothing to draw, nothing for the timeline.
+        if let RoomEvent::TrackSubscribed {
+            track, publication, ..
+        } = &event
+            && state.lock().away
+        {
+            // Silent at once: the server takes a moment to stop sending.
+            if let RemoteTrack::Audio(voice) = track {
+                voice.disable();
+            }
+            publication.set_subscribed(false);
+            continue;
+        }
         track_publications(&state, connection, &event);
         // Someone joining mid-recording, or starting or stopping.
         let attributes = match &event {
@@ -2207,6 +2510,46 @@ async fn connect(
             } if topic == TRANSCRIPT_TOPIC => {
                 on_transcript(&state, &events, from, payload).await;
             }
+            // From the server, by the key only it and you have. No sender
+            // isn't enough: someone who has just left shows as nobody too.
+            RoomEvent::DataReceived {
+                payload,
+                topic: Some(topic),
+                participant: None,
+                ..
+            } if topic == POKE_TOPIC => {
+                let key = state.lock().poke_key.clone();
+                if let Some(event) = poke_event(payload, key.as_deref()) {
+                    let _ = events.send(event).await;
+                }
+            }
+            // Away, nothing of the call comes in: what's published
+            // meanwhile is turned away as it arrives.
+            RoomEvent::TrackPublished { publication, .. } if state.lock().away => {
+                publication.set_subscribed(false);
+            }
+            // Connected anew (the network came back): what was told about
+            // you while it was down may be lost, and the server may have
+            // gone back to what it knew before. Told again, as it is now.
+            RoomEvent::Reconnected => {
+                let (room, state) = (room.clone(), state.clone());
+                tasks::spawn(async move {
+                    tell_away(&room, &state).await;
+                    tell_recording(&room, &state).await;
+                });
+            }
+            // The SDK turns a track on as it publishes it again, a muted
+            // microphone too: silent again at once.
+            RoomEvent::LocalTrackRepublished {
+                track: LocalTrack::Audio(mic),
+                ..
+            } if mic.is_muted() => mic.disable(),
+            // Back from away, a voice may arrive on the track that was
+            // silenced.
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Audio(voice),
+                ..
+            } => voice.enable(),
             // Someone else started transcribing while you do: the newest
             // carries on.
             RoomEvent::ParticipantAttributesChanged {
@@ -2309,6 +2652,9 @@ fn forget_call(s: &mut State) {
     s.start = Start::No;
     s.camera_starting = None;
     s.camera_unwanted = false;
+    s.camera_preview = None;
+    s.away = false;
+    s.poke_key = None;
     s.videos.clear();
     s.mics.clear();
     for (_, task) in s.mic_streams.drain() {
@@ -2685,6 +3031,61 @@ mod tests {
                 .unwrap_err()
                 .is_cancelled()
         );
+    }
+
+    #[test]
+    fn pokes_are_read_and_anything_else_is_dropped() {
+        let poke = br#"{"type":"poke","room":"family","room_name":"Family","from":"Anna","at":7,"key":"mine"}"#;
+        assert!(matches!(
+            poke_event(poke, Some("mine")),
+            Some(Event::Poked { room, room_name, from, at: 7 })
+                if room == "family" && room_name == "Family" && from == "Anna"
+        ));
+        let over = br#"{"type":"over","room":"family","at":9,"key":"mine"}"#;
+        assert!(matches!(
+            poke_event(over, Some("mine")),
+            Some(Event::PokeOver { room, at: 9 }) if room == "family"
+        ));
+        // Someone in the call made it up: they don't have your key. Nor
+        // does anyone when the server gave none.
+        for yours in [Some("theirs"), Some(""), None] {
+            assert!(poke_event(poke, yours).is_none());
+            assert!(poke_event(over, yours).is_none());
+        }
+        let keyless = br#"{"type":"poke","room":"family","room_name":"Family","from":"Anna"}"#;
+        assert!(poke_event(keyless, Some("mine")).is_none());
+        assert!(poke_event(keyless, Some("")).is_none());
+        assert!(
+            poke_event(
+                br#"{"type":"later","room":"family","key":"mine"}"#,
+                Some("mine")
+            )
+            .is_none()
+        );
+        assert!(poke_event(b"poke", Some("mine")).is_none());
+    }
+
+    #[test]
+    fn stepping_away_is_told_like_joining_and_leaving() {
+        let identity = "anna:1";
+        let away = HashMap::from([(AWAY.to_owned(), "1".to_owned())]);
+        // Joined while away.
+        assert!(matches!(
+            attribute_events(identity, &away, None)[..],
+            [Event::ParticipantAway { away: true, .. }]
+        ));
+        // Back: the attribute goes.
+        let back = HashMap::from([(AWAY.to_owned(), String::new())]);
+        assert!(matches!(
+            attribute_events(identity, &HashMap::new(), Some(&back))[..],
+            [Event::ParticipantAway { away: false, .. }]
+        ));
+        // Another attribute changing says nothing about it.
+        let other = HashMap::from([(RECORDING.to_owned(), "audio".to_owned())]);
+        assert!(matches!(
+            attribute_events(identity, &away, Some(&other))[..],
+            [Event::ParticipantRecording { .. }]
+        ));
     }
 
     #[test]

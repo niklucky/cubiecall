@@ -30,8 +30,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CHILDID_SELF, CreatePopupMenu, DestroyMenu, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_LOCATIONCHANGE, EnumThreadWindows, GetClientRect, GetCursorPos, GetSystemMetrics,
-    GetWindowRect, HTCAPTION, HWND_TOPMOST, IsIconic, IsWindowVisible, KillTimer, MB_OK,
-    MF_CHECKED, MF_SEPARATOR, MF_STRING, OBJID_WINDOW, PostMessageW, SC_MOVE, SM_SWAPBUTTON,
+    GetWindowRect, HTCAPTION, HWND_TOPMOST, IsIconic, IsWindowVisible, KillTimer, MB_ICONASTERISK,
+    MB_OK, MF_CHECKED, MF_SEPARATOR, MF_STRING, OBJID_WINDOW, PostMessageW, SC_MOVE, SM_SWAPBUTTON,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
     TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WINEVENT_OUTOFCONTEXT, WM_NULL,
@@ -483,6 +483,12 @@ pub fn screen_at(p: (f64, f64)) -> Option<(Rect, Rect)> {
 pub fn soft_beep() {
     // SAFETY: plays the "Default Beep" sound asynchronously.
     let _ = unsafe { MessageBeep(MB_OK) };
+}
+
+/// A chime that's meant to be heard: someone wants you in another call.
+pub fn chime() {
+    // SAFETY: plays the "Asterisk" sound asynchronously.
+    let _ = unsafe { MessageBeep(MB_ICONASTERISK) };
 }
 
 /// A menu's items (a label and whether it's ticked, or a rule) and where

@@ -2,7 +2,9 @@ export type Principal = { id: string; kind: 'user' | 'guest'; name: string; emai
 export type CallRoom = { id: string; name: string; kind: 'direct' | 'public' | 'private'; owner: string; guest: string | null; closed: boolean; expires: number | null };
 export type Member = { id: string; name: string; kind: string; revoked: boolean };
 export type Invite = { hash: string; kind: string; email: string | null; expires: number };
-export type RoomDetail = { room: CallRoom; members?: Member[]; invites?: Invite[] };
+/** An account that can join a room: who to poke into its call. */
+export type Person = { id: string; name: string };
+export type RoomDetail = { room: CallRoom; people?: Person[]; members?: Member[]; invites?: Invite[] };
 export async function api<T>(path: string, body?: unknown, method?: string): Promise<T> {
   const response = await fetch(`/api${path}`, {
     method: method ?? (body === undefined ? 'GET' : 'POST'),

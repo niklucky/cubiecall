@@ -98,12 +98,20 @@ pub(crate) fn synthetic() -> bool {
 pub(crate) struct Camera {
     _capture: platform::Capture,
     sid: TrackSid,
+    /// Published sending nothing, until [`Camera::show`].
+    track: LocalVideoTrack,
 }
 
 impl Camera {
+    /// `wanted` is asked once the device is up, before anything is
+    /// published: it may have been turned off meanwhile. What's published
+    /// shows nothing until [`Camera::show`]. (The SDK turns a track on as
+    /// it finishes publishing it, so it's turned off again the moment that
+    /// returns.)
     pub(crate) async fn start(
         room: &Room,
         preview: Option<Arc<dyn FrameSink>>,
+        wanted: impl Fn() -> bool,
     ) -> anyhow::Result<Self> {
         let source = NativeVideoSource::new(
             VideoResolution {
@@ -121,20 +129,33 @@ impl Camera {
                 .await
                 .context("camera thread")??;
 
+        if !wanted() {
+            // Stopping AVFoundation blocks until capture has wound down.
+            let _ = tokio::task::spawn_blocking(move || drop(capture)).await;
+            return Err(crate::Gone.into());
+        }
+        track.disable();
         let publication = room
             .local_participant()
-            .publish_track(LocalTrack::Video(track), publish_options())
-            .await
-            .context("publish camera track")?;
+            .publish_track(LocalTrack::Video(track.clone()), publish_options())
+            .await;
+        track.disable();
+        let publication = publication.context("publish camera track")?;
         Ok(Self {
             _capture: capture,
             sid: publication.sid(),
+            track,
         })
+    }
+
+    /// Let everyone see you: it's the camera now.
+    pub(crate) fn show(&self) {
+        self.track.enable();
     }
 
     /// Stops the device and removes the track from the room.
     pub(crate) async fn stop(self, room: &Room) {
-        let Self { _capture, sid } = self;
+        let Self { _capture, sid, .. } = self;
         // Stopping AVFoundation blocks until capture has wound down.
         let _ = tokio::task::spawn_blocking(move || drop(_capture)).await;
         if let Err(e) = room.local_participant().unpublish_track(&sid).await {

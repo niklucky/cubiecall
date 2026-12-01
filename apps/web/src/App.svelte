@@ -21,6 +21,8 @@
     type ScreenSharePreset,
     type Tile,
   } from './call';
+  import { api, type Person, type RoomDetail } from './api';
+  import { AWAY_ATTRIBUTE, POKE_LIFETIME_MS, POKE_TOPIC, chime, notHere, pokeAfter, pokeIn, type Poke } from './poke';
   import {
     TRANSCRIPT_TOPIC,
     Transcribers,
@@ -57,10 +59,32 @@
   let transcriptOpen = $state(false);
   let transcriptEl = $state<HTMLElement | undefined>();
   let transcribers = new Transcribers();
+  // Someone wants you in another call: until you answer, or it ends.
+  let poke = $state<Poke | null>(null);
+  let pokeTimer: ReturnType<typeof setTimeout> | undefined;
+  // Per room, up to when its pokes were said to be over (see `pokeAfter`).
+  const pokesOver = new Map<string, number>();
+  // On the way from one call into the one you were poked into: its name.
+  let switching = $state('');
+  let joiningPoked = false;
+  // The call Leave was pressed in, from the click on.
+  let leaving: Room | undefined;
+  // Who can join this room (accounts see it), who of them isn't here, and
+  // what became of your pokes.
+  let people = $state<Person[]>([]);
+  let absent = $state<(Person & { away: boolean })[]>([]);
+  let pokeOpen = $state(false);
+  let poked = $state<Record<string, string>>({});
+  // When each of those goes off screen again.
+  const pokedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const refresh = () => {
     if (!room) return;
     tiles = collectTiles(room);
+    absent = notHere(
+      people,
+      [...room.remoteParticipants.values()].map((p) => ({ identity: p.identity, away: !!p.attributes[AWAY_ATTRIBUTE] })),
+    );
     micOn = room.localParticipant.isMicrophoneEnabled;
     camOn = room.localParticipant.isCameraEnabled;
     if (!room.localParticipant.isScreenShareEnabled) sharing = null;
@@ -90,7 +114,7 @@
     try {
       name = name.trim() || 'Guest';
       localStorage.setItem('cubie.name', name);
-      const { url, token } = await requestJoin(roomName.trim());
+      const { url, token, poke_key: pokeKey } = await requestJoin(roomName.trim());
       const r = new Room({
         adaptiveStream: true,
         dynacast: true,
@@ -117,9 +141,28 @@
           tiles = [];
           lines = [];
           transcriptOpen = false;
+          showPoke(null);
+          // The next call starts with nothing of this one's pokes.
+          people = [];
+          absent = [];
+          poked = {};
+          pokedTimers.forEach((timer) => clearTimeout(timer));
+          pokedTimers.clear();
+          pokeOpen = false;
           status = 'idle';
         })
         .on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+          // From the server only, by the key it gave this page: anyone in
+          // the call can send on the topic.
+          if (topic === POKE_TOPIC) {
+            const message = participant ? null : pokeIn(payload, pokeKey);
+            const next = message ? pokeAfter(poke, message, r.name, pokesOver) : poke;
+            if (next !== poke) {
+              if (next && (poke?.room !== next.room || poke.from !== next.from)) chime();
+              showPoke(next);
+            }
+            return;
+          }
           if (topic !== TRANSCRIPT_TOPIC || !participant) return;
           if (!transcribers.trust(participant)) {
             console.warn('transcript lines from someone who does not transcribe:', participant.identity);
@@ -144,6 +187,7 @@
       room = r;
       status = 'connected';
       refresh();
+      void loadPeople();
       // The preview has released its tracks. Reopen only the selected devices,
       // and never turn on a microphone or camera the guest left off.
       await Promise.allSettled([
@@ -159,12 +203,113 @@
     }
   }
 
+  function showPoke(next: Poke | null) {
+    clearTimeout(pokeTimer);
+    poke = next;
+    if (next) pokeTimer = setTimeout(() => (poke = null), POKE_LIFETIME_MS);
+  }
+
+  /** Into the call you were poked into, with the microphone and camera
+   *  as they are here. This page leaves its call first, so it asks before
+   *  that whether you can still get in there. */
+  async function joinPoked() {
+    const to = poke;
+    const from = room;
+    // One at a time: another poke may come while this one is on its way.
+    if (!to || !from || joiningPoked) return;
+    joiningPoked = true;
+    try {
+      await switchTo(to, from);
+    } finally {
+      joiningPoked = false;
+    }
+  }
+
+  async function switchTo(to: Poke, from: Room) {
+    showPoke(null);
+    let allowed = true;
+    try {
+      await api<RoomDetail>(`/rooms/${encodeURIComponent(to.room)}`);
+    } catch (e) {
+      allowed = false;
+      if (room === from) error = `Can't join “${to.roomName}”: ${(e as Error).message}`;
+    }
+    // Left meanwhile, or in another call by now: that click was for the
+    // call it was pressed in.
+    if (!allowed || room !== from || leaving === from) return;
+    // The microphone and camera you chose, not the browser's first ones.
+    const options = {
+      microphone: micOn,
+      camera: camOn,
+      audioDeviceId: from.getActiveDevice('audioinput'),
+      videoDeviceId: from.getActiveDevice('videoinput'),
+    };
+    // No lobby in between; if joining fails, the lobby is that room's.
+    switching = to.roomName;
+    history.replaceState(null, '', `/?room=${encodeURIComponent(to.room)}`);
+    try {
+      await from.disconnect();
+      roomName = to.room;
+      roomTitle = to.roomName;
+      await join(options);
+    } catch {
+      // The lobby says why.
+    } finally {
+      switching = '';
+    }
+  }
+
+  /** Who else can join this room. Guests aren't told, and can't poke. */
+  async function loadPeople() {
+    const call = room;
+    let found: Person[] = [];
+    try {
+      found = (await api<RoomDetail>(`/rooms/${encodeURIComponent(roomName)}`)).people ?? [];
+    } catch {
+      // Nobody to poke, then.
+    }
+    // Left, or in another call by now: that one asks for its own.
+    if (!call || room !== call) return;
+    people = found;
+    refresh();
+  }
+
+  async function pokeSomeone(person: Person) {
+    const call = room;
+    if (!call) return;
+    const first = person.name.split(' ')[0];
+    clearTimeout(pokedTimers.get(person.id));
+    poked[person.id] = 'Poking…';
+    let said: string;
+    try {
+      const { reached, here } = await api<{ reached: boolean; here: boolean }>(
+        `/rooms/${encodeURIComponent(roomName)}/poke`,
+        { principal: person.id },
+      );
+      said = reached ? `${first} is poked`
+        : here ? `${first} is in the call already`
+        : `${first} isn't in a call, so a poke can't reach them yet`;
+    } catch (e) {
+      said = (e as Error).message;
+    }
+    // Left, or in another call by now: this answer is no longer its business.
+    if (room !== call) return;
+    poked[person.id] = said;
+    // The server takes one poke per person every ten seconds.
+    pokedTimers.set(person.id, setTimeout(() => {
+      pokedTimers.delete(person.id);
+      delete poked[person.id];
+    }, 12_000));
+  }
+
   /** Anyone can stop the transcript, for everyone. */
   async function stopTranscript() {
     if (room && transcribedBy) await askToStop(room, transcribedBy.identity);
   }
 
   async function leave() {
+    // Said at once: a switch waiting on the server mustn't go on after it.
+    leaving = room;
     await room?.disconnect();
   }
 
@@ -224,7 +369,9 @@
 </script>
 
 <main class:call={status === 'connected'}>
-  {#if status !== 'connected'}
+  {#if switching}
+    <p class="switching" role="status">Joining “{switching}”…</p>
+  {:else if status !== 'connected'}
     <Lobby callError={error} {left} joining={status === 'joining'} onjoin={async (id, displayName, options, title) => { roomName = id; roomTitle = title; name = displayName; await join(options); }} />
   {:else}
     <header>
@@ -239,12 +386,20 @@
       {/if}
       {#if error}<span class="error">{error}</span>{/if}
     </header>
+    {#if poke}
+      <div class="poke" role="alert">
+        <span>{poke.from.split(' ')[0]} wants you in “{poke.roomName}”</span>
+        <button class="active" onclick={joinPoked}>Leave and join</button>
+        <button onclick={() => showPoke(null)}>Not now</button>
+      </div>
+    {/if}
     <div class="body">
     <section class="grid" style:grid-template-columns="repeat({cols}, 1fr)">
       {#each tiles as tile (tile.id)}
         <div
           class="tile"
-          class:speaking={tile.speaking}
+          class:speaking={tile.speaking && !tile.away}
+          class:away={tile.away}
           role="figure"
           ondblclick={tile.isScreen ? (e) => fullscreen(e.currentTarget) : undefined}
         >
@@ -258,7 +413,7 @@
               class:contain={tile.isScreen}
             ></video>
           {/if}
-          <span class="label">{tile.name}{tile.isLocal ? ' (you)' : ''}{tile.isScreen ? ' · screen' : ''}</span>
+          <span class="label">{tile.name}{tile.isLocal ? ' (you)' : ''}{tile.isScreen ? ' · screen' : ''}{tile.away ? ' · away' : ''}</span>
           {#if tile.isScreen && !tile.isLocal}
             <button
               class="expand"
@@ -299,6 +454,21 @@
       </aside>
     {/if}
     </div>
+    {#if pokeOpen && absent.length > 0}
+      <div class="pokes">
+        <span class="muted">Not in the call. A poke reaches someone who is in another call.</span>
+        {#each absent as person (person.id)}
+          <div class="person">
+            <span>{person.name}{person.away ? ' · away' : ''}</span>
+            {#if poked[person.id]}
+              <span class="muted" aria-live="polite">{poked[person.id]}</span>
+            {:else}
+              <button onclick={() => pokeSomeone(person)}>Poke</button>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
     <footer>
       <button class:active={micOn} onclick={toggleMic}>{micOn ? 'Mic on' : 'Mic off'}</button>
       <button class:active={camOn} onclick={toggleCam}>{camOn ? 'Camera on' : 'Camera off'}</button>
@@ -312,6 +482,11 @@
       {#if transcribedBy || lines.length > 0}
         <button class:active={transcriptOpen} onclick={() => (transcriptOpen = !transcriptOpen)}>
           Transcript
+        </button>
+      {/if}
+      {#if absent.length > 0}
+        <button class:active={pokeOpen} onclick={() => { pokeOpen = !pokeOpen; if (pokeOpen) void loadPeople(); }}>
+          Poke…
         </button>
       {/if}
       <a href={`/?manage=${roomName}`} target="_blank" rel="noopener noreferrer">Room access</a>
@@ -341,6 +516,12 @@
   .bubble.draft { color: #9ba1ac; }
   .tile { position: relative; background: #1b1e25; border-radius: 8px; overflow: hidden; border: 2px solid transparent; min-height: 0; }
   .tile.speaking { border-color: #3fb950; }
+  .tile.away { opacity: 0.45; }
+  .switching { margin: auto; color: #9aa3b2; }
+  .poke { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 8px 16px; background: rgb(79 140 255 / 16%); }
+  .pokes { display: flex; flex-direction: column; gap: 6px; align-items: center; padding: 8px 16px; border-top: 1px solid #262a33; }
+  .pokes .muted { margin-left: 0; font-size: 12px; }
+  .person { display: flex; gap: 12px; align-items: center; }
   video { width: 100%; height: 100%; object-fit: cover; display: block; }
   video.contain { object-fit: contain; }
   video.mirror { transform: scaleX(-1); }

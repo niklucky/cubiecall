@@ -177,6 +177,22 @@ impl Recorder {
         self.finish()
     }
 
+    /// Finish and keep nothing: it was called off before it became the
+    /// call's recording (Stop overtook its start), so whatever it wrote
+    /// meanwhile is nobody's.
+    pub(crate) fn discard(mut self) {
+        let path = self.path.clone();
+        let saved = self.finish();
+        let _ = std::fs::remove_file(&path);
+        if let Ok(Saved {
+            voices: Some(voices),
+            ..
+        }) = saved
+        {
+            let _ = std::fs::remove_dir_all(voices);
+        }
+    }
+
     fn finish(&mut self) -> anyhow::Result<Saved> {
         self.stop.store(true, Ordering::Relaxed);
         let thread = self.thread.take().context("already stopped")?;
