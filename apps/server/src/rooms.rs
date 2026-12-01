@@ -956,14 +956,9 @@ pub async fn poke(
     if !invited {
         return Err(AppError::missing());
     }
-    // The same person again: not more than every ten seconds.
-    auth::rate(
-        &s,
-        &format!("poke:{}:{}:{}", p.id, req.principal, r.id),
-        1,
-        10,
-    )
-    .await?;
+    // The same person again, from whichever room: not more than every ten
+    // seconds.
+    auth::rate(&s, &format!("poke:{}:{}", p.id, req.principal), 1, 10).await?;
     if present(&req.principal) {
         return Ok(Json(json!({"reached":false,"here":true})));
     }

@@ -665,11 +665,9 @@ impl Engine {
             }
         }
         tracing::info!(away, tracks, "set away");
-        self.tasks.spawn(async move {
-            if let Err(e) = set_attribute(&room, AWAY, if away { "1" } else { "" }).await {
-                tracing::warn!("away attribute: {e}");
-            }
-        });
+        let state = self.state.clone();
+        self.tasks
+            .spawn(async move { tell_away(&room, &state).await });
     }
 
     /// Open the camera and publish it. Frames also go to `preview` (self-view).
@@ -1784,6 +1782,22 @@ async fn set_attribute(room: &Room, key: &str, value: &str) -> anyhow::Result<()
     Ok(())
 }
 
+/// Tell everyone in `room` whether you're away, as it is now and not as it
+/// was when this was asked: stepping away and straight back sends two of
+/// these, and the last one out has to be the truth.
+async fn tell_away(room: &Arc<Room>, state: &Mutex<State>) {
+    let away = {
+        let s = state.lock();
+        if !is_current(&s, room) {
+            return;
+        }
+        s.away
+    };
+    if let Err(e) = set_attribute(room, AWAY, if away { "1" } else { "" }).await {
+        tracing::warn!("away attribute: {e}");
+    }
+}
+
 /// What the server said on [`POKE_TOPIC`], if it's something this app
 /// knows and it carries `yours`, the key the server gave you for this call.
 /// Without a key (an older server) nothing is believed.
@@ -2329,6 +2343,22 @@ async fn connect(
                 "track mute changed"
             );
         }
+        // Away, nothing of the call comes in. A track subscribed all the
+        // same (it was on its way, or published since and subscribed before
+        // it could be turned away) is silenced and sent back, and the app
+        // never hears of it: nothing to draw, nothing for the timeline.
+        if let RoomEvent::TrackSubscribed {
+            track, publication, ..
+        } = &event
+            && state.lock().away
+        {
+            // Silent at once: the server takes a moment to stop sending.
+            if let RemoteTrack::Audio(voice) = track {
+                voice.disable();
+            }
+            publication.set_subscribed(false);
+            continue;
+        }
         track_publications(&state, connection, &event);
         // Someone joining mid-recording, or starting or stopping.
         let attributes = match &event {
@@ -2372,14 +2402,11 @@ async fn connect(
             RoomEvent::TrackPublished { publication, .. } if state.lock().away => {
                 publication.set_subscribed(false);
             }
-            RoomEvent::TrackSubscribed {
-                track, publication, ..
-            } if state.lock().away => {
-                // Silent at once: the server takes a moment to stop sending.
-                if let RemoteTrack::Audio(voice) = track {
-                    voice.disable();
-                }
-                publication.set_subscribed(false);
+            // Connected anew (the network came back): the server may have
+            // forgotten that you're away, and the others would see you here.
+            RoomEvent::Reconnected if state.lock().away => {
+                let (room, state) = (room.clone(), state.clone());
+                tasks::spawn(async move { tell_away(&room, &state).await });
             }
             // Back from away, a voice may arrive on the track that was
             // silenced.

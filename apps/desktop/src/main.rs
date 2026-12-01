@@ -464,6 +464,7 @@ impl Shell {
         }
         let call = self.call.take();
         cx.defer(move |_| drop(call));
+        self.forget_ended_waiting(cx);
         // Back to the call that waited for you.
         if let Some(waiting) = self.waiting.take() {
             waiting.0.update(cx, |c, cx| c.come_back(cx));
@@ -502,6 +503,7 @@ impl Shell {
         if call.read(cx).room.id == room {
             return;
         }
+        self.forget_ended_waiting(cx);
         let back = self
             .waiting
             .as_ref()
@@ -538,6 +540,7 @@ impl Shell {
             self.call = Some(current);
             return;
         }
+        self.forget_ended_waiting(cx);
         let back = self
             .waiting
             .take_if(|(waiting, _)| waiting.read(cx).room.id == room.id);
@@ -578,6 +581,19 @@ impl Shell {
             self.leaving.push(waiting);
             self.name_waiting(cx);
             cx.notify();
+        }
+    }
+
+    /// The call on hold may have ended and still be here: it keeps its
+    /// place until its last words are in (your Mac transcribed it). It's
+    /// no call to come back to, so it goes with the ones being left.
+    fn forget_ended_waiting(&mut self, cx: &mut Context<Self>) {
+        let ended = self
+            .waiting
+            .take_if(|(waiting, _)| waiting.read(cx).status == call::Status::Ended);
+        if let Some(ended) = ended {
+            self.leaving.push(ended);
+            self.name_waiting(cx);
         }
     }
 

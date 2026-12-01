@@ -3054,19 +3054,24 @@ async fn a_poke_reaches_someone_in_another_call_and_is_taken_back_when_the_call_
     t.in_call("standup", &[&max_mac, "someone:else", &max_web]);
     // Strangers to the room, guests and yourself can't be poked, and a
     // guest pokes nobody: each is told the same as for a room that isn't there.
-    for (token, target) in [
-        (&anna, &lena_id),
-        (&anna, &guest_id),
-        (&anna, &anna_id),
-        (&guest, &max_id),
+    for (token, target, told) in [
+        (&anna, &lena_id, StatusCode::NOT_FOUND),
+        (&anna, &guest_id, StatusCode::NOT_FOUND),
+        (&anna, &anna_id, StatusCode::NOT_FOUND),
+        (&guest, &max_id, StatusCode::FORBIDDEN),
     ] {
         let (status, _, _) = t
             .req("POST", &poke, token, json!({"principal":target}))
             .await;
-        assert!(
-            matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
-            "{status}"
-        );
+        assert_eq!(status, told);
+    }
+    // Max, in the room but not in its call, learns nothing about who
+    // belongs to it: the same answer for a member and a stranger.
+    for target in [&anna_id, &lena_id] {
+        let (status, _, _) = t
+            .req("POST", &poke, &max, json!({"principal":target}))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
     }
     assert!(t.sent().is_empty());
     t.forget_poke_limits().await;

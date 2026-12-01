@@ -4,7 +4,7 @@
 //! Windows are views onto this model. Which windows exist follows from the
 //! mode and the participants; `sync_windows` opens and closes them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -418,6 +418,9 @@ pub struct Call {
     /// You stepped away into another call: this one waits, with no window,
     /// nothing of it heard or seen, and everyone in it told you're away.
     pub away: bool,
+    /// The shares that were on as you stepped away: back, they're shown
+    /// again without the timeline saying they started.
+    shared_before_away: HashSet<TrackKey>,
     /// How you come back: unmuted, and with your camera on.
     back_unmuted: bool,
     back_with_camera: bool,
@@ -601,6 +604,7 @@ impl Call {
             poke: None,
             poked: HashMap::new(),
             away: false,
+            shared_before_away: HashSet::new(),
             back_unmuted: false,
             back_with_camera: false,
             waiting: None,
@@ -1349,6 +1353,7 @@ impl Call {
         let taking_over = self.handover.is_some()
             && self.preparing.is_none()
             && self.status == Status::Connected
+            && !self.away
             && self.transcription.as_ref().is_some_and(|t| !t.mine);
         if !self.can_transcribe() && !taking_over {
             return;
@@ -1554,6 +1559,11 @@ impl Call {
         }
         tracing::info!(room = %self.room.id, "stepping away");
         self.away = true;
+        self.shared_before_away = self
+            .screens
+            .iter()
+            .map(|s| s.read(cx).key.clone())
+            .collect();
         self.back_unmuted = self.mic_on && !self.held;
         self.back_with_camera = self.camera != Camera::Off;
         self.held = false;
@@ -2003,7 +2013,11 @@ impl Call {
                         .member(&key.participant, cx)
                         .map(|m| m.read(cx).name.clone())
                         .unwrap_or_else(|| key.participant.clone());
-                    self.log(owner.clone(), Happened::StartedSharing, cx);
+                    // Back from away, a share that was on before you went
+                    // didn't start now.
+                    if !self.shared_before_away.remove(&key) {
+                        self.log(owner.clone(), Happened::StartedSharing, cx);
+                    }
                     let engine = &self.engine;
                     let screen = cx.new(|cx| {
                         let (mut video, sink) = Video::new(
@@ -2350,8 +2364,11 @@ impl Call {
                     .map(|m| m.read(cx).name.clone())
                     .unwrap_or_else(|| from.clone());
                 let accept_asks = Shell::global(cx).read(cx).store.transcription.accept_asks;
+                // Away, this Mac hears nothing of the call to transcribe.
                 let free = self.can_transcribe()
-                    || (handover && self.transcription.as_ref().is_some_and(|t| !t.mine));
+                    || (handover
+                        && !self.away
+                        && self.transcription.as_ref().is_some_and(|t| !t.mine));
                 if !free {
                     self.engine.answer_transcript_ask(&from, false);
                 } else {

@@ -70,6 +70,8 @@
   let absent = $state<(Person & { away: boolean })[]>([]);
   let pokeOpen = $state(false);
   let poked = $state<Record<string, string>>({});
+  // When each of those goes off screen again.
+  const pokedTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   const refresh = () => {
     if (!room) return;
@@ -135,7 +137,12 @@
           lines = [];
           transcriptOpen = false;
           showPoke(null);
+          // The next call starts with nothing of this one's pokes.
           people = [];
+          absent = [];
+          poked = {};
+          pokedTimers.forEach((timer) => clearTimeout(timer));
+          pokedTimers.clear();
           pokeOpen = false;
           status = 'idle';
         })
@@ -228,30 +235,45 @@
 
   /** Who else can join this room. Guests aren't told, and can't poke. */
   async function loadPeople() {
+    const call = room;
+    let found: Person[] = [];
     try {
-      people = (await api<RoomDetail>(`/rooms/${encodeURIComponent(roomName)}`)).people ?? [];
+      found = (await api<RoomDetail>(`/rooms/${encodeURIComponent(roomName)}`)).people ?? [];
     } catch {
-      people = [];
+      // Nobody to poke, then.
     }
+    // Left, or in another call by now: that one asks for its own.
+    if (!call || room !== call) return;
+    people = found;
     refresh();
   }
 
   async function pokeSomeone(person: Person) {
+    const call = room;
+    if (!call) return;
     const first = person.name.split(' ')[0];
+    clearTimeout(pokedTimers.get(person.id));
     poked[person.id] = 'Poking…';
+    let said: string;
     try {
       const { reached, here } = await api<{ reached: boolean; here: boolean }>(
         `/rooms/${encodeURIComponent(roomName)}/poke`,
         { principal: person.id },
       );
-      poked[person.id] = reached ? `${first} is poked`
+      said = reached ? `${first} is poked`
         : here ? `${first} is in the call already`
         : `${first} isn't in a call, so a poke can't reach them yet`;
     } catch (e) {
-      poked[person.id] = (e as Error).message;
+      said = (e as Error).message;
     }
+    // Left, or in another call by now: this answer is no longer its business.
+    if (room !== call) return;
+    poked[person.id] = said;
     // The server takes one poke per person every ten seconds.
-    setTimeout(() => delete poked[person.id], 12_000);
+    pokedTimers.set(person.id, setTimeout(() => {
+      pokedTimers.delete(person.id);
+      delete poked[person.id];
+    }, 12_000));
   }
 
   /** Anyone can stop the transcript, for everyone. */
