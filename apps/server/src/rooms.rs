@@ -136,11 +136,6 @@ pub async fn detail(
         return Err(AppError::missing());
     }
     let mut result = json!({"room":r});
-    // Who else could be in a call here, for an account to poke: they meet in
-    // the room's calls anyway.
-    if has_access && p.kind == "user" {
-        result["people"] = json!(people(&mut db, &r, &p.id).await?);
-    }
     if r.owner == p.id {
         #[derive(Serialize, FromRow)]
         struct Member {
@@ -160,6 +155,20 @@ pub async fn detail(
         let invites: Vec<Invite> = sqlx::query_as("SELECT hash,kind,email,expires FROM room_invites WHERE room=? AND used_by IS NULL AND expires>?").bind(&id).bind(now()).fetch_all(&mut *db).await?;
         result["members"] = json!(members);
         result["invites"] = json!(invites);
+    }
+    // Who else could be in the call, for an account to poke. Only for
+    // someone who is in it: in a public room that's anyone who ever joined,
+    // and a link alone shouldn't list them.
+    if has_access && p.kind == "user" {
+        drop(db);
+        let here = connections(&s, &r.id).await.unwrap_or_default();
+        if here
+            .iter()
+            .any(|(identity, _)| media_principal(identity) == p.id)
+        {
+            let mut db = s.db.acquire().await?;
+            result["people"] = json!(people(&mut db, &r, &p.id).await?);
+        }
     }
     Ok(Json(result))
 }
@@ -467,6 +476,7 @@ pub async fn join(
         url: s.config.signaling_url(&h).to_owned(),
         token,
         identity,
+        poke_key: Some(poke_key(&s, &p.id)),
     }))
 }
 /// Called by nginx auth_request on *every* LiveKit signaling handshake, including
@@ -739,9 +749,30 @@ pub(crate) const POKE_WATCH: Duration = if cfg!(test) {
     Duration::from_secs(5)
 };
 
-/// Calls people were poked into: who, and until when (unix seconds) the
-/// call is looked after. One task per room.
-pub type Pokes = Arc<std::sync::Mutex<HashMap<String, (HashSet<String>, i64)>>>;
+/// Calls people were poked into: who, and when (unix ms). One task per
+/// room looks after it, for as long as the room is in here.
+pub type Pokes = Arc<std::sync::Mutex<HashMap<String, HashMap<String, u64>>>>;
+
+/// How long one poke, or taking pokes back, may spend asking LiveKit.
+const POKE_BUDGET: Duration = Duration::from_secs(8);
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+/// What the server's pokes to `principal` carry, and nobody else's: their
+/// app got it as it joined its call, and takes no poke without it. Anyone
+/// in a call can send data on the pokes' topic.
+fn poke_key(s: &AppState, principal: &str) -> String {
+    let mut key = hash(&format!(
+        "cubie.poke:{principal}:{}",
+        s.config.livekit_api_secret
+    ));
+    key.truncate(32);
+    key
+}
 
 #[derive(Serialize, FromRow)]
 struct Person {
@@ -783,16 +814,23 @@ async fn connections(s: &AppState, room: &str) -> Result<Vec<(String, bool)>> {
         })
         .collect())
 }
-/// Send `message` to `principal` wherever they are in a call now: to each
-/// of their connections, in every room. Whether there was one.
-async fn tell(s: &AppState, principal: &str, message: &PokeMessage) -> Result<bool> {
+/// Send each of `principals` their `message` wherever they are in a call
+/// now: to each of their connections, in every room. Who was reached. A
+/// room that can't be asked is passed over, and counts as an error only
+/// when nobody was reached at all.
+async fn tell(
+    s: &AppState,
+    principals: &[String],
+    message: impl Fn(String) -> PokeMessage,
+) -> Result<HashSet<String>> {
+    let deadline = tokio::time::Instant::now() + POKE_BUDGET;
     let grants = VideoGrants {
         room_list: true,
         ..Default::default()
     };
     let rooms = room_service(s, "ListRooms", grants, json!({})).await?;
-    let data = base64(&serde_json::to_vec(message)?);
-    let mut reached = false;
+    let mut reached = HashSet::new();
+    let mut failed = None;
     for room in rooms
         .as_ref()
         .and_then(|rooms| rooms["rooms"].as_array())
@@ -800,25 +838,52 @@ async fn tell(s: &AppState, principal: &str, message: &PokeMessage) -> Result<bo
         .flatten()
         .filter_map(|room| room["name"].as_str())
     {
-        let theirs: Vec<String> = connections(s, room)
-            .await?
-            .into_iter()
-            .map(|(identity, _)| identity)
-            .filter(|identity| media_principal(identity) == principal)
-            .collect();
-        if theirs.is_empty() {
-            continue;
-        }
-        let grants = VideoGrants {
-            room_admin: true,
-            room: room.to_owned(),
-            ..Default::default()
+        let scan = async {
+            let here = connections(s, room).await?;
+            for principal in principals {
+                let theirs: Vec<&str> = here
+                    .iter()
+                    .map(|(identity, _)| identity.as_str())
+                    .filter(|identity| media_principal(identity) == principal)
+                    .collect();
+                if theirs.is_empty() {
+                    continue;
+                }
+                let grants = VideoGrants {
+                    room_admin: true,
+                    room: room.to_owned(),
+                    ..Default::default()
+                };
+                let data = base64(&serde_json::to_vec(&message(poke_key(s, principal)))?);
+                let body = json!({"room":room,"data":data,"kind":"RELIABLE","destination_identities":theirs,"topic":POKE_TOPIC});
+                // The room may have closed since it was listed.
+                if room_service(s, "SendData", grants, body).await?.is_some() {
+                    reached.insert(principal.clone());
+                }
+            }
+            Ok(())
         };
-        let body = json!({"room":room,"data":data,"kind":"RELIABLE","destination_identities":theirs,"topic":POKE_TOPIC});
-        // The room may have closed since it was listed.
-        reached |= room_service(s, "SendData", grants, body).await?.is_some();
+        match tokio::time::timeout_at(deadline, scan).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                let e: AppError = e;
+                tracing::warn!(room, "poke: {}", e.message);
+                failed = Some(e);
+            }
+            Err(_) => {
+                tracing::warn!(room, "poke: out of time");
+                failed = Some(AppError::new(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Call service is slow. Try again.",
+                ));
+                break;
+            }
+        }
     }
-    Ok(reached)
+    match failed {
+        Some(e) if reached.is_empty() => Err(e),
+        _ => Ok(reached),
+    }
 }
 /// Standard base64, padded: how LiveKit's JSON API takes bytes.
 fn base64(bytes: &[u8]) -> String {
@@ -868,27 +933,12 @@ pub async fn poke(
         if !allowed(&mut db, &r, &p.id).await? {
             return Err(AppError::missing());
         }
-        // Anyone else gets the same answer as a room that isn't there: who
-        // has an account stays unsaid.
-        let invited = people(&mut db, &r, &p.id)
-            .await?
-            .iter()
-            .any(|person| person.id == req.principal);
-        if !invited {
-            return Err(AppError::missing());
-        }
         r
     };
     auth::rate(&s, &format!("poke:{}", p.id), 30, 600).await?;
-    // The same person again: not more than every ten seconds.
-    auth::rate(
-        &s,
-        &format!("poke:{}:{}:{}", p.id, req.principal, r.id),
-        1,
-        10,
-    )
-    .await?;
-    // A poke says a call is on and you're wanted in it: both have to be true.
+    // A poke says a call is on and you're wanted in it: both have to be
+    // true. Asked before who's invited, so only someone in the call learns
+    // whether an account belongs to the room.
     let here = connections(&s, &r.id).await?;
     let present = |principal: &str| {
         here.iter()
@@ -897,46 +947,69 @@ pub async fn poke(
     if !present(&p.id) {
         return Err(AppError::forbidden("Join the call to poke people into it"));
     }
+    // Anyone else gets the same answer as a room that isn't there: who
+    // has an account stays unsaid.
+    let invited = people(&mut *s.db.acquire().await?, &r, &p.id)
+        .await?
+        .iter()
+        .any(|person| person.id == req.principal);
+    if !invited {
+        return Err(AppError::missing());
+    }
+    // The same person again: not more than every ten seconds.
+    auth::rate(
+        &s,
+        &format!("poke:{}:{}:{}", p.id, req.principal, r.id),
+        1,
+        10,
+    )
+    .await?;
     if present(&req.principal) {
         return Ok(Json(json!({"reached":false,"here":true})));
     }
-    let message = PokeMessage::Poke {
+    let at = now_ms();
+    let message = |key| PokeMessage::Poke {
         room: r.id.clone(),
         room_name: r.name.clone(),
         from: auth::shown_name(&p.name, p.email.as_deref()),
+        at,
+        key,
     };
-    let reached = tell(&s, &req.principal, &message).await?;
+    let reached = !tell(&s, std::slice::from_ref(&req.principal), message)
+        .await?
+        .is_empty();
     if reached {
-        watch_call(&s, &r.id, &req.principal);
+        watch_call(&s, &r.id, &req.principal, at);
     }
     Ok(Json(json!({"reached":reached,"here":false})))
 }
-/// Look after `room`'s call for `principal`, who was poked into it: once
-/// nobody is left in it, their app is told, and takes the poke off screen.
-fn watch_call(s: &AppState, room: &str, principal: &str) {
-    let until = now() + (POKE_LIFETIME_MS / 1000) as i64;
-    let mut pokes = s.pokes.lock().unwrap();
-    if let Some((people, deadline)) = pokes.get_mut(room) {
-        people.insert(principal.to_owned());
-        *deadline = until;
-        return;
+/// Look after `room`'s call for `principal`, who was poked into it at `at`:
+/// once nobody is left in it, their app is told, and takes the poke off
+/// screen.
+fn watch_call(s: &AppState, room: &str, principal: &str, at: u64) {
+    {
+        let mut pokes = s.pokes.lock().unwrap();
+        let watched = pokes.contains_key(room);
+        pokes
+            .entry(room.to_owned())
+            .or_default()
+            .insert(principal.to_owned(), at);
+        if watched {
+            return;
+        }
     }
-    pokes.insert(
-        room.to_owned(),
-        (HashSet::from([principal.to_owned()]), until),
-    );
     let (s, room) = (s.clone(), room.to_owned());
     tokio::spawn(async move {
+        // The room is in the map for as long as this task looks after it:
+        // a poke meanwhile joins the others, and starts no second task.
         loop {
             tokio::time::sleep(POKE_WATCH).await;
-            // Past its time, the apps have taken the poke away themselves.
-            let live = |pokes: &HashMap<String, (HashSet<String>, i64)>| {
-                pokes.get(&room).is_some_and(|(_, until)| *until > now())
-            };
-            if !live(&s.pokes.lock().unwrap()) {
-                s.pokes.lock().unwrap().remove(&room);
+            // Past their time, the apps have taken the pokes away themselves.
+            let fresh = now_ms().saturating_sub(POKE_LIFETIME_MS);
+            if forget_pokes(&s.pokes, &room, |at| at <= fresh).1 {
                 return;
             }
+            let seen = now_ms();
             // A look that failed says nothing: look again.
             let Ok(here) = connections(&s, &room).await else {
                 continue;
@@ -944,14 +1017,44 @@ fn watch_call(s: &AppState, room: &str, principal: &str) {
             if here.iter().any(|(_, away)| !away) {
                 continue;
             }
-            let poked = s.pokes.lock().unwrap().remove(&room);
-            let over = PokeMessage::Over { room: room.clone() };
-            for principal in poked.into_iter().flat_map(|(people, _)| people) {
-                if let Err(e) = tell(&s, &principal, &over).await {
-                    tracing::warn!(room = %room, "poke over: {}", e.message);
-                }
+            // Nobody was there at `seen`: the pokes up to then are over.
+            // One that came since is for a call that's on again.
+            let (over, done) = forget_pokes(&s.pokes, &room, |at| at <= seen);
+            let message = |key| PokeMessage::Over {
+                room: room.clone(),
+                at: seen,
+                key,
+            };
+            if !over.is_empty()
+                && let Err(e) = tell(&s, &over, message).await
+            {
+                tracing::warn!(room = %room, "poke over: {}", e.message);
             }
-            return;
+            if done {
+                return;
+            }
         }
     });
+}
+/// Take the pokes into `room` that are `gone` (by when they were sent) out
+/// of `pokes`: who they were for, and whether none is left. Then the room
+/// goes too, and its task with it: the next poke starts another.
+fn forget_pokes(pokes: &Pokes, room: &str, gone: impl Fn(u64) -> bool) -> (Vec<String>, bool) {
+    let mut pokes = pokes.lock().unwrap();
+    let Some(poked) = pokes.get_mut(room) else {
+        return (Vec::new(), true);
+    };
+    let mut forgotten = Vec::new();
+    poked.retain(|principal, at| {
+        let gone = gone(*at);
+        if gone {
+            forgotten.push(principal.clone());
+        }
+        !gone
+    });
+    let done = poked.is_empty();
+    if done {
+        pokes.remove(room);
+    }
+    (forgotten, done)
 }

@@ -13,6 +13,10 @@ pub struct JoinInfo {
     /// LiveKit WebSocket URL as reachable from the client.
     pub url: String,
     pub token: String,
+    /// What the server's pokes to you carry ([`PokeMessage`]): yours alone.
+    /// Absent on older servers, which don't poke.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poke_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -37,8 +41,10 @@ pub const TRANSCRIPT_TOPIC: &str = "quipcall.transcript";
 pub const LAST_WORDS_MS: u64 = 15_000;
 
 /// The LiveKit topic the server pokes people on. Apps take a message on it
-/// only when it has no sender: LiveKit names the participant on everything a
-/// participant sends, so one without a name came from the server.
+/// only when it carries the key the server gave them as they joined
+/// ([`JoinInfo::poke_key`]), which nobody else in the call has. That it has
+/// no sender isn't proof: LiveKit names the participant on everything a
+/// participant sends, but the SDKs show one who has just left as nobody.
 pub const POKE_TOPIC: &str = "cubie.poke";
 /// The participant attribute that says someone stepped away from the call
 /// (into another one) without leaving it: "1". Everyone's app shows it.
@@ -56,9 +62,22 @@ pub enum PokeMessage {
         room: String,
         room_name: String,
         from: String,
+        /// When, by the server's clock (unix ms).
+        #[serde(default)]
+        at: u64,
+        /// Your [`JoinInfo::poke_key`].
+        #[serde(default)]
+        key: String,
     },
-    /// The call in `room` is over: nobody is left to join.
-    Over { room: String },
+    /// The call in `room` is over: nobody is left to join. Takes back the
+    /// pokes into it up to `at`; one sent since is for a call that's on again.
+    Over {
+        room: String,
+        #[serde(default)]
+        at: u64,
+        #[serde(default)]
+        key: String,
+    },
 }
 
 /// A message on [`TRANSCRIPT_TOPIC`]. The Mac that transcribes a call sends
@@ -120,15 +139,20 @@ mod tests {
             room: "family".into(),
             room_name: "Family".into(),
             from: "Anna".into(),
+            at: 1_762_700_000_000,
+            key: "k".into(),
         };
         assert_eq!(
             serde_json::to_string(&poke).unwrap(),
-            r#"{"type":"poke","room":"family","room_name":"Family","from":"Anna"}"#
+            r#"{"type":"poke","room":"family","room_name":"Family","from":"Anna","at":1762700000000,"key":"k"}"#
         );
+        // Without a key it reads, as one nobody may believe.
         assert_eq!(
             serde_json::from_str::<PokeMessage>(r#"{"type":"over","room":"family"}"#).unwrap(),
             PokeMessage::Over {
-                room: "family".into()
+                room: "family".into(),
+                at: 0,
+                key: String::new(),
             }
         );
     }

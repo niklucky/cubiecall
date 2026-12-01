@@ -230,10 +230,14 @@ pub enum Event {
         room: String,
         room_name: String,
         from: String,
+        /// When, by the server's clock (unix ms).
+        at: u64,
     },
-    /// The call in `room` that you were poked into is over.
+    /// The call in `room` that you were poked into is over: the pokes into
+    /// it up to `at` have nothing to join. One sent since still stands.
     PokeOver {
         room: String,
+        at: u64,
     },
     Error(String),
 }
@@ -332,6 +336,14 @@ struct State {
     /// unless it's turned on again first.
     camera_unwanted: bool,
     screen: Option<screen::ScreenShare>,
+    /// Counts every share start and every Stop: a start that finds the
+    /// count moved on was overtaken, and takes its share down again.
+    screen_asks: u64,
+    /// The same for your recording.
+    recording_asks: u64,
+    /// What the server's pokes to you carry in this call
+    /// ([`JoinInfo::poke_key`]).
+    poke_key: Option<String>,
     /// Remote video publications, for per-tile quality control.
     videos: HashMap<TrackKey, RemoteTrackPublication>,
     /// Remote microphones, so someone listening (a recording) can hear them.
@@ -520,8 +532,15 @@ impl Engine {
     pub fn disconnect(&self) {
         // Everything of this call leaves the state now, the audio device too:
         // a call connected before the goodbye below finishes has its own.
+        // LiveKit spawns tokio tasks internally; UI threads have no runtime.
+        let _rt = self.rt().enter();
         let (room, audio, screen, camera, recorder, transcribing, outgoing) = {
             let mut s = self.state.lock();
+            // Not a word more from you, from now: the goodbye below can
+            // take seconds, and the next call may have the microphone by then.
+            if let Some(mic) = &s.mic {
+                mic.mute();
+            }
             forget_call(&mut s);
             // Forget goodbyes already said. `peek` would only see ones
             // something awaited, so poll them.
@@ -636,6 +655,11 @@ impl Engine {
         let mut tracks = 0;
         for participant in room.remote_participants().values() {
             for publication in participant.track_publications().values() {
+                // Silent at once: the server takes a moment to stop
+                // sending. Back, a voice comes on a track of its own.
+                if away && let Some(RemoteTrack::Audio(voice)) = publication.track() {
+                    voice.disable();
+                }
                 publication.set_subscribed(!away);
                 tracks += 1;
             }
@@ -796,13 +820,24 @@ impl Engine {
         let state = self.state.clone();
         let events = self.events.clone();
         let handle = self.tasks.clone();
+        // Counted now, not in the task: a Stop right after this call
+        // overtakes it, whichever of the two runs first.
+        let ask = {
+            let mut s = self.state.lock();
+            s.screen_asks += 1;
+            s.screen_asks
+        };
         self.tasks.spawn(async move {
             let result = async {
                 let (room, connection, previous) = {
                     let mut s = state.lock();
+                    anyhow::ensure!(s.screen_asks == ask, Gone);
                     let room = s.room.clone().context("not in a call")?;
                     (room, s.connection, s.screen.take())
                 };
+                // Still this start: not stopped (or started again) since,
+                // and its call goes on.
+                let ours = move |s: &State| s.connection == connection && s.screen_asks == ask;
                 if let Some(previous) = previous {
                     previous.unpublish(&room).await;
                 }
@@ -822,18 +857,15 @@ impl Engine {
                     on_fail,
                 )
                 .await
-                // Failing for a connection that's gone tells the next nothing.
-                .map_err(|e| {
-                    if state.lock().connection == connection {
-                        e
-                    } else {
-                        Gone.into()
-                    }
-                })?;
-                // The connection may have gone while it started.
+                // Failing for a connection that's gone, or after Stop, tells
+                // nobody anything.
+                .map_err(|e| if ours(&state.lock()) { e } else { Gone.into() })?;
+                // The connection may have gone while it started, or Stop
+                // came (stepping away into another call stops it too): then
+                // nobody sees a frame of it.
                 let stale = {
                     let mut s = state.lock();
-                    if s.connection == connection {
+                    if ours(&s) {
                         s.screen = Some(share);
                         None
                     } else {
@@ -848,7 +880,7 @@ impl Engine {
             }
             .await;
             if result.as_ref().is_err_and(|e| e.is::<Gone>()) {
-                tracing::info!("a screen share for a connection that's gone");
+                tracing::info!("a screen share overtaken by Stop, or for a connection that's gone");
                 return;
             }
             let event = match result {
@@ -863,6 +895,8 @@ impl Engine {
     }
 
     pub fn stop_screen_share(&self) {
+        // A share still starting is stopped too: it sees the count moved on.
+        self.state.lock().screen_asks += 1;
         self.tasks.spawn(stop_screen_share(
             self.state.clone(),
             self.events.clone(),
@@ -912,26 +946,41 @@ impl Engine {
         let events = self.events.clone();
         let handle = self.tasks.clone();
         let with_screen = screen.is_some();
+        // Counted now, not in the task: a Stop right after this call
+        // overtakes it, whichever of the two runs first.
+        let ask = {
+            let mut s = self.state.lock();
+            s.recording_asks += 1;
+            s.recording_asks
+        };
         self.tasks.spawn(async move {
-            let event =
-                match start_recording(&state, &handle, &events, path, screen, each_voice).await {
-                    Ok(path) => Event::RecordingStarted {
-                        path,
-                        screen: with_screen,
-                    },
-                    Err(e) => Event::RecordingFailed {
-                        message: format!("{e:#}"),
-                        path: None,
-                    },
-                };
+            let started =
+                start_recording(&state, &handle, &events, path, screen, each_voice, ask).await;
+            let event = match started {
+                Ok(path) => Event::RecordingStarted {
+                    path,
+                    screen: with_screen,
+                },
+                // Stopped before it started: whoever stopped it knows.
+                Err(e) if e.is::<Gone>() => {
+                    tracing::info!("a recording overtaken by Stop");
+                    return;
+                }
+                Err(e) => Event::RecordingFailed {
+                    message: format!("{e:#}"),
+                    path: None,
+                },
+            };
             let _ = events.send(event).await;
         });
     }
 
-    /// Finish your recording; [`Event::RecordingSaved`] follows.
+    /// Finish your recording; [`Event::RecordingSaved`] follows. One that's
+    /// still starting never starts, and nothing follows.
     pub fn stop_recording(&self) {
         let (room, recorder) = {
             let mut s = self.state.lock();
+            s.recording_asks += 1;
             (s.room.clone(), s.recorder.take())
         };
         let Some(recorder) = recorder else { return };
@@ -1590,9 +1639,18 @@ async fn start_recording(
     path: PathBuf,
     screen: Option<(SourceId, ScreenSharePreset)>,
     each_voice: bool,
+    ask: u64,
 ) -> anyhow::Result<PathBuf> {
     let room = state.lock().room.clone().context("not in a call")?;
     anyhow::ensure!(state.lock().recorder.is_none(), "you're already recording");
+    // Nothing is captured for a call that's over (nobody would see it),
+    // nor once Stop came: stepping away into another call stops it too.
+    let still = || -> anyhow::Result<()> {
+        let s = state.lock();
+        anyhow::ensure!(is_current(&s, &room), "call ended");
+        anyhow::ensure!(s.recording_asks == ask, Gone);
+        Ok(())
+    };
     // "Design review 2026-11-10 10.02 voices/Anna Petrova.m4a".
     let voices = each_voice.then(|| {
         let stem = path.file_stem().map_or_else(
@@ -1626,16 +1684,12 @@ async fn start_recording(
     }) {
         anyhow::bail!("{} is already recording this call", p.name());
     }
+    still()?;
     // Everyone sees it before a single frame is kept.
     let kind = if screen.is_some() { "screen" } else { "audio" };
     set_attribute(&room, RECORDING, kind)
         .await
         .context("couldn't let the others know, so nothing is recorded")?;
-    // Nothing is captured for a call that's over: nobody would see it.
-    let still = || -> anyhow::Result<()> {
-        anyhow::ensure!(is_current(&state.lock(), &room), "call ended");
-        Ok(())
-    };
     let screen = match async {
         still()?;
         let screen = capture_for_recording(screen).await?;
@@ -1696,10 +1750,11 @@ async fn start_recording(
         }
     };
     let path = recorder.path().to_owned();
-    // The call may have ended while the file was being created.
+    // The call may have ended while the file was being created, or Stop
+    // came: under one lock with Stop, so it's one or the other.
     let stale = {
         let mut s = state.lock();
-        if is_current(&s, &room) {
+        if is_current(&s, &room) && s.recording_asks == ask {
             s.recorder = Some(recorder);
             None
         } else {
@@ -1708,6 +1763,13 @@ async fn start_recording(
     };
     if let Some(recorder) = stale {
         let _ = tokio::task::spawn_blocking(move || recorder.stop()).await;
+        // Stopped, in a call that goes on: the others stop seeing it.
+        if let Err(e) = still() {
+            if e.is::<Gone>() {
+                let _ = set_attribute(&room, RECORDING, "").await;
+            }
+            return Err(e);
+        }
         anyhow::bail!("call ended");
     }
     Ok(path)
@@ -1722,19 +1784,26 @@ async fn set_attribute(room: &Room, key: &str, value: &str) -> anyhow::Result<()
     Ok(())
 }
 
-/// What the server said on [`POKE_TOPIC`], if it's something this app knows.
-fn poke_event(payload: &[u8]) -> Option<Event> {
+/// What the server said on [`POKE_TOPIC`], if it's something this app
+/// knows and it carries `yours`, the key the server gave you for this call.
+/// Without a key (an older server) nothing is believed.
+fn poke_event(payload: &[u8], yours: Option<&str>) -> Option<Event> {
+    let yours = yours.filter(|key| !key.is_empty())?;
     Some(match serde_json::from_slice(payload).ok()? {
         PokeMessage::Poke {
             room,
             room_name,
             from,
-        } => Event::Poked {
+            at,
+            key,
+        } if key == yours => Event::Poked {
             room,
             room_name,
             from,
+            at,
         },
-        PokeMessage::Over { room } => Event::PokeOver { room },
+        PokeMessage::Over { room, at, key } if key == yours => Event::PokeOver { room, at },
+        _ => return None,
     })
 }
 
@@ -2122,6 +2191,7 @@ async fn connect(
         if s.connection == connection {
             s.room = Some(room.clone());
             s.audio = audio.clone();
+            s.poke_key = join.poke_key.clone();
             s.mine
                 .insert(room.local_participant().identity().to_string());
             Some((
@@ -2224,6 +2294,10 @@ async fn connect(
                         audio_tap::set_mic_live(&s.hub, enabled);
                         // Under the lock: a click from now on is told after it.
                         let _ = events.try_send(Event::MicChanged { enabled });
+                    } else {
+                        // Left while it was being published: the room is
+                        // closing, and hears nothing meanwhile.
+                        mic.mute();
                     }
                 }
                 Err(e) => {
@@ -2280,15 +2354,16 @@ async fn connect(
             } if topic == TRANSCRIPT_TOPIC => {
                 on_transcript(&state, &events, from, payload).await;
             }
-            // From the server: LiveKit names the participant on whatever a
-            // participant sends, so nobody in the call can make one up.
+            // From the server, by the key only it and you have. No sender
+            // isn't enough: someone who has just left shows as nobody too.
             RoomEvent::DataReceived {
                 payload,
                 topic: Some(topic),
                 participant: None,
                 ..
             } if topic == POKE_TOPIC => {
-                if let Some(event) = poke_event(payload) {
+                let key = state.lock().poke_key.clone();
+                if let Some(event) = poke_event(payload, key.as_deref()) {
                     let _ = events.send(event).await;
                 }
             }
@@ -2415,6 +2490,7 @@ fn forget_call(s: &mut State) {
     s.camera_starting = None;
     s.camera_unwanted = false;
     s.away = false;
+    s.poke_key = None;
     s.videos.clear();
     s.mics.clear();
     for (_, task) in s.mic_streams.drain() {
@@ -2795,18 +2871,34 @@ mod tests {
 
     #[test]
     fn pokes_are_read_and_anything_else_is_dropped() {
-        let poke = br#"{"type":"poke","room":"family","room_name":"Family","from":"Anna"}"#;
+        let poke = br#"{"type":"poke","room":"family","room_name":"Family","from":"Anna","at":7,"key":"mine"}"#;
         assert!(matches!(
-            poke_event(poke),
-            Some(Event::Poked { room, room_name, from })
+            poke_event(poke, Some("mine")),
+            Some(Event::Poked { room, room_name, from, at: 7 })
                 if room == "family" && room_name == "Family" && from == "Anna"
         ));
+        let over = br#"{"type":"over","room":"family","at":9,"key":"mine"}"#;
         assert!(matches!(
-            poke_event(br#"{"type":"over","room":"family"}"#),
-            Some(Event::PokeOver { room }) if room == "family"
+            poke_event(over, Some("mine")),
+            Some(Event::PokeOver { room, at: 9 }) if room == "family"
         ));
-        assert!(poke_event(br#"{"type":"later","room":"family"}"#).is_none());
-        assert!(poke_event(b"poke").is_none());
+        // Someone in the call made it up: they don't have your key. Nor
+        // does anyone when the server gave none.
+        for yours in [Some("theirs"), Some(""), None] {
+            assert!(poke_event(poke, yours).is_none());
+            assert!(poke_event(over, yours).is_none());
+        }
+        let keyless = br#"{"type":"poke","room":"family","room_name":"Family","from":"Anna"}"#;
+        assert!(poke_event(keyless, Some("mine")).is_none());
+        assert!(poke_event(keyless, Some("")).is_none());
+        assert!(
+            poke_event(
+                br#"{"type":"later","room":"family","key":"mine"}"#,
+                Some("mine")
+            )
+            .is_none()
+        );
+        assert!(poke_event(b"poke", Some("mine")).is_none());
     }
 
     #[test]

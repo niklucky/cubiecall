@@ -488,7 +488,14 @@ impl Shell {
 
     /// Someone wants you in `room`'s call: the call you're in says so,
     /// unless that's the one.
-    pub fn poked(&mut self, room: String, room_name: String, from: String, cx: &mut Context<Self>) {
+    pub fn poked(
+        &mut self,
+        room: String,
+        room_name: String,
+        from: String,
+        at: u64,
+        cx: &mut Context<Self>,
+    ) {
         let Some(call) = self.call() else {
             return;
         };
@@ -504,14 +511,15 @@ impl Shell {
             room_name,
             from,
             back,
+            at,
         };
         call.update(cx, |c, cx| c.show_poke(poke, cx));
     }
 
     /// The call in `room` you were poked into is over.
-    pub fn poke_over(&mut self, room: &str, cx: &mut Context<Self>) {
+    pub fn poke_over(&mut self, room: &str, at: u64, cx: &mut Context<Self>) {
         if let Some(call) = self.call() {
-            call.update(cx, |c, cx| c.poke_over(room, cx));
+            call.update(cx, |c, cx| c.poke_over(room, at, cx));
         }
     }
 

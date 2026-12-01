@@ -22,7 +22,7 @@
     type Tile,
   } from './call';
   import { api, type Person, type RoomDetail } from './api';
-  import { AWAY_ATTRIBUTE, POKE_LIFETIME_MS, POKE_TOPIC, chime, notHere, pokeIn, type Poke } from './poke';
+  import { AWAY_ATTRIBUTE, POKE_LIFETIME_MS, POKE_TOPIC, chime, notHere, pokeAfter, pokeIn, type Poke } from './poke';
   import {
     TRANSCRIPT_TOPIC,
     Transcribers,
@@ -62,6 +62,8 @@
   // Someone wants you in another call: until you answer, or it ends.
   let poke = $state<Poke | null>(null);
   let pokeTimer: ReturnType<typeof setTimeout> | undefined;
+  // On the way from one call into the one you were poked into: its name.
+  let switching = $state('');
   // Who can join this room (accounts see it), who of them isn't here, and
   // what became of your pokes.
   let people = $state<Person[]>([]);
@@ -105,7 +107,7 @@
     try {
       name = name.trim() || 'Guest';
       localStorage.setItem('cubie.name', name);
-      const { url, token } = await requestJoin(roomName.trim());
+      const { url, token, poke_key: pokeKey } = await requestJoin(roomName.trim());
       const r = new Room({
         adaptiveStream: true,
         dynacast: true,
@@ -138,14 +140,14 @@
           status = 'idle';
         })
         .on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
-          // From the server only: nobody in the call can make one up.
-          if (topic === POKE_TOPIC && !participant) {
-            const message = pokeIn(payload);
-            if (message?.type === 'poke' && message.poke.room !== r.name) {
-              if (poke?.room !== message.poke.room || poke.from !== message.poke.from) chime();
-              showPoke(message.poke);
-            } else if (message?.type === 'over' && poke?.room === message.room) {
-              showPoke(null);
+          // From the server only, by the key it gave this page: anyone in
+          // the call can send on the topic.
+          if (topic === POKE_TOPIC) {
+            const message = participant ? null : pokeIn(payload, pokeKey);
+            const next = message ? pokeAfter(poke, message, r.name) : poke;
+            if (next !== poke) {
+              if (next && (poke?.room !== next.room || poke.from !== next.from)) chime();
+              showPoke(next);
             }
             return;
           }
@@ -195,12 +197,33 @@
     if (next) pokeTimer = setTimeout(() => (poke = null), POKE_LIFETIME_MS);
   }
 
-  /** Into the call you were poked into: this page leaves its call first. */
+  /** Into the call you were poked into, with the microphone and camera
+   *  as they are here. This page leaves its call first, so it asks before
+   *  that whether you can still get in there. */
   async function joinPoked() {
-    if (!poke) return;
-    const to = `/?room=${encodeURIComponent(poke.room)}`;
-    await room?.disconnect();
-    location.assign(to);
+    const to = poke;
+    if (!to || !room) return;
+    showPoke(null);
+    try {
+      await api<RoomDetail>(`/rooms/${encodeURIComponent(to.room)}`);
+    } catch (e) {
+      error = `Can't join “${to.roomName}”: ${(e as Error).message}`;
+      return;
+    }
+    const options = { microphone: micOn, camera: camOn };
+    // No lobby in between; if joining fails, the lobby is that room's.
+    switching = to.roomName;
+    history.replaceState(null, '', `/?room=${encodeURIComponent(to.room)}`);
+    try {
+      await room?.disconnect();
+      roomName = to.room;
+      roomTitle = to.roomName;
+      await join(options);
+    } catch {
+      // The lobby says why.
+    } finally {
+      switching = '';
+    }
   }
 
   /** Who else can join this room. Guests aren't told, and can't poke. */
@@ -296,7 +319,9 @@
 </script>
 
 <main class:call={status === 'connected'}>
-  {#if status !== 'connected'}
+  {#if switching}
+    <p class="switching" role="status">Joining “{switching}”…</p>
+  {:else if status !== 'connected'}
     <Lobby callError={error} {left} joining={status === 'joining'} onjoin={async (id, displayName, options, title) => { roomName = id; roomTitle = title; name = displayName; await join(options); }} />
   {:else}
     <header>
@@ -442,6 +467,7 @@
   .tile { position: relative; background: #1b1e25; border-radius: 8px; overflow: hidden; border: 2px solid transparent; min-height: 0; }
   .tile.speaking { border-color: #3fb950; }
   .tile.away { opacity: 0.45; }
+  .switching { margin: auto; color: #9aa3b2; }
   .poke { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 8px 16px; background: rgb(79 140 255 / 16%); }
   .pokes { display: flex; flex-direction: column; gap: 6px; align-items: center; padding: 8px 16px; border-top: 1px solid #262a33; }
   .pokes .muted { margin-left: 0; font-size: 12px; }

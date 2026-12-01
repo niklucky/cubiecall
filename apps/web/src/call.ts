@@ -49,7 +49,7 @@ export function screenShareOptions(
 
 /** The backend derives identity and grants from the current session. */
 export async function requestJoin(room: string) {
-  return api<{url: string; token: string; identity: string}>('/join', {room});
+  return api<{url: string; token: string; identity: string; poke_key?: string}>('/join', {room});
 }
 
 export interface Tile {

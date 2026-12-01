@@ -56,6 +56,9 @@ enum Confirm {
 #[derive(Clone)]
 enum Action {
     Load,
+    /// Load again without a word, for who can be poked: the server says
+    /// that only to someone in the room's call.
+    People,
     Create,
     Keep,
     Rename,
@@ -137,6 +140,9 @@ pub struct RoomAccess {
     /// The call you're in, if it's in this room: who's in it, and what
     /// became of your pokes.
     call: Option<(Entity<crate::call::Call>, Subscription)>,
+    /// The call the room was last loaded in, connected: its people to poke
+    /// are here.
+    loaded_in: Option<gpui::EntityId>,
     _subscriptions: Vec<Subscription>,
 }
 impl RoomAccess {
@@ -175,6 +181,7 @@ impl RoomAccess {
                     this.error = Some("Your account changed. Close and reopen this window.".into());
                 }
                 this.watch_call(cx);
+                this.load_people(cx);
                 cx.notify();
             }),
         ];
@@ -194,6 +201,7 @@ impl RoomAccess {
             copied: None,
             confirm: None,
             call: None,
+            loaded_in: None,
             _subscriptions: subscriptions,
         };
         this.watch_call(cx);
@@ -212,9 +220,27 @@ impl RoomAccess {
             != call.as_ref().map(Entity::entity_id)
         {
             self.call = call.map(|call| {
-                let changed = cx.observe(&call, |_, _, cx| cx.notify());
+                let changed = cx.observe(&call, |this, _, cx| {
+                    this.load_people(cx);
+                    cx.notify();
+                });
                 (call, changed)
             });
+        }
+    }
+    /// The call you're in here, once it's connected.
+    fn connected_call(&self, cx: &App) -> Option<gpui::EntityId> {
+        let (call, _) = self.call.as_ref()?;
+        (call.read(cx).status == crate::call::Status::Connected).then(|| call.entity_id())
+    }
+    /// Who can be poked comes only to someone in the call: the room loaded
+    /// before you were in it is loaded once more.
+    fn load_people(&mut self, cx: &mut Context<Self>) {
+        if self
+            .connected_call(cx)
+            .is_some_and(|call| self.loaded_in != Some(call))
+        {
+            self.run(Action::People, cx);
         }
     }
     /// Who can be poked into the call you're in here: everyone with an
@@ -266,10 +292,10 @@ impl RoomAccess {
         if self.busy || self.invalid_session || self.closed {
             return;
         }
-        if matches!(action, Action::Load) && self.id.is_none() {
+        if matches!(action, Action::Load | Action::People) && self.id.is_none() {
             return;
         }
-        if !matches!(action, Action::Load | Action::Create) && !self.owner(cx) {
+        if !matches!(action, Action::Load | Action::People | Action::Create) && !self.owner(cx) {
             return;
         }
         if matches!(action, Action::Create) && !self.can_create(cx) {
@@ -287,6 +313,8 @@ impl RoomAccess {
             cx.notify();
             return;
         }
+        // Every action ends by loading the room: in a call, with its people.
+        self.loaded_in = self.connected_call(cx);
         let args = self.args.clone();
         let id = self.id.clone();
         let kind = self.kind;
@@ -349,10 +377,10 @@ impl RoomAccess {
                             v.link = Some(link);
                             v.copied = None;
                         }
-                        if !mutation_failed {
+                        if !mutation_failed && !matches!(performed, Action::People) {
                             v.notice = Some(
                                 match performed {
-                                    Action::Load => "Room access refreshed.",
+                                    Action::Load | Action::People => "Room access refreshed.",
                                     Action::Create => "Room created.",
                                     Action::Keep => "Room kept. Its link no longer expires.",
                                     Action::Rename => "Room name saved.",
@@ -504,7 +532,7 @@ async fn execute(
     let path = format!("/rooms/{room_id}");
     let mut link = None;
     let mutation = match action {
-        Action::Load => Ok(json!({})),
+        Action::Load | Action::People => Ok(json!({})),
         Action::Create => unreachable!("handled above"),
         Action::Keep => request(&format!("{path}/keep"), Some(json!({})), "POST").await,
         Action::Rename => request(&path, Some(json!({"name":name})), "PATCH").await,

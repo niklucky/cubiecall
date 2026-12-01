@@ -249,6 +249,9 @@ pub struct Poke {
     pub from: String,
     /// It's the call you stepped away from: joining takes you back.
     pub back: bool,
+    /// When it was sent, by the server's clock (unix ms): the same poke
+    /// comes once per call you're in, and "over" takes back the ones before it.
+    pub at: u64,
 }
 
 /// "Anna wants you in Family", or back in it.
@@ -1236,7 +1239,10 @@ impl Call {
 
     /// Stop your recording; only you can.
     pub fn stop_recording(&mut self, cx: &mut Context<Self>) {
-        if self.recording.as_ref().is_some_and(Recording::is_mine) {
+        // One that's still starting never starts, and the engine says
+        // nothing more about it.
+        let starting = std::mem::take(&mut self.record_starting);
+        if starting || self.recording.as_ref().is_some_and(Recording::is_mine) {
             self.engine.stop_recording();
             cx.notify();
         }
@@ -1474,8 +1480,8 @@ impl Call {
     }
 
     /// Someone wants you in another call: say so, with a chime, until you
-    /// answer. The same poke again (it came by two connections, or they
-    /// pressed twice) changes nothing.
+    /// answer. The same poke again (it came by the call on hold too)
+    /// changes nothing; pressed again, it chimes again.
     pub fn show_poke(&mut self, poke: Poke, cx: &mut Context<Self>) {
         // Shown already, or this call is over and has nowhere to show it.
         if self.poke.as_ref() == Some(&poke) || self.status == Status::Ended {
@@ -1498,8 +1504,13 @@ impl Call {
     }
 
     /// The call in `room` is over: a poke into it has nothing to join.
-    pub fn poke_over(&mut self, room: &str, cx: &mut Context<Self>) {
-        if self.poke.take_if(|p| p.room == room).is_some() {
+    pub fn poke_over(&mut self, room: &str, at: u64, cx: &mut Context<Self>) {
+        // One sent since is for a call that's on again.
+        if self
+            .poke
+            .take_if(|p| p.room == room && p.at <= at)
+            .is_some()
+        {
             tracing::info!(room, "the call you were poked into is over");
             cx.notify();
         }
@@ -1867,6 +1878,12 @@ impl Call {
                 if lost && self.status == Status::Connected {
                     self.rejoin(&reason, cx);
                     windows_changed = true;
+                } else if self.status != Status::Ended && self.waiting.is_some() {
+                    // Gone for good (the room was closed, say), and a call
+                    // waits for you: back to it, not stuck here until Leave.
+                    tracing::warn!(reason, "the call is gone: back to the one on hold");
+                    self.leave(cx);
+                    return;
                 } else if self.status != Status::Ended {
                     self.fail(format!("disconnected: {reason}"), cx);
                 }
@@ -2474,14 +2491,17 @@ impl Call {
                 room,
                 room_name,
                 from,
+                at,
             } => {
                 cx.defer(move |cx| {
-                    Shell::global(cx).update(cx, |s, cx| s.poked(room, room_name, from, cx))
+                    Shell::global(cx).update(cx, |s, cx| s.poked(room, room_name, from, at, cx))
                 });
                 return;
             }
-            Event::PokeOver { room } => {
-                cx.defer(move |cx| Shell::global(cx).update(cx, |s, cx| s.poke_over(&room, cx)));
+            Event::PokeOver { room, at } => {
+                cx.defer(move |cx| {
+                    Shell::global(cx).update(cx, |s, cx| s.poke_over(&room, at, cx))
+                });
                 return;
             }
             // The network may still be waking up.
@@ -2765,6 +2785,7 @@ mod poke_tests {
             room_name: "Family".into(),
             from: "Anna Admin".into(),
             back: false,
+            at: 0,
         };
         assert_eq!(poke_question(&poke), "Anna wants you in Family");
         assert_eq!(poke_yes(&poke), "Join");

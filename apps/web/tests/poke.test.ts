@@ -1,21 +1,42 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { notHere, pokeIn } from '../src/poke.ts';
+import { notHere, pokeAfter, pokeIn } from '../src/poke.ts';
 
 const bytes = (value: unknown) => new TextEncoder().encode(typeof value === 'string' ? value : JSON.stringify(value));
 
-test('a poke and its end are read; anything else is dropped', () => {
-  assert.deepEqual(pokeIn(bytes({ type: 'poke', room: 'family', room_name: 'Family', from: 'Anna' })), {
+test('a poke and its end are read with your key; anything else is dropped', () => {
+  const poke = { type: 'poke', room: 'family', room_name: 'Family', from: 'Anna', at: 7, key: 'mine' };
+  assert.deepEqual(pokeIn(bytes(poke), 'mine'), {
     type: 'poke',
-    poke: { room: 'family', roomName: 'Family', from: 'Anna' },
+    poke: { room: 'family', roomName: 'Family', from: 'Anna', at: 7 },
   });
-  assert.deepEqual(pokeIn(bytes({ type: 'over', room: 'family' })), { type: 'over', room: 'family' });
-  assert.equal(pokeIn(bytes('poke')), null);
-  assert.equal(pokeIn(bytes({ type: 'later', room: 'family' })), null);
-  assert.equal(pokeIn(bytes({ type: 'poke', room: 'family', from: 'Anna' })), null);
+  const over = { type: 'over', room: 'family', at: 9, key: 'mine' };
+  assert.deepEqual(pokeIn(bytes(over), 'mine'), { type: 'over', room: 'family', at: 9 });
+  // Made up by someone in the call: they don't have your key. Nor does
+  // anyone when the server gave none.
+  for (const yours of ['theirs', '', undefined]) {
+    assert.equal(pokeIn(bytes(poke), yours), null);
+    assert.equal(pokeIn(bytes(over), yours), null);
+  }
+  assert.equal(pokeIn(bytes({ ...poke, key: undefined }), 'mine'), null);
+  assert.equal(pokeIn(bytes('poke'), 'mine'), null);
+  assert.equal(pokeIn(bytes({ ...poke, type: 'later' }), 'mine'), null);
+  assert.equal(pokeIn(bytes({ ...poke, room_name: undefined }), 'mine'), null);
   // A room is only ever an id: it goes into the address joined next.
-  assert.equal(pokeIn(bytes({ type: 'poke', room: 'a/../b?x', room_name: 'X', from: 'Anna' })), null);
-  assert.equal(pokeIn(bytes({ type: 'over', room: 7 })), null);
+  assert.equal(pokeIn(bytes({ ...poke, room: 'a/../b?x' }), 'mine'), null);
+  assert.equal(pokeIn(bytes({ ...over, room: 7 }), 'mine'), null);
+});
+
+test('"over" takes back the pokes before it, not one sent since', () => {
+  const poke = { room: 'family', roomName: 'Family', from: 'Anna', at: 7 };
+  assert.equal(pokeAfter(poke, { type: 'over', room: 'family', at: 7 }, 'standup'), null);
+  assert.equal(pokeAfter(poke, { type: 'over', room: 'family', at: 6 }, 'standup'), poke);
+  assert.equal(pokeAfter(poke, { type: 'over', room: 'other', at: 9 }, 'standup'), poke);
+  assert.equal(pokeAfter(null, { type: 'over', room: 'family', at: 9 }, 'standup'), null);
+  // A newer poke replaces the one on show; one into the room you're in is nothing.
+  const next = { ...poke, room: 'design', at: 8 };
+  assert.equal(pokeAfter(poke, { type: 'poke', poke: next }, 'standup'), next);
+  assert.equal(pokeAfter(poke, { type: 'poke', poke: next }, 'design'), poke);
 });
 
 test('who can be poked: not here, or stepped away', () => {

@@ -66,6 +66,10 @@ impl Test {
                             data.lock().unwrap().push(body);
                             return (StatusCode::OK, Json(json!({})));
                         }
+                        // A call the service can't look into.
+                        if uri.path().ends_with("ListParticipants") && body["room"] == "broken" {
+                            return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+                        }
                         let call = rooms
                             .lock()
                             .unwrap()
@@ -3000,21 +3004,34 @@ async fn a_poke_reaches_someone_in_another_call_and_is_taken_back_when_the_call_
             .0,
         StatusCode::OK
     );
-    // Everyone with access sees who else could be here; accounts only.
-    let detail = t
-        .req("GET", &format!("/api/rooms/{room}"), &max, json!({}))
-        .await
-        .1;
-    assert_eq!(detail["people"], json!([{"id":anna_id,"name":"admin"}]));
+    // His app's key for pokes, as it joins a call: his alone.
+    let key = |join: Value| join["poke_key"].as_str().unwrap().to_owned();
+    let max_key = key(t.join(&max, &room).await.1);
+    assert_eq!(max_key.len(), 32);
+    assert_eq!(max_key, key(t.join(&max, &room).await.1));
+    assert_ne!(max_key, key(t.join(&anna, &room).await.1));
+    // Whoever is in the call sees who else could be; accounts only. A
+    // link alone lists nobody.
+    let anna_here = format!("{anna_id}:a1");
+    let people = async |token: &str| {
+        t.req("GET", &format!("/api/rooms/{room}"), token, json!({}))
+            .await
+            .1
+    };
+    t.in_call(&room, &[&anna_here]);
+    let detail = people(&max).await;
+    assert!(detail.get("people").is_none(), "{detail}");
     assert!(detail.get("members").is_none());
-    let detail = t
-        .req("GET", &format!("/api/rooms/{room}"), &anna, json!({}))
-        .await
-        .1;
+    let detail = people(&anna).await;
     assert_eq!(detail["people"], json!([{"id":max_id,"name":"max"}]));
+    t.in_call(&room, &[&format!("{max_id}:m0")]);
+    assert_eq!(
+        people(&max).await["people"],
+        json!([{"id":anna_id,"name":"admin"}])
+    );
+    assert!(people(&anna).await.get("people").is_none());
 
     let poke = format!("/api/rooms/{room}/poke");
-    let anna_here = format!("{anna_id}:a1");
     // Not in the call yourself: there's nothing to poke anyone into.
     t.in_call(&room, &[]);
     let (status, body, _) = t
@@ -3061,12 +3078,15 @@ async fn a_poke_reaches_someone_in_another_call_and_is_taken_back_when_the_call_
         (StatusCode::OK, &json!({"reached":true,"here":false}))
     );
     let name = detail["room"]["name"].clone();
+    let sent = t.sent();
+    let at = sent[0].2["at"].as_u64().unwrap();
+    assert!(at > 1_700_000_000_000, "{at}");
     assert_eq!(
-        t.sent(),
+        sent,
         vec![(
             "standup".to_owned(),
             vec![max_mac.clone(), max_web.clone()],
-            json!({"type":"poke","room":room,"room_name":name,"from":"admin"})
+            json!({"type":"poke","room":room,"room_name":name,"from":"admin","at":at,"key":max_key})
         )]
     );
     // Again at once: not yet.
@@ -3082,14 +3102,88 @@ async fn a_poke_reaches_someone_in_another_call_and_is_taken_back_when_the_call_
     // The call ends: Max's apps are told, once.
     t.in_call(&room, &[]);
     tokio::time::sleep(rooms::POKE_WATCH * 6).await;
+    let sent = t.sent();
+    let over = sent[1].2["at"].as_u64().unwrap();
+    assert!(over >= at, "{over} {at}");
     assert_eq!(
-        t.sent()[1..],
+        sent[1..],
         [(
             "standup".to_owned(),
             vec![max_mac.clone(), max_web],
-            json!({"type":"over","room":room})
+            json!({"type":"over","room":room,"at":over,"key":max_key})
         )]
     );
+    assert!(t.state.pokes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn everyone_poked_is_told_its_over_and_a_call_that_cant_be_asked_is_passed_over() {
+    let t = Test::new().await;
+    let anna = t.admin().await;
+    let (max, max_id) = t.user(&anna, "max@example.com").await;
+    let (lena, lena_id) = t.user(&anna, "lena@example.com").await;
+    let anna_id = t.req("GET", "/api/auth/me", &anna, json!({})).await.1["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let room = t.room(&anna, "public").await;
+    let key = |join: Value| join["poke_key"].as_str().unwrap().to_owned();
+    let max_key = key(t.join(&max, &room).await.1);
+    let lena_key = key(t.join(&lena, &room).await.1);
+    assert_ne!(max_key, lena_key);
+    let poke = format!("/api/rooms/{room}/poke");
+    let anna_here = format!("{anna_id}:a1");
+    t.in_call(&room, &[&anna_here]);
+    // Max is in two calls, and one of them can't be looked into just now:
+    // the poke still reaches him in the other, and is looked after.
+    let (max_there, lena_there) = (format!("{max_id}:m1"), format!("{lena_id}:l1"));
+    t.in_call("broken", &[&format!("{max_id}:m2")]);
+    t.in_call("other", &[&max_there, &lena_there]);
+    for target in [&max_id, &lena_id] {
+        let (status, body, _) = t
+            .req("POST", &poke, &anna, json!({"principal":target}))
+            .await;
+        assert_eq!(
+            (status, &body),
+            (StatusCode::OK, &json!({"reached":true,"here":false}))
+        );
+    }
+    let told = |kind: &str| {
+        let mut told: Vec<_> = t
+            .sent()
+            .into_iter()
+            .filter(|(_, _, message)| message["type"] == kind)
+            .map(|(room, to, message)| (room, to, message["key"].as_str().unwrap().to_owned()))
+            .collect();
+        told.sort();
+        told
+    };
+    let mut each = vec![
+        ("other".to_owned(), vec![max_there], max_key),
+        ("other".to_owned(), vec![lena_there], lena_key),
+    ];
+    each.sort();
+    assert_eq!(told("poke"), each);
+    // One task looks after the room, for both.
+    assert_eq!(t.state.pokes.lock().unwrap()[&room].len(), 2);
+    // Nobody reachable at all, and a call that couldn't be asked: that's an
+    // error, not "they aren't in a call".
+    t.in_call("other", &[]);
+    t.forget_poke_limits().await;
+    assert_eq!(
+        t.req("POST", &poke, &anna, json!({"principal":max_id}))
+            .await
+            .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    // The call ends: each is told with their own key, once.
+    t.in_call(
+        "other",
+        &[&format!("{max_id}:m1"), &format!("{lena_id}:l1")],
+    );
+    t.in_call(&room, &[]);
+    tokio::time::sleep(rooms::POKE_WATCH * 6).await;
+    assert_eq!(told("over"), each);
     assert!(t.state.pokes.lock().unwrap().is_empty());
 }
 
