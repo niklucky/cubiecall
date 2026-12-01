@@ -4,7 +4,7 @@ include dev/dev.env
 endif
 export
 
-.PHONY: dev livekit server web desktop check fmt deploy mac-app release-mac vendor ios-core ios-sim release-ios
+.PHONY: dev livekit server web desktop check check-releases fmt deploy mac-app release-mac vendor ios-core ios-sim release-ios
 
 # Cargo needs vendor/webrtc-sys (crates.io source + our patch) before any build.
 vendor:
@@ -44,7 +44,11 @@ ios-sim: ios-core
 release-ios: vendor
 	deploy/ios/release.sh
 
-check: vendor
+check-releases:
+	python3 -m unittest deploy/test_release_notes.py
+	python3 deploy/release-notes.py --check
+
+check: vendor check-releases
 	cargo clippy --workspace --all-targets -- -D warnings
 	cd apps/web && pnpm check
 

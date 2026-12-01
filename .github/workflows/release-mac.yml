@@ -38,6 +38,10 @@ jobs:
         run: python3 deploy/mac/ci-metadata.py
       - name: Test release validation
         run: python3 -m unittest discover -s deploy/mac -p 'test_ci*.py'
+      - name: Test and validate release notes
+        run: |
+          python3 -m unittest discover -s deploy -p 'test_release_notes.py'
+          python3 deploy/release-notes.py --check
       - name: Test atomic website publication
         run: deploy/mac/test-publish.sh
 
@@ -181,13 +185,43 @@ jobs:
           deploy/mac/upload.sh target/mac
       - name: Verify public downloads
         run: python3 deploy/mac/check-live.py target/mac
-      - name: Create GitHub Release
+      - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag --title "Cubie $CUBIE_VERSION" --generate-notes \
-            target/mac/Cubie-*.zip target/mac/SHA256SUMS
+          set -eu
+          status=0
+          python3 deploy/release-notes.py "$CUBIE_VERSION" "$GITHUB_REPOSITORY" > notes.md || status=$?
+          exists=false
+          gh release view "$RELEASE_TAG" > /dev/null 2>&1 && exists=true
+          if [ "$status" = 0 ]; then
+            headline=$(python3 deploy/release-notes.py "$CUBIE_VERSION" --title)
+            title="Cubie $CUBIE_VERSION: $headline"
+            if [ "$exists" = true ]; then
+              gh release upload "$RELEASE_TAG" --clobber target/mac/Cubie-*.zip target/mac/SHA256SUMS
+              gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --title "$title" --notes-file notes.md
+            else
+              gh release create "$RELEASE_TAG" --verify-tag --prerelease=false --title "$title" --notes-file notes.md \
+                target/mac/Cubie-*.zip target/mac/SHA256SUMS
+            fi
+          elif [ "$status" = 3 ]; then
+            echo "::notice::No releases/$CUBIE_VERSION.md; using GitHub's generated notes."
+            if [ "$exists" = true ]; then
+              gh release upload "$RELEASE_TAG" --clobber target/mac/Cubie-*.zip target/mac/SHA256SUMS
+              if [ -z "$(gh release view "$RELEASE_TAG" --json body --jq .body)" ]; then
+                gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$RELEASE_TAG" --jq .body > notes.md
+                gh release edit "$RELEASE_TAG" --draft=false --prerelease=false --title "Cubie $CUBIE_VERSION" --notes-file notes.md
+              else
+                gh release edit "$RELEASE_TAG" --draft=false --prerelease=false
+              fi
+            else
+              gh release create "$RELEASE_TAG" --verify-tag --prerelease=false --title "Cubie $CUBIE_VERSION" --generate-notes \
+                target/mac/Cubie-*.zip target/mac/SHA256SUMS
+            fi
+          else
+            exit "$status"
+          fi
           printf 'Published **%s (build %s)** to %s/download/\n' "$CUBIE_VERSION" "$CUBIE_BUILD" "${CUBIE_PUBLIC_URL%/}" >> "$GITHUB_STEP_SUMMARY"
       - name: Remove deployment credentials
         if: always()
