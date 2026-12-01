@@ -135,7 +135,9 @@ impl ScreenShare {
     /// `wanted` is asked once capturing is up, before anything is
     /// published: opening a window can take a while, and Stop may have come.
     /// What's published shows nothing until [`ScreenShare::show`], so a
-    /// share stopped while it was being published was never seen.
+    /// share stopped while it was being published isn't seen. (The SDK
+    /// turns a track on as it finishes publishing it, whatever it was, so
+    /// it's turned off again the moment that returns.)
     pub(crate) async fn start(
         room: &Room,
         source: Option<SourceId>,
@@ -179,8 +181,9 @@ impl ScreenShare {
         let publication = room
             .local_participant()
             .publish_track(LocalTrack::Video(track.clone()), preset.publish_options())
-            .await
-            .context("publish screen track")?;
+            .await;
+        track.disable();
+        let publication = publication.context("publish screen track")?;
         Ok(Self {
             _capture: capture,
             sid: publication.sid(),

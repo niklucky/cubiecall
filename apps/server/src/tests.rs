@@ -3181,14 +3181,27 @@ async fn everyone_poked_is_told_its_over_and_a_call_that_cant_be_asked_is_passed
             .0,
         StatusCode::SERVICE_UNAVAILABLE
     );
-    // The call ends: each is told with their own key, once.
+    // The call ends while one call still can't be looked into: each is
+    // told with their own key, and told again, since either may be in the
+    // call that didn't answer.
     t.in_call(
         "other",
         &[&format!("{max_id}:m1"), &format!("{lena_id}:l1")],
     );
     t.in_call(&room, &[]);
     tokio::time::sleep(rooms::POKE_WATCH * 6).await;
-    assert_eq!(told("over"), each);
+    let mut overs = told("over");
+    assert!(overs.len() > each.len(), "{}", overs.len());
+    overs.dedup();
+    assert_eq!(overs, each);
+    assert!(!t.state.pokes.lock().unwrap().is_empty());
+    // That call is gone: once everyone was told with nothing in the way,
+    // nobody is told again, and the room is looked after no more.
+    t.calls.lock().unwrap().remove("broken");
+    tokio::time::sleep(rooms::POKE_WATCH * 6).await;
+    let told_by_now = told("over").len();
+    tokio::time::sleep(rooms::POKE_WATCH * 4).await;
+    assert_eq!(told("over").len(), told_by_now);
     assert!(t.state.pokes.lock().unwrap().is_empty());
 }
 

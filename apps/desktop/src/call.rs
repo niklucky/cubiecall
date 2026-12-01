@@ -1613,21 +1613,30 @@ impl Call {
         schedule_sync(&cx.entity(), cx);
     }
 
-    /// The call you stepped away from has nobody else in it: leave it.
-    /// Unless the connection is being made anew, when everyone seems to go
-    /// for a moment and is back once it's up: then look again later. A
+    /// The call you stepped away from has nobody else in it: leave it, in
+    /// a moment, if that's still so. And not while the connection is being
+    /// made anew, when everyone seems to go and is back once it's up. A
     /// connection that doesn't come back ends the call by itself.
     fn leave_if_alone(&mut self, cx: &mut Context<Self>) {
         if !self.away || !self.others.is_empty() || self.status == Status::Ended {
             return;
         }
-        if !self.engine.reconnecting() {
-            return self.leave(cx);
-        }
-        tracing::info!(room = %self.room.id, "connecting again, on hold: nobody here for now");
+        // Not at once: as a connection starts anew, the room empties a
+        // moment before it says it's reconnecting.
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
-            let _ = this.update(cx, |call, cx| call.leave_if_alone(cx));
+            loop {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+                let again = this.update(cx, |call, cx| {
+                    let alone = call.away && call.others.is_empty() && call.status != Status::Ended;
+                    if alone && !call.engine.reconnecting() {
+                        call.leave(cx);
+                    }
+                    alone && call.status != Status::Ended
+                });
+                if !again.unwrap_or(false) {
+                    return;
+                }
+            }
         })
         .detach();
     }

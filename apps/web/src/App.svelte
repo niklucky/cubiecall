@@ -67,6 +67,8 @@
   // On the way from one call into the one you were poked into: its name.
   let switching = $state('');
   let joiningPoked = false;
+  // The call Leave was pressed in, from the click on.
+  let leaving: Room | undefined;
   // Who can join this room (accounts see it), who of them isn't here, and
   // what became of your pokes.
   let people = $state<Person[]>([]);
@@ -234,7 +236,7 @@
     }
     // Left meanwhile, or in another call by now: that click was for the
     // call it was pressed in.
-    if (!allowed || room !== from) return;
+    if (!allowed || room !== from || leaving === from) return;
     // The microphone and camera you chose, not the browser's first ones.
     const options = {
       microphone: micOn,
@@ -306,6 +308,8 @@
   }
 
   async function leave() {
+    // Said at once: a switch waiting on the server mustn't go on after it.
+    leaving = room;
     await room?.disconnect();
   }
 

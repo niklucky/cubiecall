@@ -824,7 +824,7 @@ async fn connections(s: &AppState, room: &str) -> Result<Vec<(String, bool)>> {
 async fn tell(
     s: &AppState,
     principals: &[String],
-    message: impl Fn(String) -> PokeMessage,
+    message: impl Fn(&str, String) -> PokeMessage,
 ) -> (HashSet<String>, Option<AppError>) {
     let deadline = tokio::time::Instant::now() + POKE_BUDGET;
     let slow = || {
@@ -871,7 +871,8 @@ async fn tell(
                     room: room.to_owned(),
                     ..Default::default()
                 };
-                let data = base64(&serde_json::to_vec(&message(poke_key(s, principal)))?);
+                let message = message(principal, poke_key(s, principal));
+                let data = base64(&serde_json::to_vec(&message)?);
                 let body = json!({"room":room,"data":data,"kind":"RELIABLE","destination_identities":theirs,"topic":POKE_TOPIC});
                 match room_service(s, "SendData", grants, body).await {
                     Ok(Some(_)) => {
@@ -976,7 +977,7 @@ pub async fn poke(
         return Ok(Json(json!({"reached":false,"here":true})));
     }
     let at = now_ms();
-    let message = |key| PokeMessage::Poke {
+    let message = |_: &str, key| PokeMessage::Poke {
         room: r.id.clone(),
         room_name: r.name.clone(),
         from: auth::shown_name(&p.name, p.email.as_deref()),
@@ -1013,11 +1014,18 @@ pub(crate) fn watch_call(s: &AppState, room: &str, principal: &str, at: u64) {
         // The room is in the map for as long as this task looks after it,
         // with nobody in it too: a poke meanwhile joins the others, and
         // starts no second task. The task ends as it takes the room out.
+        //
+        // Who is still to be told that the call was over, and as of when.
+        // Kept apart from the pokes: telling them doesn't wait for the
+        // call to be empty again, and goes on until it got through
+        // everywhere, or the pokes it's about are past their time anyway.
+        let mut untold: HashMap<String, u64> = HashMap::new();
         loop {
             tokio::time::sleep(POKE_WATCH).await;
             // Past their time, the apps have taken the pokes away themselves.
             let fresh = now_ms().saturating_sub(POKE_LIFETIME_MS);
-            if settle_pokes(&s.pokes, &room, true, |poked| {
+            untold.retain(|_, over| *over > fresh);
+            if settle_pokes(&s.pokes, &room, untold.is_empty(), |poked| {
                 poked.retain(|_, at| *at > fresh)
             })
             .is_none()
@@ -1025,58 +1033,42 @@ pub(crate) fn watch_call(s: &AppState, room: &str, principal: &str, at: u64) {
                 return;
             }
             let seen = now_ms();
-            // A look that failed says nothing: look again.
-            let Ok(here) = connections(&s, &room).await else {
-                continue;
-            };
-            if here.iter().any(|(_, away)| !away) {
-                continue;
+            // A look that failed says nothing: look again next time.
+            let empty = connections(&s, &room)
+                .await
+                .is_ok_and(|here| here.iter().all(|(_, away)| *away));
+            if empty {
+                // Nobody was there at `seen`: the pokes up to then are
+                // over. One that came since is for a call that's on again.
+                let Some(over) = settle_pokes(&s.pokes, &room, false, |poked| {
+                    let over: Vec<String> = poked
+                        .iter()
+                        .filter(|(_, at)| **at <= seen)
+                        .map(|(principal, _)| principal.clone())
+                        .collect();
+                    poked.retain(|_, at| *at > seen);
+                    over
+                }) else {
+                    return;
+                };
+                untold.extend(over.into_iter().map(|principal| (principal, seen)));
             }
-            // Nobody was there at `seen`: the pokes up to then are over.
-            // One that came since is for a call that's on again.
-            let Some(over) = settle_pokes(&s.pokes, &room, false, |poked| {
-                let over: Vec<(String, u64)> = poked
-                    .iter()
-                    .filter(|(_, at)| **at <= seen)
-                    .map(|(principal, at)| (principal.clone(), *at))
-                    .collect();
-                poked.retain(|_, at| *at > seen);
-                over
-            }) else {
-                return;
-            };
-            let to: Vec<String> = over
-                .iter()
-                .map(|(principal, _)| principal.clone())
-                .collect();
-            let message = |key| PokeMessage::Over {
-                room: room.clone(),
-                at: seen,
-                key,
-            };
-            let (reached, failed) = if to.is_empty() {
-                (HashSet::new(), None)
-            } else {
-                tell(&s, &to, message).await
-            };
-            if let Some(e) = &failed {
-                tracing::warn!(room = %room, "poke over: {}", e.message);
-            }
-            // Someone not told, when something went wrong on the way, may
-            // still have the poke on screen: they're told again next time,
-            // until the poke is past its time.
-            if settle_pokes(&s.pokes, &room, true, |poked| {
-                if failed.is_some() {
-                    for (principal, at) in over {
-                        if !reached.contains(&principal) {
-                            let newest = poked.entry(principal).or_insert(at);
-                            *newest = at.max(*newest);
-                        }
-                    }
+            if !untold.is_empty() {
+                let to: Vec<String> = untold.keys().cloned().collect();
+                let message = |principal: &str, key| PokeMessage::Over {
+                    room: room.clone(),
+                    at: untold[principal],
+                    key,
+                };
+                match tell(&s, &to, message).await.1 {
+                    None => untold.clear(),
+                    // Any of them may have a connection that wasn't
+                    // reached: all of them again next time. Told twice
+                    // changes nothing.
+                    Some(e) => tracing::warn!(room = %room, "poke over: {}", e.message),
                 }
-            })
-            .is_none()
-            {
+            }
+            if untold.is_empty() && settle_pokes(&s.pokes, &room, true, |_| ()).is_none() {
                 return;
             }
         }

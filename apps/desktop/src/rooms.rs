@@ -60,6 +60,9 @@ struct People {
     asking: bool,
     /// The room's detail has them, from this call.
     known: bool,
+    /// Counts the room's loads: an answer asked for before the last one
+    /// is older than what's shown (someone may have been removed since).
+    loads: u64,
 }
 #[derive(Clone, PartialEq)]
 enum Confirm {
@@ -254,6 +257,7 @@ impl RoomAccess {
         if self.people.call != Some(call) {
             self.people = People {
                 call: Some(call),
+                loads: self.people.loads,
                 ..People::default()
             };
         }
@@ -266,6 +270,7 @@ impl RoomAccess {
         }
         self.people.asking = true;
         self.people.asked += 1;
+        let loads = self.people.loads;
         let args = self.args.clone();
         cx.spawn(async move |this, cx| {
             let people = auth::request(
@@ -288,7 +293,10 @@ impl RoomAccess {
                     return;
                 }
                 v.people.asking = false;
-                if let (Some(people), Some(detail)) = (people, v.detail.as_mut()) {
+                if v.people.loads != loads {
+                    // The room was loaded since: this try doesn't count.
+                    v.people.asked -= 1;
+                } else if let (Some(people), Some(detail)) = (people, v.detail.as_mut()) {
                     detail.people = Some(people);
                     v.people.known = true;
                 }
@@ -407,12 +415,14 @@ impl RoomAccess {
                             // Loaded in the call, it says who can be poked;
                             // if not, what was known of that still holds.
                             let mut detail = detail;
+                            v.people.loads += 1;
                             match &detail.people {
                                 Some(_) => {
                                     let call = v.connected_call(cx);
                                     if v.people.call != call {
                                         v.people = People {
                                             call,
+                                            loads: v.people.loads,
                                             ..People::default()
                                         };
                                     }

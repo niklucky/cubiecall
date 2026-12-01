@@ -105,7 +105,9 @@ pub(crate) struct Camera {
 impl Camera {
     /// `wanted` is asked once the device is up, before anything is
     /// published: it may have been turned off meanwhile. What's published
-    /// shows nothing until [`Camera::show`].
+    /// shows nothing until [`Camera::show`]. (The SDK turns a track on as
+    /// it finishes publishing it, so it's turned off again the moment that
+    /// returns.)
     pub(crate) async fn start(
         room: &Room,
         preview: Option<Arc<dyn FrameSink>>,
@@ -136,8 +138,9 @@ impl Camera {
         let publication = room
             .local_participant()
             .publish_track(LocalTrack::Video(track.clone()), publish_options())
-            .await
-            .context("publish camera track")?;
+            .await;
+        track.disable();
+        let publication = publication.context("publish camera track")?;
         Ok(Self {
             _capture: capture,
             sid: publication.sid(),
