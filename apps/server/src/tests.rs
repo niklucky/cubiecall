@@ -3214,12 +3214,37 @@ async fn someone_who_stepped_away_can_be_poked_back_and_someone_here_cannot() {
         .as_str()
         .unwrap()
         .to_owned();
-    // A public room: whoever joined it with an account can be poked.
+    // A public room: its owner can poke whoever joined it with an account.
     let room = t.room(&anna, "public").await;
     assert_eq!(t.join(&max, &room).await.0, StatusCode::OK);
     let poke = format!("/api/rooms/{room}/poke");
     let (anna_here, max_here) = (format!("{anna_id}:a1"), format!("{max_id}:m1"));
     t.in_call(&room, &[&anna_here, &max_here]);
+    // Only the owner: anyone joins a public room, and who joined before
+    // isn't theirs to see or to call in.
+    let people = async |token: &str| {
+        t.req("GET", &format!("/api/rooms/{room}"), token, json!({}))
+            .await
+            .1["people"]
+            .clone()
+    };
+    assert_eq!(people(&anna).await, json!([{"id":max_id,"name":"max"}]));
+    assert_eq!(people(&max).await, json!([]));
+    let (status, body, _) = t
+        .req("POST", &poke, &max, json!({"principal":anna_id}))
+        .await;
+    assert_eq!(
+        (status, &body),
+        (StatusCode::OK, &json!({"reached":false,"here":true}))
+    );
+    let (lena, lena_id) = t.user(&anna, "lena@example.com").await;
+    assert_eq!(t.join(&lena, &room).await.0, StatusCode::OK);
+    let (status, body, _) = t
+        .req("POST", &poke, &max, json!({"principal":lena_id}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body["error"].as_str().unwrap().contains("owner"), "{body}");
+    assert!(t.sent().is_empty());
     let (status, body, _) = t
         .req("POST", &poke, &anna, json!({"principal":max_id}))
         .await;
@@ -3262,6 +3287,16 @@ async fn someone_who_stepped_away_can_be_poked_back_and_someone_here_cannot() {
             .await
             .0,
         StatusCode::FORBIDDEN
+    );
+    // Whoever is in the call can call back someone who stepped away from
+    // it, the owner or not: they're in it for all to see.
+    t.in_call("other", &[&format!("{anna_id}:a2")]);
+    let (status, body, _) = t
+        .req("POST", &poke, &max, json!({"principal":anna_id}))
+        .await;
+    assert_eq!(
+        (status, &body),
+        (StatusCode::OK, &json!({"reached":true,"here":false}))
     );
 }
 

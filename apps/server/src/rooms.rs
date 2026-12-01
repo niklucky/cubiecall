@@ -157,8 +157,9 @@ pub async fn detail(
         result["invites"] = json!(invites);
     }
     // Who else could be in the call, for an account to poke. Only for
-    // someone who is in it: in a public room that's anyone who ever joined,
-    // and a link alone shouldn't list them.
+    // someone who is in it, and in a public room only for its owner
+    // (`pokes`): the others get an empty list, which says "nobody to poke"
+    // and not "ask again".
     if has_access && p.kind == "user" {
         drop(db);
         let here = connections(&s, &r.id).await.unwrap_or_default();
@@ -167,7 +168,11 @@ pub async fn detail(
             .any(|(identity, _)| media_principal(identity) == p.id)
         {
             let mut db = s.db.acquire().await?;
-            result["people"] = json!(people(&mut db, &r, &p.id).await?);
+            result["people"] = if pokes(&r, &p.id) {
+                json!(people(&mut db, &r, &p.id).await?)
+            } else {
+                json!([])
+            };
         }
     }
     Ok(Json(result))
@@ -781,6 +786,12 @@ struct Person {
     id: String,
     name: String,
 }
+/// In a public room only its owner pokes people into the call: anyone with
+/// the link joins one, and who joined before isn't theirs to see or to call
+/// in.
+fn pokes(r: &Room, principal: &str) -> bool {
+    r.kind != "public" || r.owner == principal
+}
 /// The accounts that can join `r` besides `except`: its owner and its
 /// members. Guests aren't listed: a name without an account can't be poked.
 async fn people(db: &mut SqliteConnection, r: &Room, except: &str) -> Result<Vec<Person>> {
@@ -960,6 +971,17 @@ pub async fn poke(
     };
     if !present(&p.id) {
         return Err(AppError::forbidden("Join the call to poke people into it"));
+    }
+    // Someone who stepped away from this call is in it for all to see:
+    // anyone here can call them back. Anyone else, in a public room, is
+    // the owner's to poke.
+    let connected = here
+        .iter()
+        .any(|(identity, _)| media_principal(identity) == req.principal);
+    if !connected && !pokes(&r, &p.id) {
+        return Err(AppError::forbidden(
+            "Only the owner pokes people into a room anyone can join",
+        ));
     }
     // Anyone else gets the same answer as a room that isn't there: who
     // has an account stays unsaid.
