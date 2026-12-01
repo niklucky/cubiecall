@@ -488,6 +488,8 @@ impl Regular {
                 ),
             }
         });
+        let poke = c.poke.clone();
+        let waiting = c.waiting.clone();
         let call = self.call.clone();
         div()
             .h(px(TITLE))
@@ -554,6 +556,50 @@ impl Regular {
                             }),
                         ),
                     )
+            })
+            // Someone wants you in another call.
+            .when_some(poke, |el, poke| {
+                el.child(pill(
+                    crate::call::poke_question(&poke),
+                    rgb(TEXT),
+                    rgb(RAISED),
+                ))
+                .child(
+                    button(
+                        "poke-yes",
+                        crate::call::poke_yes(&poke),
+                        Some(Icon::BellRing),
+                        Kind::Primary,
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.call.update(cx, |c, cx| c.accept_poke(cx))
+                    })),
+                )
+                .child(
+                    button("poke-no", "Not now", None, Kind::Secondary, true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.call.update(cx, |c, cx| c.decline_poke(cx))
+                        }),
+                    ),
+                )
+            })
+            // The call you stepped away from: leaving this one goes back.
+            .when_some(waiting, |el, name| {
+                el.child(
+                    pill(format!("{name} is on hold"), rgb(TEXT_DIM), rgb(RAISED))
+                        .max_w(px(260.0))
+                        .truncate(),
+                )
+                .child(
+                    button("leave-waiting", "Leave it", None, Kind::Secondary, true)
+                        .tooltip(tooltip(
+                            "Leave the call on hold. Otherwise you go back to it when you leave this one",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.call.update(cx, |c, cx| c.leave_waiting(cx))
+                        })),
+                )
             })
             // A failed download: try it again in Settings.
             .when(notice_settings, |el| {
@@ -832,15 +878,17 @@ impl Regular {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(avatar(&m.name, initials_size))
+                .child(avatar(&m.name, initials_size).when(m.away, |el| el.opacity(0.4)))
                 .into_any_element(),
         };
         let name = if m.is_local {
             "You".to_owned()
+        } else if m.away {
+            format!("{} · away", first_name(&m.name))
         } else {
             first_name(&m.name).to_owned()
         };
-        let speaking = m.speaking && !m.mic_muted;
+        let speaking = m.speaking && !m.mic_muted && !m.away;
         let _ = ix;
         div()
             .size_full()
@@ -854,7 +902,7 @@ impl Regular {
                 if speaking { 2.5 } else { 2.0 },
                 if speaking { rgb(SPEAKING) } else { rgb(STAGE) },
             ))
-            .child(name_tag(&name, m.mic_muted))
+            .child(name_tag(&name, m.mic_muted && !m.away))
     }
 
     fn controls(&self, cx: &mut Context<Self>) -> Div {
@@ -1152,12 +1200,34 @@ impl Regular {
                             })
                         },
                     );
+                    // Someone who stepped away into another call can be
+                    // poked back.
+                    let poke = m.away.then(|| {
+                        let principal = crate::call::principal_of(&m.identity).to_owned();
+                        let label = match c.poked.get(&principal) {
+                            None => "Poke",
+                            Some(crate::call::Poked::Sending) => "Poking…",
+                            Some(crate::call::Poked::Reached) => "Poked",
+                            Some(crate::call::Poked::NotInACall) => "Not in a call",
+                        };
+                        let (call, name) = (self.call.clone(), m.name.clone());
+                        button(
+                            ("poke", ix),
+                            label,
+                            Some(Icon::BellRing),
+                            Kind::Secondary,
+                            true,
+                        )
+                        .on_click(move |_, _, cx| {
+                            call.update(cx, |c, cx| c.poke_someone(&principal, &name, cx))
+                        })
+                    });
                     div()
                         .flex()
                         .items_center()
                         .gap(px(10.0))
                         .py(px(7.0))
-                        .child(avatar(&m.name, 28.0))
+                        .child(avatar(&m.name, 28.0).when(m.away, |el| el.opacity(0.4)))
                         .child(
                             div()
                                 .flex_1()
@@ -1166,22 +1236,29 @@ impl Regular {
                                 .font_weight(FontWeight::MEDIUM)
                                 .child(if m.is_local {
                                     format!("{} (you)", m.name)
+                                } else if m.away {
+                                    format!("{} · away", m.name)
                                 } else {
                                     m.name.clone()
                                 }),
                         )
-                        .children(ask)
-                        .child(icon(
-                            if muted { Icon::MicOff } else { Icon::Mic },
-                            15.0,
-                            if muted {
-                                rgb(crate::theme::DANGER)
-                            } else if m.speaking {
-                                rgb(SPEAKING)
-                            } else {
-                                rgb(TEXT_DIM)
-                            },
-                        ))
+                        .children(ask.filter(|_| !m.away))
+                        .children(poke)
+                        .child(if m.away {
+                            icon(Icon::Moon, 15.0, rgb(TEXT_DIM))
+                        } else {
+                            icon(
+                                if muted { Icon::MicOff } else { Icon::Mic },
+                                15.0,
+                                if muted {
+                                    rgb(crate::theme::DANGER)
+                                } else if m.speaking {
+                                    rgb(SPEAKING)
+                                } else {
+                                    rgb(TEXT_DIM)
+                                },
+                            )
+                        })
                         .into_any_element()
                 }));
                 rows

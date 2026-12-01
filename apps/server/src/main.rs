@@ -26,6 +26,7 @@ struct AppState {
     db: SqlitePool,
     http: reqwest::Client,
     mail_ready: Arc<tokio::sync::Notify>,
+    pokes: rooms::Pokes,
 }
 impl AppState {
     async fn new(config: Config) -> anyhow::Result<Self> {
@@ -49,6 +50,7 @@ impl AppState {
         Ok(Self {
             config: Arc::new(config),
             mail_ready: Arc::new(tokio::sync::Notify::new()),
+            pokes: Default::default(),
             db,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
@@ -75,6 +77,7 @@ fn router(state: AppState) -> Router {
         )
         .route("/api/rooms/{id}/invites", post(rooms::invite))
         .route("/api/rooms/{id}/keep", post(rooms::keep))
+        .route("/api/rooms/{id}/poke", post(rooms::poke))
         .route(
             "/api/rooms/{id}/invites/{hash}",
             delete(rooms::revoke_invite),

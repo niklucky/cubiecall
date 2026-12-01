@@ -39,7 +39,12 @@
 //!   `home` (Window › Show Home), `call-home` (the pill's and the call
 //!   window's Home), `dock` (a click on the Dock icon), `close-home`,
 //!   `call-window` (Window › Call Window), `minimize` (Window › Minimize,
-//!   on the active window).
+//!   on the active window), `invite` (Room access for the call's room) and
+//!   `room-poke` / `room-poke=<name>` (pokes the first person it lists as
+//!   not in the call, or whoever's name starts so),
+//!   `poke-away` (pokes the first person who stepped away from the call),
+//!   `poke-join` / `poke-no` (answers a poke: join that call while this one
+//!   waits, or not now), `leave-waiting` (leaves the call on hold).
 
 use std::time::Duration;
 
@@ -392,6 +397,25 @@ fn act(action: &str, cx: &mut App) {
         },
         "accept" => c.accept_prompt(cx),
         "decline" => c.decline_prompt(cx),
+        // A poke: join its call (this one waits), or not now; and leave
+        // the call that waits.
+        "poke-join" => c.accept_poke(cx),
+        "poke-no" => c.decline_poke(cx),
+        "leave-waiting" => c.leave_waiting(cx),
+        // Poke the first person who stepped away from this call.
+        "poke-away" => {
+            let away = c.others.iter().find_map(|m| {
+                let m = m.read(cx);
+                m.away.then(|| (m.identity.clone(), m.name.clone()))
+            });
+            match away {
+                Some((identity, name)) => {
+                    c.poke_someone(crate::call::principal_of(&identity), &name, cx)
+                }
+                None => tracing::warn!("script: nobody is away"),
+            }
+        }
+        "invite" => c.invite(cx),
         "transcript-window" => {
             let open = !c.transcript_open;
             c.set_transcript_open(open, cx)

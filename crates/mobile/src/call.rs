@@ -734,5 +734,7 @@ fn translate(call: &Weak<Call>, event: Event) -> Vec<CallEvent> {
         | Event::ParticipantCanTranscribe { .. }
         | Event::TranscriptAsked { .. }
         | Event::TranscriptAnswered { .. } => Vec::new(),
+        // Pokes and who stepped away aren't shown on a phone yet.
+        Event::ParticipantAway { .. } | Event::Poked { .. } | Event::PokeOver { .. } => Vec::new(),
     }
 }

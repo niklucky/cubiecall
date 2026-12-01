@@ -52,7 +52,7 @@ use parking_lot::Mutex;
 pub use audio_tap::{Listener, Speaker, VoiceFrame};
 pub use cubie_protocol as protocol;
 pub use cubie_protocol::TranscriptLine;
-use cubie_protocol::{TRANSCRIPT_TOPIC, TranscriptMessage};
+use cubie_protocol::{AWAY, POKE_TOPIC, PokeMessage, TRANSCRIPT_TOPIC, TranscriptMessage};
 pub use livekit;
 pub use livekit::track::VideoQuality;
 #[cfg(feature = "transcribe")]
@@ -218,6 +218,23 @@ pub enum Event {
         from: String,
         accepted: bool,
     },
+    /// Someone stepped away from the call into another one, without
+    /// leaving (see [`Engine::set_away`]), or is back.
+    ParticipantAway {
+        identity: String,
+        away: bool,
+    },
+    /// `from` (a name) wants you in `room`, where a call is on. From the
+    /// server, to whichever call you're in.
+    Poked {
+        room: String,
+        room_name: String,
+        from: String,
+    },
+    /// The call in `room` that you were poked into is over.
+    PokeOver {
+        room: String,
+    },
     Error(String),
 }
 
@@ -230,7 +247,8 @@ impl Event {
             | Event::ParticipantMic { identity, .. }
             | Event::ParticipantRecording { identity, .. }
             | Event::ParticipantTranscribing { identity, .. }
-            | Event::ParticipantCanTranscribe { identity, .. } => Some(identity),
+            | Event::ParticipantCanTranscribe { identity, .. }
+            | Event::ParticipantAway { identity, .. } => Some(identity),
             Event::VideoTrackAdded { key, .. } | Event::VideoTrackRemoved { key } => {
                 Some(&key.participant)
             }
@@ -349,6 +367,9 @@ struct State {
     transcribing_id: u64,
     /// The model your Mac could transcribe with, told to everyone.
     can_transcribe: Option<String>,
+    /// You stepped away from this call into another ([`Engine::set_away`]):
+    /// nothing of it is received until you're back.
+    away: bool,
     /// `disconnect` saying goodbye to the server; see [`Engine::closed`].
     closing: Vec<Closing>,
     /// Delivery tasks for this connection, including a transcript already stopping.
@@ -595,6 +616,36 @@ impl Engine {
             // Not published yet (still joining): it opens as asked.
             s.mic_opens_muted = !enabled;
         }
+    }
+
+    /// Step away from the call without leaving it, or come back. Away,
+    /// everyone sees you're there but elsewhere ([`AWAY`]), and nothing of
+    /// the call is received: no voice plays, no video is decoded. The call
+    /// you step into has the speaker and the microphone to itself, so mute
+    /// and stop the camera and a share here first; what's said in the room
+    /// (who joins and leaves, the transcript) still arrives.
+    pub fn set_away(&self, away: bool) {
+        // LiveKit spawns tokio tasks internally; UI threads have no runtime.
+        let _rt = self.rt().enter();
+        let room = {
+            let mut s = self.state.lock();
+            s.away = away;
+            s.room.clone()
+        };
+        let Some(room) = room else { return };
+        let mut tracks = 0;
+        for participant in room.remote_participants().values() {
+            for publication in participant.track_publications().values() {
+                publication.set_subscribed(!away);
+                tracks += 1;
+            }
+        }
+        tracing::info!(away, tracks, "set away");
+        self.tasks.spawn(async move {
+            if let Err(e) = set_attribute(&room, AWAY, if away { "1" } else { "" }).await {
+                tracing::warn!("away attribute: {e}");
+            }
+        });
     }
 
     /// Open the camera and publish it. Frames also go to `preview` (self-view).
@@ -1671,6 +1722,22 @@ async fn set_attribute(room: &Room, key: &str, value: &str) -> anyhow::Result<()
     Ok(())
 }
 
+/// What the server said on [`POKE_TOPIC`], if it's something this app knows.
+fn poke_event(payload: &[u8]) -> Option<Event> {
+    Some(match serde_json::from_slice(payload).ok()? {
+        PokeMessage::Poke {
+            room,
+            room_name,
+            from,
+        } => Event::Poked {
+            room,
+            room_name,
+            from,
+        },
+        PokeMessage::Over { room } => Event::PokeOver { room },
+    })
+}
+
 /// Whether `room` is still the call: not left, not lost.
 fn is_current(s: &State, room: &Arc<Room>) -> bool {
     s.room.as_ref().is_some_and(|r| Arc::ptr_eq(r, room))
@@ -1832,6 +1899,12 @@ fn attribute_events(
         events.push(Event::ParticipantCanTranscribe {
             identity: identity.to_owned(),
             model: (!v.is_empty()).then(|| v.to_owned()),
+        });
+    }
+    if let Some(v) = value(AWAY) {
+        events.push(Event::ParticipantAway {
+            identity: identity.to_owned(),
+            away: !v.is_empty(),
         });
     }
     events
@@ -2097,7 +2170,7 @@ async fn connect(
         // stopped recording meanwhile.
         let attributes = p.attributes();
         let every = again.then(|| {
-            [RECORDING, TRANSCRIBING, CAN_TRANSCRIBE]
+            [RECORDING, TRANSCRIBING, CAN_TRANSCRIBE, AWAY]
                 .into_iter()
                 .map(|key| {
                     let value = attributes.get(key).cloned().unwrap_or_default();
@@ -2207,6 +2280,38 @@ async fn connect(
             } if topic == TRANSCRIPT_TOPIC => {
                 on_transcript(&state, &events, from, payload).await;
             }
+            // From the server: LiveKit names the participant on whatever a
+            // participant sends, so nobody in the call can make one up.
+            RoomEvent::DataReceived {
+                payload,
+                topic: Some(topic),
+                participant: None,
+                ..
+            } if topic == POKE_TOPIC => {
+                if let Some(event) = poke_event(payload) {
+                    let _ = events.send(event).await;
+                }
+            }
+            // Away, nothing of the call comes in: what's published
+            // meanwhile is turned away as it arrives.
+            RoomEvent::TrackPublished { publication, .. } if state.lock().away => {
+                publication.set_subscribed(false);
+            }
+            RoomEvent::TrackSubscribed {
+                track, publication, ..
+            } if state.lock().away => {
+                // Silent at once: the server takes a moment to stop sending.
+                if let RemoteTrack::Audio(voice) = track {
+                    voice.disable();
+                }
+                publication.set_subscribed(false);
+            }
+            // Back from away, a voice may arrive on the track that was
+            // silenced.
+            RoomEvent::TrackSubscribed {
+                track: RemoteTrack::Audio(voice),
+                ..
+            } => voice.enable(),
             // Someone else started transcribing while you do: the newest
             // carries on.
             RoomEvent::ParticipantAttributesChanged {
@@ -2309,6 +2414,7 @@ fn forget_call(s: &mut State) {
     s.start = Start::No;
     s.camera_starting = None;
     s.camera_unwanted = false;
+    s.away = false;
     s.videos.clear();
     s.mics.clear();
     for (_, task) in s.mic_streams.drain() {
@@ -2685,6 +2791,45 @@ mod tests {
                 .unwrap_err()
                 .is_cancelled()
         );
+    }
+
+    #[test]
+    fn pokes_are_read_and_anything_else_is_dropped() {
+        let poke = br#"{"type":"poke","room":"family","room_name":"Family","from":"Anna"}"#;
+        assert!(matches!(
+            poke_event(poke),
+            Some(Event::Poked { room, room_name, from })
+                if room == "family" && room_name == "Family" && from == "Anna"
+        ));
+        assert!(matches!(
+            poke_event(br#"{"type":"over","room":"family"}"#),
+            Some(Event::PokeOver { room }) if room == "family"
+        ));
+        assert!(poke_event(br#"{"type":"later","room":"family"}"#).is_none());
+        assert!(poke_event(b"poke").is_none());
+    }
+
+    #[test]
+    fn stepping_away_is_told_like_joining_and_leaving() {
+        let identity = "anna:1";
+        let away = HashMap::from([(AWAY.to_owned(), "1".to_owned())]);
+        // Joined while away.
+        assert!(matches!(
+            attribute_events(identity, &away, None)[..],
+            [Event::ParticipantAway { away: true, .. }]
+        ));
+        // Back: the attribute goes.
+        let back = HashMap::from([(AWAY.to_owned(), String::new())]);
+        assert!(matches!(
+            attribute_events(identity, &HashMap::new(), Some(&back))[..],
+            [Event::ParticipantAway { away: false, .. }]
+        ));
+        // Another attribute changing says nothing about it.
+        let other = HashMap::from([(RECORDING.to_owned(), "audio".to_owned())]);
+        assert!(matches!(
+            attribute_events(identity, &away, Some(&other))[..],
+            [Event::ParticipantRecording { .. }]
+        ));
     }
 
     #[test]

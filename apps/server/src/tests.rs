@@ -16,6 +16,11 @@ struct Test {
     fail_disconnect: Arc<std::sync::atomic::AtomicBool>,
     fail_rooms: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     deleted_rooms: Arc<std::sync::Mutex<Vec<String>>>,
+    /// Calls on the fake LiveKit, by room: each participant as LiveKit
+    /// lists it. A room that isn't here has `participants` in it.
+    calls: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<Value>>>>,
+    /// What was sent into calls (`SendData` bodies).
+    sent: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 impl Test {
     async fn new() -> Self {
@@ -29,6 +34,12 @@ impl Test {
         let fail_rooms = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
         let deleted_rooms = Arc::new(std::sync::Mutex::new(Vec::new()));
         let (failed_rooms, deleted) = (fail_rooms.clone(), deleted_rooms.clone());
+        let calls = Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::<
+            String,
+            Vec<Value>,
+        >::new()));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let (rooms, data) = (calls.clone(), sent.clone());
         let (active, removed, fail) = (
             participants.clone(),
             disconnected.clone(),
@@ -40,7 +51,31 @@ impl Test {
                 Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
                     let (active, removed, fail) = (active.clone(), removed.clone(), fail.clone());
                     let (failed_rooms, deleted) = (failed_rooms.clone(), deleted.clone());
+                    let (rooms, data) = (rooms.clone(), data.clone());
                     async move {
+                        if uri.path().ends_with("ListRooms") {
+                            let rooms: Vec<_> = rooms
+                                .lock()
+                                .unwrap()
+                                .keys()
+                                .map(|name| json!({"name":name}))
+                                .collect();
+                            return (StatusCode::OK, Json(json!({"rooms":rooms})));
+                        }
+                        if uri.path().ends_with("SendData") {
+                            data.lock().unwrap().push(body);
+                            return (StatusCode::OK, Json(json!({})));
+                        }
+                        let call = rooms
+                            .lock()
+                            .unwrap()
+                            .get(body["room"].as_str().unwrap_or_default())
+                            .cloned();
+                        if uri.path().ends_with("ListParticipants")
+                            && let Some(participants) = call
+                        {
+                            return (StatusCode::OK, Json(json!({"participants":participants})));
+                        }
                         if uri.path().ends_with("DeleteRoom")
                             && failed_rooms
                                 .lock()
@@ -110,7 +145,54 @@ impl Test {
             fail_disconnect,
             fail_rooms,
             deleted_rooms,
+            calls,
+            sent,
         }
+    }
+    /// Put `identities` in `room`'s call; one ending in "~" stepped away.
+    fn in_call(&self, room: &str, identities: &[&str]) {
+        let participants = identities
+            .iter()
+            .map(|identity| match identity.strip_suffix('~') {
+                Some(identity) => json!({"identity":identity,"attributes":{"cubie.away":"1"}}),
+                None => json!({"identity":identity}),
+            })
+            .collect();
+        self.calls
+            .lock()
+            .unwrap()
+            .insert(room.to_owned(), participants);
+    }
+    /// Let the same person be poked again at once.
+    async fn forget_poke_limits(&self) {
+        sqlx::query("DELETE FROM rate_limits WHERE key LIKE 'poke:%'")
+            .execute(&self.state.db)
+            .await
+            .unwrap();
+    }
+    /// What the fake LiveKit was asked to send, decoded: room, to whom, message.
+    fn sent(&self) -> Vec<(String, Vec<String>, Value)> {
+        self.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|body| {
+                assert_eq!(body["topic"], "cubie.poke");
+                assert_eq!(body["kind"], "RELIABLE");
+                let to = body["destination_identities"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap().to_owned())
+                    .collect();
+                let data = unbase64(body["data"].as_str().unwrap());
+                (
+                    body["room"].as_str().unwrap().to_owned(),
+                    to,
+                    serde_json::from_slice(&data).unwrap(),
+                )
+            })
+            .collect()
     }
     async fn req(
         &self,
@@ -2865,4 +2947,227 @@ async fn a_private_room_invitation_registers_one_account() {
         .await;
     assert!(t.refused("new@example.com", Some(&third)).await.is_some());
     assert_eq!(users().await, 3);
+}
+
+fn unbase64(text: &str) -> Vec<u8> {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::new();
+    for chunk in text.as_bytes().chunks(4) {
+        let mut n = 0u32;
+        let mut bytes = 3;
+        for (i, c) in chunk.iter().enumerate() {
+            match ALPHABET.iter().position(|a| a == c) {
+                Some(v) => n |= (v as u32) << (18 - 6 * i),
+                None => bytes = bytes.min(i - 1),
+            }
+        }
+        out.extend(&n.to_be_bytes()[1..1 + bytes]);
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_poke_reaches_someone_in_another_call_and_is_taken_back_when_the_call_ends() {
+    let t = Test::new().await;
+    let anna = t.admin().await;
+    let (max, max_id) = t.user(&anna, "max@example.com").await;
+    let (_, lena_id) = t.user(&anna, "lena@example.com").await;
+    let (guest, guest_id) = t.guest("Passer-by").await;
+    let anna_id = t.req("GET", "/api/auth/me", &anna, json!({})).await.1["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Anna's private room, with Max in it; Lena was never invited.
+    let room = t.room(&anna, "private").await;
+    let invite = t
+        .req(
+            "POST",
+            &format!("/api/rooms/{room}/invites"),
+            &anna,
+            json!({"kind":"guest"}),
+        )
+        .await
+        .1["url"]
+        .as_str()
+        .unwrap()
+        .split('=')
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        t.req("POST", "/api/invites/redeem", &max, json!({"token":invite}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // Everyone with access sees who else could be here; accounts only.
+    let detail = t
+        .req("GET", &format!("/api/rooms/{room}"), &max, json!({}))
+        .await
+        .1;
+    assert_eq!(detail["people"], json!([{"id":anna_id,"name":"admin"}]));
+    assert!(detail.get("members").is_none());
+    let detail = t
+        .req("GET", &format!("/api/rooms/{room}"), &anna, json!({}))
+        .await
+        .1;
+    assert_eq!(detail["people"], json!([{"id":max_id,"name":"max"}]));
+
+    let poke = format!("/api/rooms/{room}/poke");
+    let anna_here = format!("{anna_id}:a1");
+    // Not in the call yourself: there's nothing to poke anyone into.
+    t.in_call(&room, &[]);
+    let (status, body, _) = t
+        .req("POST", &poke, &anna, json!({"principal":max_id}))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // In the call, Max nowhere: the poke has no way to him.
+    t.in_call(&room, &[&anna_here]);
+    t.forget_poke_limits().await;
+    let (status, body, _) = t
+        .req("POST", &poke, &anna, json!({"principal":max_id}))
+        .await;
+    assert_eq!(
+        (status, &body),
+        (StatusCode::OK, &json!({"reached":false,"here":false}))
+    );
+    assert!(t.sent().is_empty());
+    // Max in another call, on two devices, with someone else there too.
+    let (max_mac, max_web) = (format!("{max_id}:m1"), format!("{max_id}:m2"));
+    t.in_call("standup", &[&max_mac, "someone:else", &max_web]);
+    // Strangers to the room, guests and yourself can't be poked, and a
+    // guest pokes nobody: each is told the same as for a room that isn't there.
+    for (token, target) in [
+        (&anna, &lena_id),
+        (&anna, &guest_id),
+        (&anna, &anna_id),
+        (&guest, &max_id),
+    ] {
+        let (status, _, _) = t
+            .req("POST", &poke, token, json!({"principal":target}))
+            .await;
+        assert!(
+            matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN),
+            "{status}"
+        );
+    }
+    assert!(t.sent().is_empty());
+    t.forget_poke_limits().await;
+    let (status, body, _) = t
+        .req("POST", &poke, &anna, json!({"principal":max_id}))
+        .await;
+    assert_eq!(
+        (status, &body),
+        (StatusCode::OK, &json!({"reached":true,"here":false}))
+    );
+    let name = detail["room"]["name"].clone();
+    assert_eq!(
+        t.sent(),
+        vec![(
+            "standup".to_owned(),
+            vec![max_mac.clone(), max_web.clone()],
+            json!({"type":"poke","room":room,"room_name":name,"from":"admin"})
+        )]
+    );
+    // Again at once: not yet.
+    assert_eq!(
+        t.req("POST", &poke, &anna, json!({"principal":max_id}))
+            .await
+            .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    // While someone is in Anna's call, nothing is taken back.
+    tokio::time::sleep(rooms::POKE_WATCH * 4).await;
+    assert_eq!(t.sent().len(), 1);
+    // The call ends: Max's apps are told, once.
+    t.in_call(&room, &[]);
+    tokio::time::sleep(rooms::POKE_WATCH * 6).await;
+    assert_eq!(
+        t.sent()[1..],
+        [(
+            "standup".to_owned(),
+            vec![max_mac.clone(), max_web],
+            json!({"type":"over","room":room})
+        )]
+    );
+    assert!(t.state.pokes.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn someone_who_stepped_away_can_be_poked_back_and_someone_here_cannot() {
+    let t = Test::new().await;
+    let anna = t.admin().await;
+    let (max, max_id) = t.user(&anna, "max@example.com").await;
+    let anna_id = t.req("GET", "/api/auth/me", &anna, json!({})).await.1["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // A public room: whoever joined it with an account can be poked.
+    let room = t.room(&anna, "public").await;
+    assert_eq!(t.join(&max, &room).await.0, StatusCode::OK);
+    let poke = format!("/api/rooms/{room}/poke");
+    let (anna_here, max_here) = (format!("{anna_id}:a1"), format!("{max_id}:m1"));
+    t.in_call(&room, &[&anna_here, &max_here]);
+    let (status, body, _) = t
+        .req("POST", &poke, &anna, json!({"principal":max_id}))
+        .await;
+    assert_eq!(
+        (status, &body),
+        (StatusCode::OK, &json!({"reached":false,"here":true}))
+    );
+    assert!(t.sent().is_empty());
+    // Max stepped away into another call, still connected here: the poke
+    // goes to both of his connections, and whichever app shows it once.
+    let max_away = format!("{max_here}~");
+    let max_there = format!("{max_id}:m2");
+    t.in_call(&room, &[&anna_here, &max_away]);
+    t.in_call("other", &[&max_there]);
+    t.forget_poke_limits().await;
+    let (status, body, _) = t
+        .req("POST", &poke, &anna, json!({"principal":max_id}))
+        .await;
+    assert_eq!(
+        (status, &body),
+        (StatusCode::OK, &json!({"reached":true,"here":false}))
+    );
+    let mut to: Vec<_> = t
+        .sent()
+        .into_iter()
+        .map(|(room, to, _)| (room, to))
+        .collect();
+    let mut expected = vec![
+        ("other".to_owned(), vec![max_there]),
+        (room.clone(), vec![max_here.clone()]),
+    ];
+    to.sort();
+    expected.sort();
+    assert_eq!(to, expected);
+    // Someone away can't poke: they aren't in the call to be joined.
+    t.in_call(&room, &[&format!("{anna_here}~"), &max_here]);
+    t.forget_poke_limits().await;
+    assert_eq!(
+        t.req("POST", &poke, &anna, json!({"principal":max_id}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[test]
+fn base64_as_livekit_reads_it() {
+    for text in [
+        "",
+        "a",
+        "ab",
+        "abc",
+        "abcd",
+        "{\"type\":\"over\"}",
+        "Привет",
+    ] {
+        let encoded = rooms::base64_for_tests(text.as_bytes());
+        assert_eq!(unbase64(&encoded), text.as_bytes(), "{encoded}");
+        assert_eq!(encoded.len() % 4, 0);
+    }
+    assert_eq!(rooms::base64_for_tests(b"ab"), "YWI=");
+    assert_eq!(rooms::base64_for_tests(b"a"), "YQ==");
 }

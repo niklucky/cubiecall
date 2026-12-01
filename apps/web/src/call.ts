@@ -1,4 +1,5 @@
 import { api } from './api';
+import { AWAY_ATTRIBUTE } from './poke';
 import {
   Room,
   Track,
@@ -57,6 +58,8 @@ export interface Tile {
   isLocal: boolean;
   isScreen: boolean;
   speaking: boolean;
+  /** Stepped away into another call, without leaving this one. */
+  away: boolean;
   track?: VideoTrack;
 }
 
@@ -68,6 +71,7 @@ export function collectTiles(room: Room): Tile[] {
       name: p.name || p.identity,
       isLocal: p === room.localParticipant,
       speaking: p.isSpeaking,
+      away: !!p.attributes[AWAY_ATTRIBUTE],
     };
     const videos = [...p.videoTrackPublications.values()].filter((pub) => pub.track && !pub.isMuted);
     if (videos.length === 0) tiles.push({ ...base, id: `p:${p.identity}`, isScreen: false });

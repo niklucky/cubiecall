@@ -42,6 +42,8 @@ pub fn event_line(event: &CallEvent, start: u64, me: &str) -> Div {
         Happened::StoppedRecording => (Icon::CircleDot, "stopped recording"),
         Happened::StartedTranscribing => (Icon::Captions, "started the transcript"),
         Happened::StoppedTranscribing => (Icon::Captions, "stopped the transcript"),
+        Happened::SteppedAway => (Icon::Moon, "stepped away"),
+        Happened::CameBack => (Icon::LogIn, "came back"),
     };
     let when = if start > 0 {
         format!(" · {}", store::clock(start + event.at))

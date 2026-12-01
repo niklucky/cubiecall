@@ -208,6 +208,9 @@ pub enum Happened {
     StoppedRecording,
     StartedTranscribing,
     StoppedTranscribing,
+    /// Into another call, without leaving this one.
+    SteppedAway,
+    CameBack,
 }
 
 #[derive(Default, Serialize, Deserialize)]
