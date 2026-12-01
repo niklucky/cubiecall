@@ -66,6 +66,7 @@
   const pokesOver = new Map<string, number>();
   // On the way from one call into the one you were poked into: its name.
   let switching = $state('');
+  let joiningPoked = false;
   // Who can join this room (accounts see it), who of them isn't here, and
   // what became of your pokes.
   let people = $state<Person[]>([]);
@@ -212,7 +213,17 @@
   async function joinPoked() {
     const to = poke;
     const from = room;
-    if (!to || !from) return;
+    // One at a time: another poke may come while this one is on its way.
+    if (!to || !from || joiningPoked) return;
+    joiningPoked = true;
+    try {
+      await switchTo(to, from);
+    } finally {
+      joiningPoked = false;
+    }
+  }
+
+  async function switchTo(to: Poke, from: Room) {
     showPoke(null);
     let allowed = true;
     try {

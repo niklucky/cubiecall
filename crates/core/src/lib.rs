@@ -848,11 +848,12 @@ impl Engine {
                 if let Some(previous) = previous {
                     previous.unpublish(&room).await;
                 }
-                // Failing later stops this share, not one of a later connection.
+                // Failing later stops this share, not one of a later
+                // connection, nor one started after it.
                 let on_fail = {
                     let (state, events) = (state.clone(), events.clone());
                     move || {
-                        handle.spawn(stop_screen_share(state, events, Some(connection)));
+                        handle.spawn(stop_screen_share(state, events, ask, Some(connection)));
                     }
                 };
                 let share = screen::ScreenShare::start(
@@ -905,12 +906,27 @@ impl Engine {
 
     pub fn stop_screen_share(&self) {
         // A share still starting is stopped too: it sees the count moved on.
-        self.state.lock().screen_asks += 1;
+        let ask = {
+            let mut s = self.state.lock();
+            s.screen_asks += 1;
+            s.screen_asks
+        };
         self.tasks.spawn(stop_screen_share(
             self.state.clone(),
             self.events.clone(),
+            ask,
             None,
         ));
+    }
+
+    /// The connection was lost and is being made anew: for a moment the
+    /// room looks empty, and isn't.
+    pub fn reconnecting(&self) -> bool {
+        self.state
+            .lock()
+            .room
+            .as_ref()
+            .is_some_and(|room| room.connection_state() == ConnectionState::Reconnecting)
     }
 
     /// Pick the simulcast layer for a remote video. The UI calls this from the
@@ -1653,11 +1669,16 @@ async fn start_recording(
     let room = state.lock().room.clone().context("not in a call")?;
     let started = try_recording(state, &room, handle, events, path, screen, each_voice, ask).await;
     // This start is over, one way or the other.
-    state.lock().recording_starting.take_if(|id| *id == ask);
+    let overtaken = {
+        let mut s = state.lock();
+        s.recording_starting.take_if(|id| *id == ask);
+        is_current(&s, &room) && s.recording_asks != ask
+    };
     if started.is_err() {
         recording_notice_off(state, &room).await;
     }
-    started
+    // Whatever went wrong after Stop: stopped is all there is to say.
+    started.map_err(|e| if overtaken { Gone.into() } else { e })
 }
 
 /// Stop telling everyone in `room` that you record, unless you do, or are
@@ -2131,15 +2152,24 @@ impl Drop for Engine {
 }
 
 /// Stop your screen share; only if it's still `connection`'s, if given.
+/// Stop the share, for the Stop counted `ask`, or because the share of
+/// start `ask` on `failed`'s connection stopped by itself. Nothing if a
+/// share was started (or stopped) since: that one took this one down, and
+/// what's shared now isn't this one's to take.
 async fn stop_screen_share(
     state: Arc<Mutex<State>>,
     events: async_channel::Sender<Event>,
-    connection: Option<u64>,
+    ask: u64,
+    failed: Option<u64>,
 ) {
     let (room, share) = {
         let mut s = state.lock();
-        if connection.is_some_and(|c| c != s.connection) {
+        if s.screen_asks != ask || failed.is_some_and(|c| c != s.connection) {
             return;
+        }
+        // Still starting when it failed: it doesn't go on to be the share.
+        if failed.is_some() {
+            s.screen_asks += 1;
         }
         (s.room.clone(), s.screen.take())
     };
@@ -2317,6 +2347,10 @@ async fn connect(
                 red: true,
                 ..Default::default()
             };
+            // Left while the noise model loaded: nothing to publish into.
+            if !is_current(&state.lock(), &room) {
+                return;
+            }
             match room
                 .local_participant()
                 .publish_track(LocalTrack::Audio(mic.clone()), options)
@@ -2336,6 +2370,8 @@ async fn connect(
                         let _ = events.try_send(Event::MicChanged { enabled });
                     }
                 }
+                // A call left meanwhile fails to publish: no news.
+                Err(_) if !is_current(&state.lock(), &room) => {}
                 Err(e) => {
                     let _ = events.send(Event::Error(format!("microphone: {e}"))).await;
                 }

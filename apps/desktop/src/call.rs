@@ -1613,6 +1613,25 @@ impl Call {
         schedule_sync(&cx.entity(), cx);
     }
 
+    /// The call you stepped away from has nobody else in it: leave it.
+    /// Unless the connection is being made anew, when everyone seems to go
+    /// for a moment and is back once it's up: then look again later. A
+    /// connection that doesn't come back ends the call by itself.
+    fn leave_if_alone(&mut self, cx: &mut Context<Self>) {
+        if !self.away || !self.others.is_empty() || self.status == Status::Ended {
+            return;
+        }
+        if !self.engine.reconnecting() {
+            return self.leave(cx);
+        }
+        tracing::info!(room = %self.room.id, "connecting again, on hold: nobody here for now");
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = this.update(cx, |call, cx| call.leave_if_alone(cx));
+        })
+        .detach();
+    }
+
     /// Back in the call you stepped away from, as you were: its windows
     /// open, everyone is heard and seen again, your microphone and camera
     /// come back.
@@ -1995,7 +2014,7 @@ impl Call {
                 // Everyone left the call you stepped away from: there's
                 // nothing to come back to.
                 if self.away && self.others.is_empty() {
-                    self.leave(cx);
+                    self.leave_if_alone(cx);
                     return;
                 }
             }
