@@ -63,6 +63,9 @@ struct People {
     /// Counts the room's loads: an answer asked for before the last one
     /// is older than what's shown (someone may have been removed since).
     loads: u64,
+    /// Counts the asks, across calls: an answer to any but the last is
+    /// nobody's.
+    asks: u64,
 }
 #[derive(Clone, PartialEq)]
 enum Confirm {
@@ -258,6 +261,7 @@ impl RoomAccess {
             self.people = People {
                 call: Some(call),
                 loads: self.people.loads,
+                asks: self.people.asks,
                 ..People::default()
             };
         }
@@ -270,7 +274,8 @@ impl RoomAccess {
         }
         self.people.asking = true;
         self.people.asked += 1;
-        let loads = self.people.loads;
+        self.people.asks += 1;
+        let (loads, ask) = (self.people.loads, self.people.asks);
         let args = self.args.clone();
         cx.spawn(async move |this, cx| {
             let people = auth::request(
@@ -289,13 +294,15 @@ impl RoomAccess {
                 cx.background_executor().timer(PEOPLE_RETRY).await;
             }
             let _ = this.update(cx, |v, cx| {
-                if v.people.call != Some(call) {
+                // Another call, or asked again since (out of this call and
+                // back in): that ask has its own answer coming.
+                if v.people.call != Some(call) || v.people.asks != ask {
                     return;
                 }
                 v.people.asking = false;
                 if v.people.loads != loads {
                     // The room was loaded since: this try doesn't count.
-                    v.people.asked -= 1;
+                    v.people.asked = v.people.asked.saturating_sub(1);
                 } else if let (Some(people), Some(detail)) = (people, v.detail.as_mut()) {
                     detail.people = Some(people);
                     v.people.known = true;
@@ -423,6 +430,7 @@ impl RoomAccess {
                                         v.people = People {
                                             call,
                                             loads: v.people.loads,
+                                            asks: v.people.asks,
                                             ..People::default()
                                         };
                                     }

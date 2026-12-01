@@ -335,6 +335,8 @@ struct State {
     /// Turned off before that start was done: it stops when it's done,
     /// unless it's turned on again first.
     camera_unwanted: bool,
+    /// Where the camera's frames also go (your self-view), as last asked.
+    camera_preview: Option<Arc<dyn FrameSink>>,
     screen: Option<screen::ScreenShare>,
     /// Counts every share start and every Stop: a start that finds the
     /// count moved on was overtaken, and takes its share down again.
@@ -686,6 +688,9 @@ impl Engine {
             if s.camera.is_some() {
                 return;
             }
+            // Where its frames go, as of this call: the self-view of the
+            // one before may be gone.
+            s.camera_preview = preview;
             // One start at a time: the one under way is wanted again.
             if s.camera_starting.is_some() {
                 s.camera_unwanted = false;
@@ -699,7 +704,7 @@ impl Engine {
         let state = self.state.clone();
         let events = self.events.clone();
         self.tasks.spawn(async move {
-            let attempt = async |preview: Option<Arc<dyn FrameSink>>| {
+            let attempt = async || {
                 if !camera::synthetic() {
                     if permissions::status(MediaDevice::Camera) == Access::Undecided {
                         let _ = events
@@ -714,15 +719,26 @@ impl Engine {
                 }
                 // The room now: it may have connected while you were asked.
                 // Left or joined again meanwhile, and this start is forgotten.
-                let (room, connection) = {
+                let (room, connection, preview) = {
                     let s = state.lock();
                     anyhow::ensure!(s.camera_starting == Some(start) && !s.camera_unwanted, Gone);
-                    (s.room.clone().context("not in a call")?, s.connection)
+                    let room = s.room.clone().context("not in a call")?;
+                    (room, s.connection, s.camera_preview.clone())
                 };
+                // Still this start, wanted, and showing where it's wanted:
+                // turned off and on again meanwhile, the self-view is a
+                // new one, and this camera feeds the old.
+                let sink = |preview: &Option<Arc<dyn FrameSink>>| {
+                    preview
+                        .as_ref()
+                        .map(|p| Arc::as_ptr(p) as *const () as usize)
+                };
+                let shown = sink(&preview);
                 let ours = |s: &State| {
                     s.connection == connection
                         && s.camera_starting == Some(start)
                         && !s.camera_unwanted
+                        && sink(&s.camera_preview) == shown
                 };
                 let camera = camera::Camera::start(&room, preview, || ours(&state.lock()))
                     .await
@@ -746,7 +762,7 @@ impl Engine {
                 anyhow::Ok(())
             };
             let result = loop {
-                let result = attempt(preview.clone()).await;
+                let result = attempt().await;
                 // Turned off while it started, and on again while it was
                 // coming down: that start is spent, so once more.
                 let again = result.as_ref().is_err_and(|e| e.is::<Gone>()) && {
@@ -1695,9 +1711,11 @@ async fn start_recording(
         s.recording_starting.take_if(|id| *id == ask);
         is_current(&s, &room) && s.recording_asks != ask
     };
-    if started.is_err() {
-        tell_recording(&room, state).await;
-    }
+    // Told once more, as it turned out: a start that failed or was stopped
+    // takes its notice back (unless a newer one stands), and one that made
+    // it says so again, in case the connection was made anew meanwhile and
+    // the first telling was lost.
+    tell_recording(&room, state).await;
     // Whatever went wrong after Stop: stopped is all there is to say.
     started.map_err(|e| if overtaken { Gone.into() } else { e })
 }
@@ -2634,6 +2652,7 @@ fn forget_call(s: &mut State) {
     s.start = Start::No;
     s.camera_starting = None;
     s.camera_unwanted = false;
+    s.camera_preview = None;
     s.away = false;
     s.poke_key = None;
     s.videos.clear();
