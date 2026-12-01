@@ -3252,6 +3252,19 @@ async fn someone_who_stepped_away_can_be_poked_back_and_someone_here_cannot() {
     );
 }
 
+#[tokio::test]
+async fn the_newest_poke_counts_whichever_is_noted_last() {
+    let t = Test::new().await;
+    // Two pokes for Max into one room; the older one took longer to send.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    rooms::watch_call(&t.state, "family", "max", now);
+    rooms::watch_call(&t.state, "family", "max", now - 500);
+    assert_eq!(t.state.pokes.lock().unwrap()["family"]["max"], now);
+}
+
 #[test]
 fn base64_as_livekit_reads_it() {
     for text in [

@@ -1492,6 +1492,10 @@ impl Call {
         if self.poke.as_ref() == Some(&poke) || self.status == Status::Ended {
             return;
         }
+        // Older than the one on show: it arrived late, and changes nothing.
+        if self.poke.as_ref().is_some_and(|shown| poke.at < shown.at) {
+            return;
+        }
         tracing::info!(room = %poke.room, from = %poke.from, "poked");
         crate::platform::chime();
         let shown = poke.clone();

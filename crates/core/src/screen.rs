@@ -124,12 +124,18 @@ pub(crate) struct ScreenShare {
     /// Stops capturing when dropped.
     _capture: Box<dyn Send>,
     sid: TrackSid,
+    /// Published sending nothing, until [`ScreenShare::show`].
+    track: LocalVideoTrack,
 }
 
 impl ScreenShare {
     /// `on_fail` runs (on a capture thread) if capturing stops on its own:
     /// the window closed, the display went away, permission was revoked.
     /// `preview` gets the captured frames too (macOS only for now).
+    /// `wanted` is asked once capturing is up, before anything is
+    /// published: opening a window can take a while, and Stop may have come.
+    /// What's published shows nothing until [`ScreenShare::show`], so a
+    /// share stopped while it was being published was never seen.
     pub(crate) async fn start(
         room: &Room,
         source: Option<SourceId>,
@@ -137,6 +143,7 @@ impl ScreenShare {
         preview: Option<Arc<dyn FrameSink>>,
         events: async_channel::Sender<Event>,
         on_fail: impl FnOnce() + Send + 'static,
+        wanted: impl Fn() -> bool,
     ) -> anyhow::Result<Self> {
         let video = NativeVideoSource::new(
             VideoResolution {
@@ -167,19 +174,27 @@ impl ScreenShare {
             phone()?
         };
 
+        anyhow::ensure!(wanted(), crate::Gone);
+        track.disable();
         let publication = room
             .local_participant()
-            .publish_track(LocalTrack::Video(track), preset.publish_options())
+            .publish_track(LocalTrack::Video(track.clone()), preset.publish_options())
             .await
             .context("publish screen track")?;
         Ok(Self {
             _capture: capture,
             sid: publication.sid(),
+            track,
         })
     }
 
+    /// Let everyone see it: it's the share now.
+    pub(crate) fn show(&self) {
+        self.track.enable();
+    }
+
     pub(crate) async fn unpublish(self, room: &Room) {
-        let Self { _capture, sid } = self;
+        let Self { _capture, sid, .. } = self;
         drop(_capture);
         if let Err(e) = room.local_participant().unpublish_track(&sid).await {
             tracing::warn!("unpublish screen track: {e}");

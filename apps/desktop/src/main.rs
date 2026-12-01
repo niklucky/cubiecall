@@ -248,6 +248,10 @@ pub struct Shell {
     /// Calls you left for another, until they're in history (a transcript's
     /// last words may still be on the way).
     leaving: Vec<(Entity<Call>, Subscription)>,
+    /// Per room, up to when (the server's clock, unix ms) the pokes into
+    /// its call were said to be over: one from before that, arriving late,
+    /// isn't shown.
+    pokes_over: std::collections::HashMap<String, u64>,
     home: Option<WindowHandle<Home>>,
     home_pending: bool,
     /// Signed in with an account that has no name yet: Home waits for
@@ -503,6 +507,10 @@ impl Shell {
         if call.read(cx).room.id == room {
             return;
         }
+        // It was on its way while its call ended: said to be over already.
+        if self.pokes_over.get(&room).is_some_and(|over| at <= *over) {
+            return;
+        }
         self.forget_ended_waiting(cx);
         let back = self
             .waiting
@@ -520,6 +528,9 @@ impl Shell {
 
     /// The call in `room` you were poked into is over.
     pub fn poke_over(&mut self, room: &str, at: u64, cx: &mut Context<Self>) {
+        // Remembered: a poke from before it may still be on its way.
+        let over = self.pokes_over.entry(room.to_owned()).or_insert(at);
+        *over = at.max(*over);
         if let Some(call) = self.call() {
             call.update(cx, |c, cx| c.poke_over(room, at, cx));
         }
@@ -812,6 +823,7 @@ fn main() {
             call: None,
             waiting: None,
             leaving: Vec::new(),
+            pokes_over: Default::default(),
             home: None,
             home_pending: false,
             naming: false,

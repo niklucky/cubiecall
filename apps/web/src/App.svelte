@@ -62,6 +62,8 @@
   // Someone wants you in another call: until you answer, or it ends.
   let poke = $state<Poke | null>(null);
   let pokeTimer: ReturnType<typeof setTimeout> | undefined;
+  // Per room, up to when its pokes were said to be over (see `pokeAfter`).
+  const pokesOver = new Map<string, number>();
   // On the way from one call into the one you were poked into: its name.
   let switching = $state('');
   // Who can join this room (accounts see it), who of them isn't here, and
@@ -151,7 +153,7 @@
           // the call can send on the topic.
           if (topic === POKE_TOPIC) {
             const message = participant ? null : pokeIn(payload, pokeKey);
-            const next = message ? pokeAfter(poke, message, r.name) : poke;
+            const next = message ? pokeAfter(poke, message, r.name, pokesOver) : poke;
             if (next !== poke) {
               if (next && (poke?.room !== next.room || poke.from !== next.from)) chime();
               showPoke(next);
@@ -209,20 +211,31 @@
    *  that whether you can still get in there. */
   async function joinPoked() {
     const to = poke;
-    if (!to || !room) return;
+    const from = room;
+    if (!to || !from) return;
     showPoke(null);
+    let allowed = true;
     try {
       await api<RoomDetail>(`/rooms/${encodeURIComponent(to.room)}`);
     } catch (e) {
-      error = `Can't join “${to.roomName}”: ${(e as Error).message}`;
-      return;
+      allowed = false;
+      if (room === from) error = `Can't join “${to.roomName}”: ${(e as Error).message}`;
     }
-    const options = { microphone: micOn, camera: camOn };
+    // Left meanwhile, or in another call by now: that click was for the
+    // call it was pressed in.
+    if (!allowed || room !== from) return;
+    // The microphone and camera you chose, not the browser's first ones.
+    const options = {
+      microphone: micOn,
+      camera: camOn,
+      audioDeviceId: from.getActiveDevice('audioinput'),
+      videoDeviceId: from.getActiveDevice('videoinput'),
+    };
     // No lobby in between; if joining fails, the lobby is that room's.
     switching = to.roomName;
     history.replaceState(null, '', `/?room=${encodeURIComponent(to.room)}`);
     try {
-      await room?.disconnect();
+      await from.disconnect();
       roomName = to.room;
       roomTitle = to.roomName;
       await join(options);

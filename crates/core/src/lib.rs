@@ -341,6 +341,13 @@ struct State {
     screen_asks: u64,
     /// The same for your recording.
     recording_asks: u64,
+    /// The recording start under way, by its count: wanted while the count
+    /// hasn't moved on.
+    recording_starting: Option<u64>,
+    /// One at a time, what's told about you in attributes that follow your
+    /// state (recording, away): each looks at the state once it holds this,
+    /// so the last one sent is the truth.
+    notices: Arc<tokio::sync::Mutex<()>>,
     /// What the server's pokes to you carry in this call
     /// ([`JoinInfo::poke_key`]).
     poke_key: Option<String>,
@@ -715,13 +722,15 @@ impl Engine {
                         && s.camera_starting == Some(start)
                         && !s.camera_unwanted
                 };
-                let camera = camera::Camera::start(&room, preview)
+                let camera = camera::Camera::start(&room, preview, || ours(&state.lock()))
                     .await
                     .map_err(|e| if ours(&state.lock()) { e } else { Gone.into() })?;
-                // The call may have ended while the camera was starting.
+                // The call may have ended while the camera was starting, or
+                // it was turned off: then nobody saw a frame of it.
                 let stale = {
                     let mut s = state.lock();
                     if ours(&s) {
+                        camera.show();
                         s.camera = Some(camera);
                         None
                     } else {
@@ -853,6 +862,7 @@ impl Engine {
                     preview,
                     events.clone(),
                     on_fail,
+                    || ours(&state.lock()),
                 )
                 .await
                 // Failing for a connection that's gone, or after Stop, tells
@@ -864,6 +874,7 @@ impl Engine {
                 let stale = {
                     let mut s = state.lock();
                     if ours(&s) {
+                        share.show();
                         s.screen = Some(share);
                         None
                     } else {
@@ -949,6 +960,7 @@ impl Engine {
         let ask = {
             let mut s = self.state.lock();
             s.recording_asks += 1;
+            s.recording_starting = Some(s.recording_asks);
             s.recording_asks
         };
         self.tasks.spawn(async move {
@@ -983,12 +995,11 @@ impl Engine {
         };
         let Some(recorder) = recorder else { return };
         let events = self.events.clone();
+        let state = self.state.clone();
         self.tasks.spawn(async move {
             let event = stop_recorder(recorder).await;
-            if let Some(room) = room
-                && let Err(e) = set_attribute(&room, RECORDING, "").await
-            {
-                tracing::warn!("recording attribute: {e}");
+            if let Some(room) = room {
+                recording_notice_off(&state, &room).await;
             }
             let _ = events.send(event).await;
         });
@@ -1640,12 +1651,49 @@ async fn start_recording(
     ask: u64,
 ) -> anyhow::Result<PathBuf> {
     let room = state.lock().room.clone().context("not in a call")?;
+    let started = try_recording(state, &room, handle, events, path, screen, each_voice, ask).await;
+    // This start is over, one way or the other.
+    state.lock().recording_starting.take_if(|id| *id == ask);
+    if started.is_err() {
+        recording_notice_off(state, &room).await;
+    }
+    started
+}
+
+/// Stop telling everyone in `room` that you record, unless you do, or are
+/// about to: a start that Stop overtook ends here too, and a newer one may
+/// have said it since.
+async fn recording_notice_off(state: &Mutex<State>, room: &Arc<Room>) {
+    let notices = state.lock().notices.clone();
+    let _one = notices.lock().await;
+    let off = {
+        let s = state.lock();
+        is_current(&s, room)
+            && s.recorder.is_none()
+            && s.recording_starting != Some(s.recording_asks)
+    };
+    if off && let Err(e) = set_attribute(room, RECORDING, "").await {
+        tracing::warn!("recording attribute: {e}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_recording(
+    state: &Arc<Mutex<State>>,
+    room: &Arc<Room>,
+    handle: &tasks::Tasks,
+    events: &async_channel::Sender<Event>,
+    path: PathBuf,
+    screen: Option<(SourceId, ScreenSharePreset)>,
+    each_voice: bool,
+    ask: u64,
+) -> anyhow::Result<PathBuf> {
     anyhow::ensure!(state.lock().recorder.is_none(), "you're already recording");
     // Nothing is captured for a call that's over (nobody would see it),
     // nor once Stop came: stepping away into another call stops it too.
     let still = || -> anyhow::Result<()> {
         let s = state.lock();
-        anyhow::ensure!(is_current(&s, &room), "call ended");
+        anyhow::ensure!(is_current(&s, room), "call ended");
         anyhow::ensure!(s.recording_asks == ask, Gone);
         Ok(())
     };
@@ -1655,7 +1703,7 @@ async fn start_recording(
             || "Recording".to_owned(),
             |s| s.to_string_lossy().into_owned(),
         );
-        let weak = Arc::downgrade(&room);
+        let weak = Arc::downgrade(room);
         let name_of: record::NameOf = Arc::new(move |speaker: &Speaker| {
             let Some(room) = weak.upgrade() else {
                 return "Someone".to_owned();
@@ -1682,26 +1730,20 @@ async fn start_recording(
     }) {
         anyhow::bail!("{} is already recording this call", p.name());
     }
-    still()?;
-    // Everyone sees it before a single frame is kept.
+    // Everyone sees it before a single frame is kept. In turn with whatever
+    // takes the notice back, and only if this start is still wanted then.
     let kind = if screen.is_some() { "screen" } else { "audio" };
-    set_attribute(&room, RECORDING, kind)
-        .await
-        .context("couldn't let the others know, so nothing is recorded")?;
-    let screen = match async {
-        still()?;
-        let screen = capture_for_recording(screen).await?;
-        still()?;
-        Ok(screen)
-    }
-    .await
     {
-        Ok(screen) => screen,
-        Err(e) => {
-            let _ = set_attribute(&room, RECORDING, "").await;
-            return Err(e);
-        }
-    };
+        let notices = state.lock().notices.clone();
+        let _one = notices.lock().await;
+        still()?;
+        set_attribute(room, RECORDING, kind)
+            .await
+            .context("couldn't let the others know, so nothing is recorded")?;
+    }
+    still()?;
+    let screen = capture_for_recording(screen).await?;
+    still()?;
     let listener = listen(state, handle);
     // Writing can fail later (the encoder gave up): say so at once, and
     // stop telling everyone that you record.
@@ -1721,7 +1763,7 @@ async fn start_recording(
                 let Some(recorder) = recorder else { return };
                 let result = tokio::task::spawn_blocking(move || recorder.stop()).await;
                 if let Some(room) = room {
-                    let _ = set_attribute(&room, RECORDING, "").await;
+                    recording_notice_off(&state, &room).await;
                 }
                 let message = match result {
                     Ok(Err(e)) => format!("{e:#}"),
@@ -1736,23 +1778,13 @@ async fn start_recording(
         record::Recorder::start(listener, path, screen, voices, on_failed)
     })
     .await;
-    let recorder = match started {
-        Ok(Ok(recorder)) => recorder,
-        Ok(Err(e)) => {
-            let _ = set_attribute(&room, RECORDING, "").await;
-            return Err(e);
-        }
-        Err(e) => {
-            let _ = set_attribute(&room, RECORDING, "").await;
-            return Err(e.into());
-        }
-    };
+    let recorder = started??;
     let path = recorder.path().to_owned();
     // The call may have ended while the file was being created, or Stop
     // came: under one lock with Stop, so it's one or the other.
     let stale = {
         let mut s = state.lock();
-        if is_current(&s, &room) && s.recording_asks == ask {
+        if is_current(&s, room) && s.recording_asks == ask {
             s.recorder = Some(recorder);
             None
         } else {
@@ -1761,13 +1793,7 @@ async fn start_recording(
     };
     if let Some(recorder) = stale {
         let _ = tokio::task::spawn_blocking(move || recorder.stop()).await;
-        // Stopped, in a call that goes on: the others stop seeing it.
-        if let Err(e) = still() {
-            if e.is::<Gone>() {
-                let _ = set_attribute(&room, RECORDING, "").await;
-            }
-            return Err(e);
-        }
+        still()?;
         anyhow::bail!("call ended");
     }
     Ok(path)
@@ -1786,6 +1812,9 @@ async fn set_attribute(room: &Room, key: &str, value: &str) -> anyhow::Result<()
 /// was when this was asked: stepping away and straight back sends two of
 /// these, and the last one out has to be the truth.
 async fn tell_away(room: &Arc<Room>, state: &Mutex<State>) {
+    // In turn: looked at only once the one before has been sent.
+    let notices = state.lock().notices.clone();
+    let _one = notices.lock().await;
     let away = {
         let s = state.lock();
         if !is_current(&s, room) {
@@ -2278,11 +2307,10 @@ async fn connect(
                 tracing::error!("noise suppression: {e}");
             }
             let mic = LocalAudioTrack::create_audio_track("microphone", audio.rtc_source());
-            // Muted before it's published, if that was asked for: the server
-            // hears of a muted track, and no sound goes out first.
-            if state.lock().mic_opens_muted {
-                mic.mute();
-            }
+            // Muted until it's published and this is still the call: no
+            // sound goes out first, nor into a call left meanwhile (the
+            // next one may have the microphone by then).
+            mic.mute();
             let options = TrackPublishOptions {
                 source: TrackSource::Microphone,
                 dtx: true,
@@ -2301,17 +2329,11 @@ async fn connect(
                         let enabled = !s.mic_opens_muted;
                         if enabled {
                             mic.unmute();
-                        } else {
-                            mic.mute();
                         }
                         s.mic = Some(mic);
                         audio_tap::set_mic_live(&s.hub, enabled);
                         // Under the lock: a click from now on is told after it.
                         let _ = events.try_send(Event::MicChanged { enabled });
-                    } else {
-                        // Left while it was being published: the room is
-                        // closing, and hears nothing meanwhile.
-                        mic.mute();
                     }
                 }
                 Err(e) => {

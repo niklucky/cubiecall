@@ -39,10 +39,22 @@ export function pokeIn(payload: Uint8Array, key: string | undefined): PokeMessag
   return null;
 }
 
-/** The poke on show after `message`: a new one replaces it, and `over`
- *  takes it back unless it was sent since. `here`: the room this page is in. */
-export function pokeAfter(shown: Poke | null, message: PokeMessage, here: string): Poke | null {
-  if (message.type === 'poke') return message.poke.room === here ? shown : message.poke;
+/** The poke on show after `message`: a newer one replaces it, and `over`
+ *  takes it back unless it was sent since. `here`: the room this page is
+ *  in. `over`: per room, up to when its pokes were said to be over; kept
+ *  here, since a poke from before that may still arrive, and isn't shown. */
+export function pokeAfter(
+  shown: Poke | null,
+  message: PokeMessage,
+  here: string,
+  over: Map<string, number>,
+): Poke | null {
+  if (message.type === 'poke') {
+    const { room, at } = message.poke;
+    const late = at <= (over.get(room) ?? -1) || (shown !== null && at < shown.at);
+    return room === here || late ? shown : message.poke;
+  }
+  over.set(message.room, Math.max(message.at, over.get(message.room) ?? 0));
   return shown && shown.room === message.room && shown.at <= message.at ? null : shown;
 }
 

@@ -40,13 +40,26 @@ struct Person {
 #[derive(Clone, Deserialize)]
 struct Detail {
     room: SavedRoom,
-    /// Everyone else with an account who can join: who to poke.
+    /// Everyone else with an account who can join: who to poke. The server
+    /// says it only to someone in the room's call.
     #[serde(default)]
-    people: Vec<Person>,
+    people: Option<Vec<Person>>,
     #[serde(default)]
     members: Vec<Member>,
     #[serde(default)]
     invites: Vec<Invitation>,
+}
+/// How often a room is asked who can be poked, per call, and how long
+/// between two asks.
+const PEOPLE_TRIES: u8 = 3;
+const PEOPLE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
+#[derive(Default)]
+struct People {
+    call: Option<gpui::EntityId>,
+    asked: u8,
+    asking: bool,
+    /// The room's detail has them, from this call.
+    known: bool,
 }
 #[derive(Clone, PartialEq)]
 enum Confirm {
@@ -56,9 +69,6 @@ enum Confirm {
 #[derive(Clone)]
 enum Action {
     Load,
-    /// Load again without a word, for who can be poked: the server says
-    /// that only to someone in the room's call.
-    People,
     Create,
     Keep,
     Rename,
@@ -140,9 +150,9 @@ pub struct RoomAccess {
     /// The call you're in, if it's in this room: who's in it, and what
     /// became of your pokes.
     call: Option<(Entity<crate::call::Call>, Subscription)>,
-    /// The call the room was last loaded in, connected: its people to poke
-    /// are here.
-    loaded_in: Option<gpui::EntityId>,
+    /// Asking who can be poked: the call it's for, how many times it's
+    /// been asked in it, and whether an ask is under way.
+    people: People,
     _subscriptions: Vec<Subscription>,
 }
 impl RoomAccess {
@@ -201,7 +211,7 @@ impl RoomAccess {
             copied: None,
             confirm: None,
             call: None,
-            loaded_in: None,
+            people: People::default(),
             _subscriptions: subscriptions,
         };
         this.watch_call(cx);
@@ -233,15 +243,60 @@ impl RoomAccess {
         let (call, _) = self.call.as_ref()?;
         (call.read(cx).status == crate::call::Status::Connected).then(|| call.entity_id())
     }
-    /// Who can be poked comes only to someone in the call: the room loaded
-    /// before you were in it is loaded once more.
+    /// Who can be poked comes only to someone in the call, so a room loaded
+    /// before you were in it is asked about once more. By itself, without
+    /// touching what the window shows or asks: a few tries, for when the
+    /// call service can't say who's in the call just then.
     fn load_people(&mut self, cx: &mut Context<Self>) {
-        if self
-            .connected_call(cx)
-            .is_some_and(|call| self.loaded_in != Some(call))
-        {
-            self.run(Action::People, cx);
+        let (Some(call), Some(id)) = (self.connected_call(cx), self.id.clone()) else {
+            return;
+        };
+        if self.people.call != Some(call) {
+            self.people = People {
+                call: Some(call),
+                ..People::default()
+            };
         }
+        if self.people.known || self.people.asking || self.people.asked >= PEOPLE_TRIES {
+            return;
+        }
+        // An action under way ends by loading the room: that may do.
+        if self.busy || self.invalid_session || self.closed {
+            return;
+        }
+        self.people.asking = true;
+        self.people.asked += 1;
+        let args = self.args.clone();
+        cx.spawn(async move |this, cx| {
+            let people = auth::request(
+                &args.server,
+                args.session.as_deref(),
+                &format!("/rooms/{id}"),
+                None,
+                "GET",
+            )
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value::<Detail>(v).ok())
+            .and_then(|detail| detail.people);
+            // Not at once again: the call tells of every change in it.
+            if people.is_none() {
+                cx.background_executor().timer(PEOPLE_RETRY).await;
+            }
+            let _ = this.update(cx, |v, cx| {
+                if v.people.call != Some(call) {
+                    return;
+                }
+                v.people.asking = false;
+                if let (Some(people), Some(detail)) = (people, v.detail.as_mut()) {
+                    detail.people = Some(people);
+                    v.people.known = true;
+                }
+                v.load_people(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
     /// Who can be poked into the call you're in here: everyone with an
     /// account who can join and isn't in it, or stepped away from it. Each
@@ -264,6 +319,7 @@ impl RoomAccess {
         detail
             .people
             .iter()
+            .flatten()
             .filter(|person| !here(&person.id, false))
             .map(|person| {
                 (
@@ -292,10 +348,10 @@ impl RoomAccess {
         if self.busy || self.invalid_session || self.closed {
             return;
         }
-        if matches!(action, Action::Load | Action::People) && self.id.is_none() {
+        if matches!(action, Action::Load) && self.id.is_none() {
             return;
         }
-        if !matches!(action, Action::Load | Action::People | Action::Create) && !self.owner(cx) {
+        if !matches!(action, Action::Load | Action::Create) && !self.owner(cx) {
             return;
         }
         if matches!(action, Action::Create) && !self.can_create(cx) {
@@ -313,8 +369,6 @@ impl RoomAccess {
             cx.notify();
             return;
         }
-        // Every action ends by loading the room: in a call, with its people.
-        self.loaded_in = self.connected_call(cx);
         let args = self.args.clone();
         let id = self.id.clone();
         let kind = self.kind;
@@ -350,7 +404,26 @@ impl RoomAccess {
                                 s.store.save();
                                 cx.notify();
                             });
+                            // Loaded in the call, it says who can be poked;
+                            // if not, what was known of that still holds.
+                            let mut detail = detail;
+                            match &detail.people {
+                                Some(_) => {
+                                    let call = v.connected_call(cx);
+                                    if v.people.call != call {
+                                        v.people = People {
+                                            call,
+                                            ..People::default()
+                                        };
+                                    }
+                                    v.people.known = call.is_some();
+                                }
+                                None => {
+                                    detail.people = v.detail.take().and_then(|d| d.people);
+                                }
+                            }
                             v.detail = Some(detail);
+                            v.load_people(cx);
                             if created {
                                 let id = room.id;
                                 crate::home::with_home(cx, move |home, _, cx| {
@@ -377,10 +450,10 @@ impl RoomAccess {
                             v.link = Some(link);
                             v.copied = None;
                         }
-                        if !mutation_failed && !matches!(performed, Action::People) {
+                        if !mutation_failed {
                             v.notice = Some(
                                 match performed {
-                                    Action::Load | Action::People => "Room access refreshed.",
+                                    Action::Load => "Room access refreshed.",
                                     Action::Create => "Room created.",
                                     Action::Keep => "Room kept. Its link no longer expires.",
                                     Action::Rename => "Room name saved.",
@@ -520,7 +593,7 @@ async fn execute(
         return Ok(Reply {
             detail: Some(Detail {
                 room,
-                people: vec![],
+                people: None,
                 members: vec![],
                 invites: vec![],
             }),
@@ -532,7 +605,7 @@ async fn execute(
     let path = format!("/rooms/{room_id}");
     let mut link = None;
     let mutation = match action {
-        Action::Load | Action::People => Ok(json!({})),
+        Action::Load => Ok(json!({})),
         Action::Create => unreachable!("handled above"),
         Action::Keep => request(&format!("{path}/keep"), Some(json!({})), "POST").await,
         Action::Rename => request(&path, Some(json!({"name":name})), "PATCH").await,

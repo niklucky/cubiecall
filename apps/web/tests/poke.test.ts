@@ -29,14 +29,32 @@ test('a poke and its end are read with your key; anything else is dropped', () =
 
 test('"over" takes back the pokes before it, not one sent since', () => {
   const poke = { room: 'family', roomName: 'Family', from: 'Anna', at: 7 };
-  assert.equal(pokeAfter(poke, { type: 'over', room: 'family', at: 7 }, 'standup'), null);
-  assert.equal(pokeAfter(poke, { type: 'over', room: 'family', at: 6 }, 'standup'), poke);
-  assert.equal(pokeAfter(poke, { type: 'over', room: 'other', at: 9 }, 'standup'), poke);
-  assert.equal(pokeAfter(null, { type: 'over', room: 'family', at: 9 }, 'standup'), null);
+  const none = () => new Map<string, number>();
+  assert.equal(pokeAfter(poke, { type: 'over', room: 'family', at: 7 }, 'standup', none()), null);
+  assert.equal(pokeAfter(poke, { type: 'over', room: 'family', at: 6 }, 'standup', none()), poke);
+  assert.equal(pokeAfter(poke, { type: 'over', room: 'other', at: 9 }, 'standup', none()), poke);
+  assert.equal(pokeAfter(null, { type: 'over', room: 'family', at: 9 }, 'standup', none()), null);
   // A newer poke replaces the one on show; one into the room you're in is nothing.
   const next = { ...poke, room: 'design', at: 8 };
-  assert.equal(pokeAfter(poke, { type: 'poke', poke: next }, 'standup'), next);
-  assert.equal(pokeAfter(poke, { type: 'poke', poke: next }, 'design'), poke);
+  assert.equal(pokeAfter(poke, { type: 'poke', poke: next }, 'standup', none()), next);
+  assert.equal(pokeAfter(poke, { type: 'poke', poke: next }, 'design', none()), poke);
+});
+
+test('a poke that arrives late changes nothing', () => {
+  const newer = { room: 'design', roomName: 'Design', from: 'Lena', at: 8 };
+  const older = { room: 'family', roomName: 'Family', from: 'Anna', at: 7 };
+  const over = new Map<string, number>();
+  // Older than the one on show.
+  assert.equal(pokeAfter(newer, { type: 'poke', poke: older }, 'standup', over), newer);
+  // Its call was said to be over before it got here.
+  assert.equal(pokeAfter(null, { type: 'over', room: 'family', at: 9 }, 'standup', over), null);
+  assert.equal(pokeAfter(null, { type: 'poke', poke: older }, 'standup', over), null);
+  // An older "over" arriving after doesn't move that back.
+  assert.equal(pokeAfter(null, { type: 'over', room: 'family', at: 5 }, 'standup', over), null);
+  assert.equal(pokeAfter(null, { type: 'poke', poke: older }, 'standup', over), null);
+  // The call is on again: a poke sent since is shown.
+  const again = { ...older, at: 10 };
+  assert.equal(pokeAfter(null, { type: 'poke', poke: again }, 'standup', over), again);
 });
 
 test('who can be poked: not here, or stepped away', () => {
