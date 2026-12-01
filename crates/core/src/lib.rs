@@ -2162,7 +2162,7 @@ async fn stop_screen_share(
     ask: u64,
     failed: Option<u64>,
 ) {
-    let (room, share) = {
+    let (room, share, now) = {
         let mut s = state.lock();
         if s.screen_asks != ask || failed.is_some_and(|c| c != s.connection) {
             return;
@@ -2171,10 +2171,14 @@ async fn stop_screen_share(
         if failed.is_some() {
             s.screen_asks += 1;
         }
-        (s.room.clone(), s.screen.take())
+        (s.room.clone(), s.screen.take(), s.screen_asks)
     };
     if let (Some(room), Some(share)) = (room, share) {
         share.unpublish(&room).await;
+    }
+    // A share started while this one was coming down speaks for itself.
+    if state.lock().screen_asks != now {
+        return;
     }
     let _ = events
         .send(Event::ScreenShareChanged {
