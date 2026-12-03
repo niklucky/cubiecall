@@ -726,11 +726,65 @@ fn crop_image(pixels: &image::RgbaImage, zoom: f32, x: f32, y: f32) -> image::Rg
     let scale = CIRCLE / side;
     let left = (w as f32 - side) / 2.0 - x / scale;
     let top = (h as f32 - side) / 2.0 - y / scale;
+    let step = side / 128.0;
     image::RgbaImage::from_fn(128, 128, |ox, oy| {
-        let u = (left + (ox as f32 + 0.5) * side / 128.0) / w as f32;
-        let v = (top + (oy as f32 + 0.5) * side / 128.0) / h as f32;
-        image::imageops::sample_bilinear(pixels, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)).unwrap()
+        if step > 1.0 {
+            // Every covered source pixel contributes when reducing an image.
+            // Sampling only at the center aliases away fine repeating details.
+            sample_area(
+                pixels,
+                left + ox as f32 * step,
+                top + oy as f32 * step,
+                left + (ox + 1) as f32 * step,
+                top + (oy + 1) as f32 * step,
+            )
+        } else {
+            let u = (left + (ox as f32 + 0.5) * step) / w as f32;
+            let v = (top + (oy as f32 + 0.5) * step) / h as f32;
+            image::imageops::sample_bilinear(pixels, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)).unwrap()
+        }
     })
+}
+
+/// Average a fractional source rectangle, including partial pixels at its edges.
+fn sample_area(
+    pixels: &image::RgbaImage,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> image::Rgba<u8> {
+    let left = left.clamp(0.0, pixels.width() as f32);
+    let right = right.clamp(left, pixels.width() as f32);
+    let top = top.clamp(0.0, pixels.height() as f32);
+    let bottom = bottom.clamp(top, pixels.height() as f32);
+    let mut sum = [0.0; 4];
+    let mut area = 0.0;
+    for y in top.floor() as u32..bottom.ceil() as u32 {
+        let dy = bottom.min((y + 1) as f32) - top.max(y as f32);
+        for x in left.floor() as u32..right.ceil() as u32 {
+            let weight = dy * (right.min((x + 1) as f32) - left.max(x as f32));
+            let pixel = pixels.get_pixel(x, y).0;
+            let coverage = weight * f32::from(pixel[3]) / 255.0;
+            for (sum, channel) in sum[..3].iter_mut().zip(pixel[..3].iter()) {
+                *sum += f32::from(*channel) * coverage;
+            }
+            sum[3] += f32::from(pixel[3]) * weight;
+            area += weight;
+        }
+    }
+    let coverage = sum[3] / 255.0;
+    let color = |value: f32, divisor: f32| {
+        (value / divisor.max(f32::EPSILON))
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    image::Rgba([
+        color(sum[0], coverage),
+        color(sum[1], coverage),
+        color(sum[2], coverage),
+        color(sum[3], area),
+    ])
 }
 
 fn label(text: &str) -> Div {
@@ -1039,5 +1093,39 @@ mod tests {
         assert_eq!(preview.dimensions(), (512, 1024));
         assert_eq!(preview.get_pixel(256, 0).0, [255, 0, 0, 255]);
         assert_eq!(preview.get_pixel(256, 1023).0, [0, 0, 255, 255]);
+    }
+    #[test]
+    fn shrinking_a_crop_preserves_detail_across_its_entire_source_area() {
+        for (checker, expected) in [(false, 64), (true, 16)] {
+            let source = image::RgbaImage::from_fn(1024, 1024, |x, y| {
+                let white = x % 8 < 2 && (!checker || y % 8 < 2);
+                let value = if white { 255 } else { 0 };
+                image::Rgba([value, value, value, 255])
+            });
+            let crop = crop_image(&source, 1.0, 0.0, 0.0);
+            assert!(
+                crop.pixels()
+                    .all(|p| p.0 == [expected, expected, expected, 255])
+            );
+        }
+        // A non-integer pan keeps the exact fractional crop instead of rounding it.
+        let source = image::RgbaImage::from_fn(1024, 512, |x, _| {
+            let value = if x % 4 == 0 { 255 } else { 0 };
+            image::Rgba([value, value, value, 255])
+        });
+        let crop = crop_image(&source, 1.0, -0.25 * CIRCLE / 512.0, 0.0);
+        assert!(crop.pixels().all(|p| p.0 == [64, 64, 64, 255]));
+    }
+    #[test]
+    fn shrinking_transparent_icons_does_not_mix_in_invisible_colors() {
+        let source = image::RgbaImage::from_fn(256, 256, |x, _| {
+            if x % 2 == 0 {
+                image::Rgba([255, 0, 0, 0])
+            } else {
+                image::Rgba([0, 0, 255, 255])
+            }
+        });
+        let crop = crop_image(&source, 1.0, 0.0, 0.0);
+        assert!(crop.pixels().all(|p| p.0 == [0, 0, 255, 128]));
     }
 }
