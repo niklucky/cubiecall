@@ -3386,12 +3386,13 @@ async fn room_icon_is_shared_persistent_and_only_editable_by_its_owner() {
             .1["room"]["icon"],
         icon
     );
-    assert_eq!(
-        t.req("PATCH", &path, &owner, json!({"name":"From an older app"}))
-            .await
-            .0,
-        StatusCode::OK
-    );
+    let renamed = t
+        .req("PATCH", &path, &owner, json!({"name":"From an older app"}))
+        .await;
+    assert_eq!(renamed.0, StatusCode::OK);
+    // New clients replace their stale local snapshot with the persisted room.
+    assert_eq!(renamed.1["icon"], icon);
+    assert_eq!(renamed.1["name"], "From an older app");
     assert_eq!(
         t.req("GET", &path, &owner, json!({})).await.1["room"]["icon"],
         icon

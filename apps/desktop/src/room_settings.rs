@@ -5,7 +5,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Div, Entity, EventEmitter, FontWeight, Image, ImageFormat, MouseButton,
-    PathPromptOptions, Pixels, Point, Subscription, Window, canvas, div, img, px, rgb,
+    PathPromptOptions, Pixels, Point, RenderImage, Subscription, Window, canvas, div, img, px, rgb,
 };
 use image::{DynamicImage, ImageDecoder as _, ImageReader};
 use serde_json::json;
@@ -15,7 +15,7 @@ use crate::{
     store::SavedRoom,
     text_input::{InputEvent, TextInput},
     theme::{ACCENT, DANGER, FIELD, LINE, TEXT_DIM, TEXT_FAINT, white},
-    ui::{Kind, avatar, button},
+    ui::{Kind, avatar, button, dimmed_button},
 };
 
 const CIRCLE: f32 = 184.0;
@@ -27,7 +27,7 @@ impl EventEmitter<Closed> for RoomSettings {}
 
 struct Source {
     pixels: image::RgbaImage,
-    image: Arc<Image>,
+    image: Arc<RenderImage>,
 }
 
 /// One bounded decode off the UI thread; keep a preview of at most 1024 px.
@@ -73,11 +73,15 @@ fn read_image(path: &Path) -> anyhow::Result<Source> {
     let mut decoded = DynamicImage::from_decoder(decoder)?;
     decoded.apply_orientation(orientation);
     let preview = decoded.thumbnail(1024, 1024);
-    let mut png = Cursor::new(Vec::new());
-    preview.write_to(&mut png, image::ImageFormat::Png)?;
+    let pixels = preview.into_rgba8();
+    let mut bgra = pixels.clone();
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
     Ok(Source {
-        pixels: preview.into_rgba8(),
-        image: Arc::new(Image::from_bytes(ImageFormat::Png, png.into_inner())),
+        pixels,
+        // Bypass GPUI's global decoded-asset cache for temporary previews.
+        image: Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])),
     })
 }
 
@@ -112,6 +116,7 @@ pub struct RoomSettings {
     owner: bool,
     input: Entity<TextInput>,
     icon: Option<String>,
+    icon_changed: bool,
     source: Option<Source>,
     zoom: f32,
     x: f32,
@@ -123,6 +128,7 @@ pub struct RoomSettings {
     loading: bool,
     error: String,
     _input: Subscription,
+    _release: Subscription,
 }
 impl RoomSettings {
     pub fn new(room: SavedRoom, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -139,6 +145,7 @@ impl RoomSettings {
         });
         Self {
             icon: room.icon.clone(),
+            icon_changed: false,
             room,
             args,
             owner,
@@ -154,6 +161,11 @@ impl RoomSettings {
             loading: false,
             error: String::new(),
             _input: subscription,
+            _release: cx.on_release(|this, cx| {
+                if let Some(source) = this.source.take() {
+                    cx.defer(move |cx| cx.drop_image(source.image, None));
+                }
+            }),
         }
     }
     #[cfg(feature = "snapshot")]
@@ -161,7 +173,8 @@ impl RoomSettings {
         if let Some(path) = action.strip_prefix("room-icon=") {
             match read_image(Path::new(path)) {
                 Ok(source) => {
-                    self.source = Some(source);
+                    self.replace_source(Some(source), cx);
+                    self.icon_changed = true;
                     self.zoom = 1.0;
                     self.x = 0.0;
                     self.y = 0.0;
@@ -184,6 +197,12 @@ impl RoomSettings {
         cx.notify();
     }
 
+    fn replace_source(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
+        if let Some(previous) = std::mem::replace(&mut self.source, source) {
+            // Run after any current window update, so its atlas is available too.
+            cx.defer(move |cx| cx.drop_image(previous.image, None));
+        }
+    }
     fn current_session(&self, cx: &App) -> bool {
         Shell::global(cx).read(cx).args.session == self.args.session
     }
@@ -204,11 +223,16 @@ impl RoomSettings {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
-                this.loading = true;
-                this.error.clear();
-                cx.notify();
-            });
+            if this
+                .update(cx, |this, cx| {
+                    this.loading = true;
+                    this.error.clear();
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
             let result = cx
                 .background_executor()
                 .spawn(async move { read_image(&path) })
@@ -217,7 +241,8 @@ impl RoomSettings {
                 this.loading = false;
                 match result {
                     Ok(source) => {
-                        this.source = Some(source);
+                        this.replace_source(Some(source), cx);
+                        this.icon_changed = true;
                         this.zoom = 1.0;
                         this.x = 0.0;
                         this.y = 0.0;
@@ -261,18 +286,7 @@ impl RoomSettings {
         let Some(source) = &self.source else {
             return Ok(self.icon.clone());
         };
-        let (_, _, scale) = self.layout();
-        let side = CIRCLE / scale;
-        let x = (source.pixels.width() as f32 - side) / 2.0 - self.x / scale;
-        let y = (source.pixels.height() as f32 - side) / 2.0 - self.y / scale;
-        let side = (side.round() as u32)
-            .max(1)
-            .min(source.pixels.width())
-            .min(source.pixels.height());
-        let x = (x.round().max(0.0) as u32).min(source.pixels.width() - side);
-        let y = (y.round().max(0.0) as u32).min(source.pixels.height() - side);
-        let crop = image::imageops::crop_imm(&source.pixels, x, y, side, side).to_image();
-        let crop = image::imageops::resize(&crop, 128, 128, image::imageops::FilterType::Lanczos3);
+        let crop = crop_image(&source.pixels, self.zoom, self.x, self.y);
         let mut bytes = Cursor::new(Vec::new());
         DynamicImage::ImageRgba8(crop).write_to(&mut bytes, image::ImageFormat::Png)?;
         Ok(Some(format!(
@@ -293,13 +307,17 @@ impl RoomSettings {
             cx.emit(Closed);
             return;
         }
-        let icon = match self.cropped() {
-            Ok(icon) => icon,
-            Err(e) => {
-                self.error = e.to_string();
-                cx.notify();
-                return;
+        let icon = if self.icon_changed {
+            match self.cropped() {
+                Ok(icon) => Some(icon),
+                Err(e) => {
+                    self.error = e.to_string();
+                    cx.notify();
+                    return;
+                }
             }
+        } else {
+            None
         };
         self.busy = true;
         self.error.clear();
@@ -307,14 +325,7 @@ impl RoomSettings {
         let args = self.args.clone();
         let id = self.room.id.clone();
         cx.spawn(async move |this, cx| {
-            let result = auth::request(
-                &args.server,
-                args.session.as_deref(),
-                &format!("/rooms/{id}"),
-                Some(json!({"name":name,"icon":icon})),
-                "PATCH",
-            )
-            .await;
+            let result = update_settings(&args, &id, &name, icon).await;
             let _ = this.update(cx, |this, cx| {
                 if !this.current_session(cx) {
                     cx.emit(Closed);
@@ -322,12 +333,10 @@ impl RoomSettings {
                 }
                 this.busy = false;
                 match result {
-                    Ok(_) => {
+                    Ok(saved) => {
                         Shell::global(cx).update(cx, |s, cx| {
-                            s.store.rename_room(&id, &name);
-                            if let Some(room) = s.store.rooms.iter_mut().find(|r| r.id == id) {
-                                room.icon = icon;
-                            }
+                            s.store.rename_room(&id, &saved.name);
+                            s.store.cache_room(saved);
                             s.store.save();
                             cx.notify();
                         });
@@ -544,19 +553,62 @@ impl Render for RoomSettings {
                     .when(self.source.is_some(), |el| el.child(hint("Drag to position"))
                         .child(div().w_full().flex().items_center().gap(px(12.0)).child(label("Zoom")).child(slider).child(label(&format!("{}%",(self.zoom*100.0).round() as u32)))))
                     .child(div().flex().items_center().gap(px(14.0))
-                        .child(button("choose-icon", if self.loading { "Opening…" } else if self.source.is_some() || self.icon.is_some() { "Change image" } else { "Choose image" },None,Kind::Secondary,enabled)
+                        .child(action_button("choose-icon", if self.loading { "Opening…" } else if self.source.is_some() || self.icon.is_some() { "Change image" } else { "Choose image" },Kind::Secondary,enabled)
                             .on_click(cx.listener(|this,_,_,cx| this.choose(cx))))
-                        .when(self.source.is_some() || self.icon.is_some(), |el| el.child(button("remove-icon","Remove",None,Kind::Secondary,enabled)
-                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy { this.source=None; this.icon=None; this.error.clear(); cx.notify(); } })))))
+                        .when(self.source.is_some() || self.icon.is_some(), |el| el.child(action_button("remove-icon","Remove",Kind::Secondary,enabled)
+                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy && !this.loading { this.replace_source(None,cx); this.icon=None; this.icon_changed=true; this.error.clear(); cx.notify(); } })))))
                     .when(self.source.is_none(), |el| el.child(hint("PNG, JPG or WebP · up to 10 MB")))))
             .when(!self.owner, |el| el.child(hint("This name is only for you on this computer.\nOnly the owner can change the room’s icon.")))
             .when(!self.error.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(rgb(DANGER)).child(self.error.clone())))
             .child(div().mt_auto().pt(px(16.0)).border_t_1().border_color(rgb(LINE)).flex().justify_end().gap(px(8.0))
-                .child(button("cancel-room-settings","Cancel",None,Kind::Secondary,!self.busy).on_click(cx.listener(|this,_,_,cx| { if !this.busy { cx.emit(Closed); } })))
-                .child(button("save-room-settings",if self.busy { "Saving…" } else { "Save changes" },None,Kind::Primary,can_save).on_click(cx.listener(|this,_,_,cx| this.save(cx)))))
+                .child(action_button("cancel-room-settings","Cancel",Kind::Secondary,!self.busy).on_click(cx.listener(|this,_,_,cx| { if !this.busy { cx.emit(Closed); } })))
+                .child(action_button("save-room-settings",if self.busy { "Saving…" } else { "Save changes" },Kind::Primary,can_save).on_click(cx.listener(|this,_,_,cx| this.save(cx)))))
             .child(tracker)
     }
 }
+fn action_button(id: &'static str, text: &str, kind: Kind, enabled: bool) -> gpui::Stateful<Div> {
+    if enabled {
+        button(id, text.to_owned(), None, kind, false)
+    } else {
+        dimmed_button(id, text.to_owned(), None, kind, false)
+    }
+}
+
+async fn update_settings(
+    args: &Args,
+    id: &str,
+    name: &str,
+    icon: Option<Option<String>>,
+) -> anyhow::Result<SavedRoom> {
+    let mut body = json!({"name":name});
+    if let Some(icon) = icon {
+        body["icon"] = json!(icon);
+    }
+    let response = auth::request(
+        &args.server,
+        args.session.as_deref(),
+        &format!("/rooms/{id}"),
+        Some(body),
+        "PATCH",
+    )
+    .await?;
+    Ok(serde_json::from_value(response)?)
+}
+
+/// Sample the exact floating-point source rectangle shown by the GPU preview.
+fn crop_image(pixels: &image::RgbaImage, zoom: f32, x: f32, y: f32) -> image::RgbaImage {
+    let (w, h) = pixels.dimensions();
+    let side = w.min(h) as f32 / zoom;
+    let scale = CIRCLE / side;
+    let left = (w as f32 - side) / 2.0 - x / scale;
+    let top = (h as f32 - side) / 2.0 - y / scale;
+    image::RgbaImage::from_fn(128, 128, |ox, oy| {
+        let u = (left + (ox as f32 + 0.5) * side / 128.0) / w as f32;
+        let v = (top + (oy as f32 + 0.5) * side / 128.0) / h as f32;
+        image::imageops::sample_bilinear(pixels, u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)).unwrap()
+    })
+}
+
 fn label(text: &str) -> Div {
     div()
         .text_size(px(13.0))
@@ -609,5 +661,94 @@ mod tests {
                 .contains("PNG, JPG or WebP")
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn settings_requests_preserve_untouched_icons_and_use_the_servers_room() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let responder = std::thread::spawn(move || {
+            for expected in [
+                json!({"name":"New name"}),
+                json!({"name":"New name","icon":null}),
+                json!({"name":"New name","icon":"chosen"}),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    headers.push(byte[0]);
+                }
+                let headers = String::from_utf8(headers).unwrap();
+                assert!(headers.starts_with("PATCH /api/rooms/room "));
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .map(|v| v.parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    expected
+                );
+                let body=json!({"id":"room","name":"Server name","kind":"private","owner":"owner","icon":"persisted"}).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let args = Args {
+            server,
+            web: "http://localhost".into(),
+            session: Some("fixture".into()),
+            name: "Owner".into(),
+            name_given: true,
+            room: None,
+            camera: false,
+            regular: false,
+        };
+        for icon in [None, Some(None), Some(Some("chosen".into()))] {
+            let saved =
+                crate::test_support::block_on(update_settings(&args, "room", "New name", icon))
+                    .unwrap();
+            assert_eq!(saved.name, "Server name");
+            assert_eq!(saved.icon.as_deref(), Some("persisted"));
+        }
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn tiny_zoomed_crop_blends_the_pixels_crossed_by_the_preview() {
+        let source = image::RgbaImage::from_fn(2, 2, |x, y| match (x, y) {
+            (0, 0) => image::Rgba([255, 0, 0, 255]),
+            (1, 0) => image::Rgba([0, 255, 0, 255]),
+            (0, 1) => image::Rgba([0, 0, 255, 255]),
+            _ => image::Rgba([255, 255, 255, 255]),
+        });
+        let crop = crop_image(&source, 3.0, 0.0, 0.0);
+        assert_eq!(crop.dimensions(), (128, 128));
+        let top_left = crop.get_pixel(0, 0);
+        let bottom_right = crop.get_pixel(127, 127);
+        assert_ne!(top_left, bottom_right);
+        assert!(top_left.0[..3].iter().all(|c| *c > 0));
+        assert!(bottom_right.0[..3].iter().all(|c| *c > 0));
+        let center = crop.get_pixel(64, 64);
+        assert!(center.0[..3].iter().all(|c| (125..=130).contains(c)));
+        let one = image::RgbaImage::from_pixel(1, 1, image::Rgba([17, 80, 140, 120]));
+        assert!(
+            crop_image(&one, 3.0, 0.0, 0.0)
+                .pixels()
+                .all(|p| p.0 == [17, 80, 140, 120])
+        );
     }
 }

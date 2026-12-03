@@ -220,7 +220,7 @@ pub async fn settings(
     h: HeaderMap,
     Path(id): Path<String>,
     Json(req): Json<Settings>,
-) -> Result<Json<Value>> {
+) -> Result<Json<Room>> {
     owned(&s, &h, &id).await?;
     let name = auth::clean_name(&req.name);
     if name.is_empty() {
@@ -236,10 +236,10 @@ pub async fn settings(
     .bind(name)
     .bind(req.icon.is_some())
     .bind(req.icon.flatten())
-    .bind(id)
+    .bind(&id)
     .execute(&s.db)
     .await?;
-    Ok(Json(json!({"ok":true})))
+    Ok(Json(room(&mut *s.db.acquire().await?, &id).await?))
 }
 #[derive(Deserialize)]
 pub struct Invite {

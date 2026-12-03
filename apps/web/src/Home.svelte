@@ -101,7 +101,7 @@
   {#if error}<p class="err" role="alert">{error}</p>{/if}
   {#if detail}
     {@const room = detail.room}
-    <div class="li head"><Face name={room.name} icon={room.icon} size={52} /><div><h1>{room.name}</h1><small>{room.kind === 'private' ? 'Private · only people you invite' : kinds[room.kind]}</small></div>{#if mine}<button class="sm room-settings" aria-label="Room settings" onclick={() => settings = true}><Icon name="settings" size={19} /></button>{/if}</div>
+    <div class="li head"><Face name={room.name} icon={room.icon} size={52} /><div><h1>{room.name}</h1><small>{room.kind === 'private' ? 'Private · only people you invite' : kinds[room.kind]}</small></div>{#if mine}<button class="sm room-settings" aria-label="Room settings" disabled={busy} onclick={() => settings = true}><Icon name="settings" size={19} /></button>{/if}</div>
     <button class="btn" onclick={() => onroom(room.id)}>Join call</button>
     {#if room.kind === 'private'}
       {#if mine}

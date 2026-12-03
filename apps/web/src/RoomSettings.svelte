@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from 'svelte';
-  import { api, type CallRoom } from './api';
+  import { updateRoomSettings, type CallRoom } from './api';
   import { problem } from './ui';
   import { cropLayout, croppedIcon, readRoomIcon } from './room-icon';
   import Face from './Face.svelte';
@@ -11,6 +11,7 @@
   let picker: HTMLInputElement;
   let name = $state(untrack(() => room.name));
   let icon = $state(untrack(() => room.icon ?? null));
+  let iconChanged = $state(false);
   let source = $state<HTMLCanvasElement | null>(null);
   let preview = $state('');
   let zoom = $state(1), x = $state(0), y = $state(0);
@@ -26,7 +27,7 @@
     try {
       const image = await readRoomIcon(file);
       if (request !== generation) return;
-      source = image; preview = image.toDataURL('image/png'); zoom = 1; x = y = 0;
+      source = image; iconChanged = true; preview = image.toDataURL('image/png'); zoom = 1; x = y = 0;
     } catch (e) { if (request === generation) error = problem(e); }
     finally { if (request === generation) loading = false; }
   }
@@ -46,9 +47,8 @@
     if (busy || loading || !name.trim()) return;
     busy = true; error = '';
     try {
-      const saved = { ...room, name: name.trim(), icon: source ? croppedIcon(source, zoom, x, y) : icon };
-      await api(`/rooms/${room.id}`, { name: saved.name, icon: saved.icon }, 'PATCH');
-      onsave(saved);
+      const changed = iconChanged ? source ? croppedIcon(source, zoom, x, y) : icon : undefined;
+      onsave(await updateRoomSettings(room.id, name.trim(), changed));
     } catch (e) { error = problem(e); }
     finally { busy = false; }
   }
@@ -73,7 +73,7 @@
     {/if}
     <input class="file" bind:this={picker} type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onchange={() => { void choose(picker.files?.[0]); picker.value = ''; }} disabled={busy || loading} tabindex="-1" />
     <div class="image-actions"><button class="sm" type="button" disabled={busy || loading} onclick={() => picker.click()}>{loading ? 'Opening…' : source || icon ? 'Change image' : 'Choose image'}</button>
-      {#if source || icon}<button class="lk" type="button" disabled={busy || loading} onclick={() => { source = null; icon = null; error = ''; }}>Remove</button>{/if}</div>
+      {#if source || icon}<button class="lk" type="button" disabled={busy || loading} onclick={() => { source = null; icon = null; iconChanged = true; error = ''; }}>Remove</button>{/if}</div>
     <p class="hint">PNG, JPG or WebP · up to 10 MB</p>
     {#if error}<p class="err" role="alert">{error}</p>{/if}
     <footer><button class="sm" type="button" disabled={busy} onclick={onclose}>Cancel</button><button class="sm pri" disabled={busy || loading || !name.trim()}>{busy ? 'Saving…' : 'Save changes'}</button></footer>

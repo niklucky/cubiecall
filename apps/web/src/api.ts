@@ -19,6 +19,11 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
   return response.json();
 }
 
+/** An untouched icon is omitted so a name-only save preserves newer images. */
+export function updateRoomSettings(id: string, name: string, icon?: string | null): Promise<CallRoom> {
+  return api<CallRoom>(`/rooms/${id}`, { name, ...(icon === undefined ? {} : { icon }) }, 'PATCH');
+}
+
 export type Entry = {
   state: 'ready' | 'invite' | 'signin' | 'used' | 'expired' | 'removed' | 'full' | 'private' | 'unavailable';
   /** `host`: whose room it is. `mine`: yours. */
@@ -26,5 +31,6 @@ export type Entry = {
   inviteKind?: 'guest' | 'member';
 };
 export class ApiError extends Error {
-  constructor(message: string, public status: number) { super(message); }
+  status: number;
+  constructor(message: string, status: number) { super(message); this.status = status; }
 }
