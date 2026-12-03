@@ -40,6 +40,8 @@ impl RoomKind {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SavedRoom {
+    #[serde(default)]
+    pub icon: Option<String>,
     pub id: String,
     pub name: String,
     #[serde(default)]
@@ -879,6 +881,7 @@ mod tests {
         let mut store = Store::default();
         store.bind_rooms(Some("owner"));
         let mut direct = SavedRoom {
+            icon: None,
             id: "quick".into(),
             name: "Quick call".into(),
             kind: super::RoomKind::Direct,

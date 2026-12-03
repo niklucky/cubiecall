@@ -1,3 +1,4 @@
+use axum::handler::Handler as _;
 mod auth;
 mod config;
 mod rooms;
@@ -73,7 +74,9 @@ fn router(state: AppState) -> Router {
         .route("/api/rooms", get(rooms::list).post(rooms::create))
         .route(
             "/api/rooms/{id}",
-            get(rooms::detail).patch(rooms::rename).delete(rooms::close),
+            get(rooms::detail)
+                .patch(rooms::settings.layer(DefaultBodyLimit::max(96_000)))
+                .delete(rooms::close),
         )
         .route("/api/rooms/{id}/invites", post(rooms::invite))
         .route("/api/rooms/{id}/keep", post(rooms::keep))

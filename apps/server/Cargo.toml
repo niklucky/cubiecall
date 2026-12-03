@@ -19,6 +19,9 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 getrandom = "0.3"
+base64 = "0.22"
+# Validate the tiny, cropped PNG sent by clients; no source-image codecs on the server.
+image = { version = "0.25", default-features = false, features = ["png"] }
 sha2 = "0.10"
 url = "2"
 

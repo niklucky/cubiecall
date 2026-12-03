@@ -27,6 +27,7 @@ pub struct Room {
     pub guest: Option<String>,
     pub closed: bool,
     pub expires: Option<i64>,
+    pub icon: Option<String>,
 }
 // Cleanup commits the terminal closed state after confirming inactivity.
 // The inactivity deadline alone is not a separate admission boundary.
@@ -177,23 +178,68 @@ pub async fn detail(
     }
     Ok(Json(result))
 }
-pub async fn rename(
+/// Omitted icons preserve the existing one (including older clients' renames).
+#[derive(Deserialize)]
+pub struct Settings {
+    name: String,
+    #[serde(default, deserialize_with = "icon_change")]
+    icon: Option<Option<String>>,
+}
+fn icon_change<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(d).map(Some)
+}
+fn validate_icon(icon: &str) -> Result<()> {
+    use base64::Engine as _;
+    let bad = || AppError::bad("Choose a PNG, JPG or WebP and crop it again");
+    if icon.len() > 90_000 {
+        return Err(bad());
+    }
+    let data = icon
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(bad)?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .map_err(|_| bad())?;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(128);
+    limits.max_image_height = Some(128);
+    limits.max_alloc = Some(1024 * 1024);
+    reader.limits(limits);
+    let image = reader.decode().map_err(|_| bad())?;
+    if image.width() != 128 || image.height() != 128 {
+        return Err(bad());
+    }
+    Ok(())
+}
+pub async fn settings(
     State(s): State<AppState>,
     h: HeaderMap,
     Path(id): Path<String>,
-    Json(req): Json<auth::Name>,
-) -> Result<Json<Value>> {
+    Json(req): Json<Settings>,
+) -> Result<Json<Room>> {
     owned(&s, &h, &id).await?;
     let name = auth::clean_name(&req.name);
     if name.is_empty() {
         return Err(AppError::bad("Enter a room name"));
     }
-    sqlx::query("UPDATE rooms SET name=? WHERE id=?")
-        .bind(name)
-        .bind(id)
-        .execute(&s.db)
-        .await?;
-    Ok(Json(json!({"ok":true})))
+    if let Some(Some(icon)) = &req.icon {
+        validate_icon(icon)?;
+    }
+    // Name and image change together, so a failed image never renames the room.
+    sqlx::query(
+        "UPDATE rooms SET name=?,icon=CASE WHEN ? THEN ? ELSE icon END WHERE id=? AND closed=0",
+    )
+    .bind(name)
+    .bind(req.icon.is_some())
+    .bind(req.icon.flatten())
+    .bind(&id)
+    .execute(&s.db)
+    .await?;
+    Ok(Json(room(&mut *s.db.acquire().await?, &id).await?))
 }
 #[derive(Deserialize)]
 pub struct Invite {
@@ -405,7 +451,8 @@ pub async fn entry(
         .fetch_optional(&mut *db)
         .await?;
         let mine = p.as_ref().is_some_and(|p| p.id == r.owner);
-        value["room"] = json!({"id":r.id,"name":r.name,"kind":r.kind,"host":host,"mine":mine});
+        value["room"] =
+            json!({"id":r.id,"name":r.name,"kind":r.kind,"icon":r.icon,"host":host,"mine":mine});
         if let Some((kind, _, _)) = invitation {
             value["inviteKind"] = json!(kind);
         }

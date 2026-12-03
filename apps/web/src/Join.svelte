@@ -150,7 +150,7 @@
     <SignIn title={host ? `${host} invited you to ${room.name}` : `You’re invited to ${room.name}`}
       sub={entry?.inviteKind === 'member' ? `This call is private. Enter the email ${host || 'the owner'} invited, and we’ll send you a code to get in.` : 'This call is private. Enter your email and we’ll send you a code to get in.'}
       invite={invitation} pending={invitation ? { roomInvite: invitation } : { room: roomId }} onsignedin={signedIn}>
-      {#snippet hero()}<Face name={room.name} size={88} />{/snippet}
+      {#snippet hero()}<Face name={room.name} icon={room.icon} size={88} />{/snippet}
     </SignIn>
   {:else}
     <SignIn title="This call is private" sub="Sign in to join it. Enter your email and we’ll send you a code."

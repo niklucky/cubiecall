@@ -1544,6 +1544,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel",
+ "base64 0.22.1",
  "block2 0.6.2",
  "cubie-core",
  "cubie-protocol",
@@ -1604,9 +1605,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "base64 0.22.1",
  "cubie-protocol",
  "getrandom 0.3.4",
  "http-body-util",
+ "image",
  "livekit-api",
  "reqwest",
  "serde",

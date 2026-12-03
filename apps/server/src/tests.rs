@@ -3331,3 +3331,102 @@ fn base64_as_livekit_reads_it() {
     assert_eq!(rooms::base64_for_tests(b"ab"), "YWI=");
     assert_eq!(rooms::base64_for_tests(b"a"), "YQ==");
 }
+
+#[tokio::test]
+async fn room_icon_is_shared_persistent_and_only_editable_by_its_owner() {
+    use base64::Engine as _;
+    let t = Test::new().await;
+    let owner = t.admin().await;
+    let room = t.room(&owner, "public").await;
+    let (guest, _) = t.guest("Guest").await;
+    // Incompressible pixels exercise the icon route's larger body limit.
+    let image = image::RgbaImage::from_fn(128, 128, |x, y| {
+        let n = (x + y * 128).wrapping_mul(2654435761);
+        image::Rgba([n as u8, (n >> 8) as u8, (n >> 16) as u8, 255])
+    });
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    let icon = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes.into_inner())
+    );
+    assert!(icon.len() > 8192);
+    let path = format!("/api/rooms/{room}");
+    assert_eq!(
+        t.req("PATCH", &path, &guest, json!({"name":"Stolen","icon":icon}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        t.req("PATCH", &path, &owner, json!({"name":"Lounge","icon":icon}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // A fresh state opens the same DB, as on restart; both detail and list carry it.
+    let state = AppState::new((*t.state.config).clone()).await.unwrap();
+    let stored: String = sqlx::query_scalar("SELECT icon FROM rooms WHERE id=?")
+        .bind(&room)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(stored, icon);
+    assert_eq!(
+        t.req("GET", &path, &guest, json!({})).await.1["room"]["icon"],
+        icon
+    );
+    assert_eq!(
+        t.req("GET", "/api/rooms", &owner, json!({})).await.1[0]["icon"],
+        icon
+    );
+    assert_eq!(
+        t.req("POST", "/api/entry", "", json!({"room":room}))
+            .await
+            .1["room"]["icon"],
+        icon
+    );
+    let renamed = t
+        .req("PATCH", &path, &owner, json!({"name":"From an older app"}))
+        .await;
+    assert_eq!(renamed.0, StatusCode::OK);
+    // New clients replace their stale local snapshot with the persisted room.
+    assert_eq!(renamed.1["icon"], icon);
+    assert_eq!(renamed.1["name"], "From an older app");
+    assert_eq!(
+        t.req("GET", &path, &owner, json!({})).await.1["room"]["icon"],
+        icon
+    );
+    for invalid in [
+        "data:image/png;base64,bm90LWFuLWltYWdl".to_owned(),
+        "data:image/svg+xml,<svg/>".to_owned(),
+        "x".repeat(90_001),
+    ] {
+        assert_eq!(
+            t.req(
+                "PATCH",
+                &path,
+                &owner,
+                json!({"name":"Must not change","icon":invalid})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let kept = t.req("GET", &path, &owner, json!({})).await.1;
+    assert_eq!(kept["room"]["name"], "From an older app");
+    assert_eq!(kept["room"]["icon"], icon);
+    assert_eq!(
+        t.req(
+            "PATCH",
+            &path,
+            &owner,
+            json!({"name":"No image","icon":null})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(t.req("GET", &path, &owner, json!({})).await.1["room"]["icon"].is_null());
+}
