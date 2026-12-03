@@ -14,7 +14,6 @@ use crate::Shell;
 use crate::assets::Icon;
 use crate::call::{Call, Mode};
 use crate::store::{self, HistoryItem, Store};
-use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
     BG, FIELD, LINE, RAISED, RAISED_2, SIDE, SPEAKING, TEXT, TEXT_DIM, TEXT_FAINT, first_name,
     white,
@@ -82,8 +81,12 @@ pub struct Home {
     side: Side,
     selected: Option<Selected>,
     tab: Tab,
-    /// Renaming this room, with the field.
-    renaming: Option<(String, Entity<TextInput>, Subscription)>,
+    /// The room settings modal, if open.
+    room_settings: Option<(
+        String,
+        Entity<crate::room_settings::RoomSettings>,
+        Subscription,
+    )>,
     /// The selected call's recording, playing under its transcript.
     playback: Option<Playback>,
     account: AccountView,
@@ -186,6 +189,22 @@ struct Playback {
 }
 
 impl Home {
+    #[cfg(feature = "snapshot")]
+    pub(crate) fn script_room_settings(
+        &mut self,
+        action: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action == "room-settings" {
+            if let Some(selected) = &self.selected {
+                self.open_room_settings(selected.room.clone(), window, cx);
+            }
+        } else if let Some((_, modal, _)) = &self.room_settings {
+            modal.update(cx, |modal, cx| modal.scripted(action, cx));
+        }
+    }
+
     /// Snapshot tests: show the selected call's recordings.
     #[cfg(feature = "snapshot")]
     pub fn show_recordings(&mut self, cx: &mut Context<Self>) {
@@ -243,7 +262,7 @@ impl Home {
             side,
             selected,
             tab: Tab::Transcript,
-            renaming: None,
+            room_settings: None,
             playback: None,
             confirm_remove: None,
             in_call: None,
@@ -265,7 +284,7 @@ impl Home {
                 ) {
                     this.confirm_remove = None;
                     this.selected = None;
-                    this.renaming = None;
+                    this.room_settings = None;
                     this.playback = None;
                     this.side = Side::Rooms;
                     this.tab = Tab::Transcript;
@@ -347,11 +366,11 @@ impl Home {
 
     pub fn forget_room(&mut self, id: &str, cx: &mut Context<Self>) {
         if self
-            .renaming
+            .room_settings
             .as_ref()
             .is_some_and(|(room, _, _)| room == id)
         {
-            self.renaming = None;
+            self.room_settings = None;
         }
         if self.selected.as_ref().is_some_and(|s| s.room == id) {
             self.selected = None;
@@ -373,7 +392,7 @@ impl Home {
             self.selected = Some(selected);
             self.tab = Tab::Transcript;
             self.playback = None;
-            self.renaming = None;
+            self.room_settings = None;
             cx.notify();
         }
     }
@@ -550,36 +569,32 @@ impl Home {
         crate::rooms::open(None, cx);
     }
 
-    pub(crate) fn start_rename(
+    pub(crate) fn open_room_settings(
         &mut self,
         room: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = Shell::global(cx)
+        let saved = Shell::global(cx)
             .read(cx)
             .store
             .rooms
             .iter()
             .find(|r| r.id == room)
-            .map(|r| r.name.clone())
-            .unwrap_or_default();
-        let input = cx.new(|cx| TextInput::new(name, "Room name", cx));
-        input.update(cx, |input, cx| input.focus(window, cx));
-        let subscription = cx.subscribe(&input, |this, input, event: &InputEvent, cx| {
-            match event {
-                InputEvent::Submit => {
-                    if let Some((room, ..)) = this.renaming.take() {
-                        let name = input.read(cx).text().to_owned();
-                        Shell::global(cx).update(cx, |s, cx| s.rename_room(&room, &name, cx));
-                    }
-                }
-                InputEvent::Cancel => this.renaming = None,
-                InputEvent::Changed => {}
-            }
-            cx.notify();
-        });
-        self.renaming = Some((room, input, subscription));
+            .cloned();
+        let Some(saved) = saved else {
+            return;
+        };
+        let modal = cx.new(|cx| crate::room_settings::RoomSettings::new(saved, window, cx));
+        let subscription = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _, _: &crate::room_settings::Closed, _, cx| {
+                this.room_settings = None;
+                cx.notify();
+            },
+        );
+        self.room_settings = Some((room, modal, subscription));
         cx.notify();
     }
 }
@@ -617,6 +632,7 @@ fn when(item: &HistoryItem, short: bool) -> String {
 impl Render for Home {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .relative()
             .size_full()
             .flex()
             .bg(rgb(BG))
@@ -624,6 +640,31 @@ impl Render for Home {
             .text_size(px(13.0))
             .child(self.sidebar(cx))
             .child(self.detail(cx))
+            .when_some(self.room_settings.as_ref(), |el, (_, modal, _)| {
+                el.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(gpui::black().opacity(0.5))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .occlude()
+                        .child(
+                            div()
+                                .w(px(400.0))
+                                .max_h_full()
+                                .id("room-settings-scroll")
+                                .overflow_y_scroll()
+                                .p(px(24.0))
+                                .bg(rgb(BG))
+                                .border_1()
+                                .border_color(rgb(LINE))
+                                .rounded(px(20.0))
+                                .child(modal.clone()),
+                        ),
+                )
+            })
     }
 }
 
@@ -658,11 +699,15 @@ impl Home {
                         let id = room.id.clone();
                         let join = room.id.clone();
                         row(("room", ix), selected)
-                            .child(room_badge(
-                                people.first().map(String::as_str),
-                                people.len().saturating_sub(1),
+                            .child(room_face(
+                                room.icon.as_deref(),
+                                room_badge(
+                                    people.first().map(String::as_str),
+                                    people.len().saturating_sub(1),
+                                    36.0,
+                                    SIDE,
+                                ),
                                 36.0,
-                                SIDE,
                             ))
                             .child(row_text(room.name.clone(), meta))
                             .child(match line {
@@ -764,11 +809,15 @@ impl Home {
                     let room = item.room_id.clone();
                     rows.push(
                         row(("call", ix), selected)
-                            .child(room_badge(
-                                item.people.first().map(String::as_str),
-                                item.people.len().saturating_sub(1),
+                            .child(room_face(
+                                saved.and_then(|r| r.icon.as_deref()),
+                                room_badge(
+                                    item.people.first().map(String::as_str),
+                                    item.people.len().saturating_sub(1),
+                                    36.0,
+                                    SIDE,
+                                ),
                                 36.0,
-                                SIDE,
                             ))
                             .child(row_text(title, meta))
                             .when(!item.events.is_empty(), |el| {
@@ -1045,53 +1094,36 @@ impl Home {
 
         // Title and actions.
         let room_id = selected.room.clone();
-        let title_view: AnyElement = match &self.renaming {
-            Some((id, input, _)) if *id == selected.room => div()
-                .flex_1()
-                .min_w_0()
-                .h(px(32.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .rounded(px(8.0))
-                .bg(rgb(FIELD))
-                .border_1()
-                .border_color(rgb(crate::theme::ACCENT))
-                .text_size(px(17.0))
-                .font_weight(FontWeight::BOLD)
-                .child(input.clone())
-                .into_any_element(),
-            _ => div()
-                .id("title")
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .text_size(px(19.0))
-                        .font_weight(FontWeight::BOLD)
-                        .truncate()
-                        .child(title.clone()),
-                )
-                .when(
-                    saved.as_ref().is_some_and(|r| {
-                        s.store.is_bookmarked(&r.id)
-                            || s.principal.as_ref().is_some_and(|p| p.id == r.owner)
-                    }),
-                    |el| {
-                        let id = room_id.clone();
-                        el.child(
-                            icon_button("rename", Icon::Pencil, 24.0)
-                                .tooltip(tooltip("Rename"))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.start_rename(id.clone(), window, cx)
-                                })),
-                        )
-                    },
-                )
-                .into_any_element(),
-        };
+        let title_view: AnyElement = div()
+            .id("title")
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(19.0))
+                    .font_weight(FontWeight::BOLD)
+                    .truncate()
+                    .child(title.clone()),
+            )
+            .when(
+                saved.as_ref().is_some_and(|r| {
+                    s.store.is_bookmarked(&r.id)
+                        || s.principal.as_ref().is_some_and(|p| p.id == r.owner)
+                }),
+                |el| {
+                    let id = room_id.clone();
+                    el.child(
+                        icon_button("room-settings", Icon::Settings, 24.0)
+                            .tooltip(tooltip("Room settings"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_room_settings(id.clone(), window, cx)
+                            })),
+                    )
+                },
+            )
+            .into_any_element();
 
         let actions: Vec<AnyElement> = match &saved {
             Some(room) => {
@@ -1753,6 +1785,18 @@ fn nav_button(id: &'static str, glyph: Icon, enabled: bool) -> Stateful<Div> {
                 rgb(RAISED_2)
             },
         ))
+}
+
+fn room_face(icon: Option<&str>, fallback: Div, size: f32) -> Div {
+    match icon.and_then(crate::room_settings::icon_image) {
+        Some(image) => div()
+            .size(px(size))
+            .flex_none()
+            .rounded_full()
+            .overflow_hidden()
+            .child(gpui::img(image).size_full().rounded_full()),
+        None => fallback,
+    }
 }
 
 #[cfg(test)]

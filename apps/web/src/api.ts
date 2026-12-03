@@ -1,5 +1,5 @@
 export type Principal = { id: string; kind: 'user' | 'guest'; name: string; email: string | null; admin: boolean };
-export type CallRoom = { id: string; name: string; kind: 'direct' | 'public' | 'private'; owner: string; guest: string | null; closed: boolean; expires: number | null };
+export type CallRoom = { icon?: string | null; id: string; name: string; kind: 'direct' | 'public' | 'private'; owner: string; guest: string | null; closed: boolean; expires: number | null };
 export type Member = { id: string; name: string; kind: string; revoked: boolean };
 export type Invite = { hash: string; kind: string; email: string | null; expires: number };
 /** An account that can join a room: who to poke into its call. */
@@ -22,7 +22,7 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
 export type Entry = {
   state: 'ready' | 'invite' | 'signin' | 'used' | 'expired' | 'removed' | 'full' | 'private' | 'unavailable';
   /** `host`: whose room it is. `mine`: yours. */
-  room?: Pick<CallRoom, 'id' | 'name' | 'kind'> & { host?: string | null; mine?: boolean };
+  room?: Pick<CallRoom, 'id' | 'name' | 'kind' | 'icon'> & { host?: string | null; mine?: boolean };
   inviteKind?: 'guest' | 'member';
 };
 export class ApiError extends Error {

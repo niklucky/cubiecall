@@ -35,6 +35,7 @@ mod platform;
 #[cfg(target_os = "macos")]
 mod quit;
 mod regular;
+mod room_settings;
 mod rooms;
 mod screen_window;
 mod settings;
@@ -365,7 +366,7 @@ impl Shell {
                         s.auth_message.clear();
                         home::with_home(cx, move |home, window, cx| {
                             home.select_room(id.clone(), cx);
-                            home.start_rename(id.clone(), window, cx);
+                            home.open_room_settings(id.clone(), window, cx);
                         });
                     }
                     Err(e) => {

@@ -4,6 +4,7 @@
   import { copy, firstName, problem, validEmail } from './ui';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
+  import RoomSettings from './RoomSettings.svelte';
 
   // Signed in, no link: one button to start a call, and your rooms.
   let { me, opened = '', onme, onroom, onstart, onsignout }:
@@ -20,10 +21,9 @@
   let started = $state<CallRoom | null>(null);
   let menu = $state(false);
   let adding = $state(false);
-  let renaming = $state(false);
+  let settings = $state(false);
   let newName = $state('');
   let newKind = $state<'private' | 'public'>('private');
-  let roomName = $state('');
   let myName = $state('');
   let invitation = $state('');
   let friend = $state('');
@@ -45,7 +45,7 @@
   async function open(id: string) {
     const found = await api<RoomDetail>(`/rooms/${id}`);
     if (!alive) return;
-    detail = found; roomName = found.room.name; invitation = ''; renaming = false; copied = ''; menu = false;
+    detail = found; invitation = ''; settings = false; copied = ''; menu = false;
   }
   const again = () => open(detail!.room.id);
   async function clip(text: string, what: string) { if (await copy(text)) { copied = what; setTimeout(() => { if (copied === what) copied = ''; }, 2500); } }
@@ -61,10 +61,6 @@
     const made = await api<{ url: string }>(`/rooms/${detail!.room.id}/invites`, { kind: 'guest' });
     try { await again(); } finally { invitation = made.url; }
     await clip(made.url, 'invitation');
-  });
-  const rename = () => run(async () => {
-    await api(`/rooms/${detail!.room.id}`, { name: roomName.trim() }, 'PATCH');
-    await again(); await refresh();
   });
   const close = () => {
     if (confirm(`Close ${detail!.room.name}? Everyone in it is disconnected, and its link stops working.`)) void run(async () => {
@@ -105,7 +101,7 @@
   {#if error}<p class="err" role="alert">{error}</p>{/if}
   {#if detail}
     {@const room = detail.room}
-    <div class="li head"><Face name={room.name} size={52} /><div><h1>{room.name}</h1><small>{room.kind === 'private' ? 'Private · only people you invite' : kinds[room.kind]}</small></div></div>
+    <div class="li head"><Face name={room.name} icon={room.icon} size={52} /><div><h1>{room.name}</h1><small>{room.kind === 'private' ? 'Private · only people you invite' : kinds[room.kind]}</small></div>{#if mine}<button class="sm room-settings" aria-label="Room settings" onclick={() => settings = true}><Icon name="settings" size={19} /></button>{/if}</div>
     <button class="btn" onclick={() => onroom(room.id)}>Join call</button>
     {#if room.kind === 'private'}
       {#if mine}
@@ -137,13 +133,7 @@
       {/each}
     {/if}
     {#if mine}
-      {#if renaming}
-        <form class="inline" onsubmit={(e) => { e.preventDefault(); void rename(); }}>
-          <input class="in" aria-label="Room name" bind:value={roomName} maxlength="64" required disabled={busy} />
-          <button class="sm pri" disabled={busy || !roomName.trim()}>Save</button>
-        </form>
-      {/if}
-      <p class="foot">{#if !renaming}<button class="lk" onclick={() => (renaming = true)}>Rename</button> · {/if}<a class="lk" href={`quipcall://open/${room.id}`}>Open in the Mac app</a> · <button class="lk bad" disabled={busy} onclick={close}>Close this room</button></p>
+      <p class="foot"><a class="lk" href={`quipcall://open/${room.id}`}>Open in the Mac app</a> · <button class="lk bad" disabled={busy} onclick={close}>Close this room</button></p>
     {:else}
       <p class="foot"><a class="lk" href={`quipcall://open/${room.id}`}>Open in the Mac app</a></p>
     {/if}
@@ -165,7 +155,7 @@
       </form>
     {/if}
     {#each rooms as room (room.id)}
-      <div class="li"><Face name={room.name} size={40} />
+      <div class="li"><Face name={room.name} icon={room.icon} size={40} />
         <button class="rowlink" disabled={busy} onclick={() => run(() => open(room.id))}><b>{room.name}</b><small>{kinds[room.kind]}</small></button>
         <button class="sm" onclick={() => onroom(room.id)}>Join</button></div>
     {:else}
@@ -197,3 +187,8 @@
     </div>
   </div>
 {/if}
+
+{#if settings && detail}
+  <RoomSettings room={detail.room} onclose={() => settings = false} onsave={(room) => { detail = { ...detail!, room }; rooms = rooms.map(r => r.id === room.id ? room : r); settings = false; }} />
+{/if}
+<style>.room-settings { display: grid; place-items: center; padding: 0; width: 34px; }</style>

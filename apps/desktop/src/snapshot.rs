@@ -158,6 +158,16 @@ fn act(action: &str, cx: &mut App) {
         return;
     }
 
+    if action.starts_with("room-settings") || action.starts_with("room-icon") {
+        for handle in cx.windows() {
+            if let Some(home) = handle.downcast::<crate::home::Home>() {
+                let _ = home.update(cx, |home, window, cx| {
+                    home.script_room_settings(action, window, cx)
+                });
+            }
+        }
+        return;
+    }
     if action == "room-new" {
         crate::rooms::open(None, cx);
         return;
