@@ -76,6 +76,7 @@ pub struct TextInput {
     content: SharedString,
     placeholder: SharedString,
     max_len: usize,
+    read_only: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -92,7 +93,15 @@ impl TextInput {
         self
     }
 
+    pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
+        self.read_only = read_only;
+        cx.notify();
+    }
+
     pub fn set_text(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        if self.read_only {
+            return;
+        }
         self.content = text.into();
         self.selected_range = self.content.len()..self.content.len();
         self.marked_range = None;
@@ -111,6 +120,7 @@ impl TextInput {
             content,
             placeholder: placeholder.into(),
             max_len: 64,
+            read_only: false,
             selected_range: 0..end,
             selection_reversed: false,
             marked_range: None,
@@ -418,6 +428,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -440,6 +453,9 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|range_utf16| self.range_from_utf16(range_utf16))
@@ -736,4 +752,18 @@ impl Focusable for TextInput {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+#[cfg(all(test, feature = "snapshot"))]
+#[gpui::test]
+fn read_only_preserves_the_submitted_text(cx: &mut gpui::TestAppContext) {
+    let input = cx.new(|cx| TextInput::new("Submitted", "Name", cx));
+    input.update(cx, |input, cx| {
+        input.set_read_only(true, cx);
+        input.set_text("Typed during save", cx);
+        assert_eq!(input.text(), "Submitted");
+        input.set_read_only(false, cx);
+        input.set_text("Typed after save", cx);
+        assert_eq!(input.text(), "Typed after save");
+    });
 }

@@ -189,6 +189,6 @@
 {/if}
 
 {#if settings && detail}
-  <RoomSettings room={detail.room} onclose={() => settings = false} onsave={(room) => { detail = { ...detail!, room }; rooms = rooms.map(r => r.id === room.id ? room : r); settings = false; }} />
+  <RoomSettings room={detail.room} onclose={() => settings = false} onsave={(room) => { detail = { ...detail!, room }; rooms = rooms.map(r => r.id === room.id ? room : r); }} />
 {/if}
 <style>.room-settings { display: grid; place-items: center; padding: 0; width: 34px; }</style>

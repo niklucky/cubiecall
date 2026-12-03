@@ -48,7 +48,10 @@
     busy = true; error = '';
     try {
       const changed = iconChanged ? source ? croppedIcon(source, zoom, x, y) : icon : undefined;
-      onsave(await updateRoomSettings(room.id, name.trim(), changed));
+      const saved = await updateRoomSettings(room.id, name.trim(), changed);
+      onsave(saved.room);
+      if (saved.warning) error = saved.warning;
+      else onclose();
     } catch (e) { error = problem(e); }
     finally { busy = false; }
   }
@@ -73,7 +76,7 @@
     {/if}
     <input class="file" bind:this={picker} type="file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" onchange={() => { void choose(picker.files?.[0]); picker.value = ''; }} disabled={busy || loading} tabindex="-1" />
     <div class="image-actions"><button class="sm" type="button" disabled={busy || loading} onclick={() => picker.click()}>{loading ? 'Opening…' : source || icon ? 'Change image' : 'Choose image'}</button>
-      {#if source || icon}<button class="lk" type="button" disabled={busy || loading} onclick={() => { source = null; icon = null; iconChanged = true; error = ''; }}>Remove</button>{/if}</div>
+      {#if source || icon}<button class="lk" type="button" disabled={busy || loading} onclick={() => { source = null; preview = ''; icon = null; iconChanged = true; error = ''; }}>Remove</button>{/if}</div>
     <p class="hint">PNG, JPG or WebP · up to 10 MB</p>
     {#if error}<p class="err" role="alert">{error}</p>{/if}
     <footer><button class="sm" type="button" disabled={busy} onclick={onclose}>Cancel</button><button class="sm pri" disabled={busy || loading || !name.trim()}>{busy ? 'Saving…' : 'Save changes'}</button></footer>

@@ -1,5 +1,12 @@
 //! The room's name and icon, edited together in a modal on Home.
-use std::{cell::Cell, collections::HashMap, io::Cursor, path::Path, rc::Rc, sync::Arc};
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    io::{Cursor, Read},
+    path::Path,
+    rc::Rc,
+    sync::Arc,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::prelude::*;
@@ -41,15 +48,12 @@ fn read_image(path: &Path) -> anyhow::Result<Source> {
         matches!(extension.as_str(), "png" | "jpg" | "jpeg" | "webp"),
         "Choose a PNG, JPG or WebP image."
     );
+    let file = std::fs::File::open(path)?;
     anyhow::ensure!(
-        std::fs::metadata(path)?.len() <= MAX_FILE,
+        file.metadata()?.len() <= MAX_FILE,
         "Choose an image smaller than 10 MB."
     );
-    let bytes = std::fs::read(path)?;
-    anyhow::ensure!(
-        bytes.len() as u64 <= MAX_FILE,
-        "Choose an image smaller than 10 MB."
-    );
+    let bytes = read_bounded(file)?;
     let mut reader = ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
     anyhow::ensure!(
         matches!(
@@ -72,16 +76,31 @@ fn read_image(path: &Path) -> anyhow::Result<Source> {
     limits.reserve(decoder.total_bytes())?;
     decoder.set_limits(limits)?;
     let orientation = decoder.orientation()?;
-    let mut decoded = DynamicImage::from_decoder(decoder)?;
-    decoded.apply_orientation(orientation);
-    let preview = if decoded.width() > 1024 || decoded.height() > 1024 {
-        decoded.thumbnail(1024, 1024)
-    } else {
-        decoded
-    };
+    let preview = oriented_preview(DynamicImage::from_decoder(decoder)?, orientation);
     let pixels = preview.into_rgba8();
     let image = render_image(pixels.clone());
     Ok(Source { pixels, image })
+}
+
+fn read_bounded(input: impl Read) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    input.take(MAX_FILE + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_FILE,
+        "Choose an image smaller than 10 MB."
+    );
+    Ok(bytes)
+}
+fn oriented_preview(
+    mut decoded: DynamicImage,
+    orientation: image::metadata::Orientation,
+) -> DynamicImage {
+    if decoded.width() > 1024 || decoded.height() > 1024 {
+        decoded = decoded.thumbnail(1024, 1024);
+    }
+    // Quarter-turn rotations allocate a second image; rotate only the thumbnail.
+    decoded.apply_orientation(orientation);
+    decoded
 }
 
 fn render_image(mut pixels: image::RgbaImage) -> Arc<RenderImage> {
@@ -390,6 +409,8 @@ impl RoomSettings {
             None
         };
         self.busy = true;
+        self.input
+            .update(cx, |input, cx| input.set_read_only(true, cx));
         self.error.clear();
         cx.notify();
         let args = self.args.clone();
@@ -402,15 +423,21 @@ impl RoomSettings {
                     return;
                 }
                 this.busy = false;
+                this.input
+                    .update(cx, |input, cx| input.set_read_only(false, cx));
                 match result {
-                    Ok(saved) => {
+                    Ok(reply) => {
                         Shell::global(cx).update(cx, |s, cx| {
-                            s.store.rename_room(&id, &saved.name);
-                            s.store.cache_room(saved);
+                            s.store.rename_room(&id, &reply.room.name);
+                            s.store.cache_room(reply.room);
                             s.store.save();
                             cx.notify();
                         });
-                        cx.emit(Closed);
+                        if let Some(warning) = reply.warning {
+                            this.error = warning;
+                        } else {
+                            cx.emit(Closed);
+                        }
                     }
                     Err(e) => {
                         let recovered = Shell::global(cx)
@@ -615,7 +642,7 @@ impl Render for RoomSettings {
         div().w_full().relative().flex().flex_col().gap(px(12.0))
             .child(div().text_size(px(19.0)).font_weight(FontWeight::BOLD).child("Room settings"))
             .child(div().flex().flex_col().gap(px(7.0)).child(label("Room name"))
-                .child(div().id("room-name-field").h(px(42.0)).px(px(12.0)).flex().items_center().rounded(px(10.0)).bg(rgb(FIELD)).border_1().border_color(rgb(LINE)).text_size(px(15.0)).child(self.input.clone())
+                .child(div().id("room-name-field").h(px(42.0)).px(px(12.0)).flex().items_center().rounded(px(10.0)).bg(rgb(FIELD)).border_1().border_color(rgb(LINE)).text_size(px(15.0)).child(self.input.clone()).when(self.busy, |el| el.opacity(0.6))
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,cx| this.input.update(cx,|i,cx| i.focus(window,cx))))))
             .when(self.owner, |el| el.when(self.source.is_none(), |el| el.child(label("Room icon")))
                 .child(div().flex().flex_col().items_center().gap(px(8.0))
@@ -644,12 +671,17 @@ fn action_button(id: &'static str, text: &str, kind: Kind, enabled: bool) -> gpu
     }
 }
 
+struct SettingsReply {
+    room: SavedRoom,
+    warning: Option<String>,
+}
+
 async fn update_settings(
     args: &Args,
     id: &str,
     name: &str,
     icon: Option<Option<String>>,
-) -> anyhow::Result<SavedRoom> {
+) -> anyhow::Result<SettingsReply> {
     let mut body = json!({"name":name});
     if let Some(icon) = &icon {
         body["icon"] = json!(icon);
@@ -671,13 +703,20 @@ async fn update_settings(
             "GET",
         )
         .await?;
-        anyhow::ensure!(
-            !(icon.as_ref().is_some_and(Option::is_some) && detail["room"].get("icon").is_none()),
-            "The room name was saved. Update your Cubie server to change room icons."
-        );
-        return Ok(serde_json::from_value(detail["room"].clone())?);
+        let warning = (icon.as_ref().is_some_and(Option::is_some)
+            && detail["room"].get("icon").is_none())
+        .then(|| {
+            "The room name was saved. Update your Cubie server to change room icons.".to_owned()
+        });
+        return Ok(SettingsReply {
+            room: serde_json::from_value(detail["room"].clone())?,
+            warning,
+        });
     }
-    Ok(serde_json::from_value(response)?)
+    Ok(SettingsReply {
+        room: serde_json::from_value(response)?,
+        warning: None,
+    })
 }
 
 /// Sample the exact floating-point source rectangle shown by the GPU preview.
@@ -806,8 +845,8 @@ mod tests {
             let saved =
                 crate::test_support::block_on(update_settings(&args, "room", "New name", icon))
                     .unwrap();
-            assert_eq!(saved.name, "Server name");
-            assert_eq!(saved.icon.as_deref(), Some("persisted"));
+            assert_eq!(saved.room.name, "Server name");
+            assert_eq!(saved.room.icon.as_deref(), Some("persisted"));
         }
         responder.join().unwrap();
     }
@@ -944,20 +983,61 @@ mod tests {
         };
         let saved =
             crate::test_support::block_on(update_settings(&args, "room", "Rename", None)).unwrap();
-        assert_eq!(saved.name, "Server name");
-        let error = crate::test_support::block_on(update_settings(
+        assert_eq!(saved.room.name, "Server name");
+        let partial = crate::test_support::block_on(update_settings(
             &args,
             "room",
             "Rename",
             Some(Some("chosen".into())),
         ))
-        .err()
         .unwrap();
+        assert_eq!(partial.room.name, "Server name");
         assert!(
-            error
-                .to_string()
+            partial
+                .warning
+                .unwrap()
                 .contains("name was saved. Update your Cubie server")
         );
         responder.join().unwrap();
+    }
+    #[test]
+    fn an_unbounded_input_is_stopped_at_the_compressed_file_limit() {
+        struct Growing {
+            read: usize,
+        }
+        impl Read for Growing {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                buffer.fill(0);
+                self.read += buffer.len();
+                Ok(buffer.len())
+            }
+        }
+        let mut input = Growing { read: 0 };
+        assert!(
+            read_bounded(&mut input)
+                .unwrap_err()
+                .to_string()
+                .contains("10 MB")
+        );
+        assert_eq!(input.read as u64, MAX_FILE + 1);
+    }
+
+    #[test]
+    fn quarter_turns_keep_the_preview_bounded_and_upright() {
+        use image::GenericImageView as _;
+        let source = image::RgbImage::from_fn(1600, 800, |x, _| {
+            if x < 800 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        let preview = oriented_preview(
+            DynamicImage::ImageRgb8(source),
+            image::metadata::Orientation::Rotate90,
+        );
+        assert_eq!(preview.dimensions(), (512, 1024));
+        assert_eq!(preview.get_pixel(256, 0).0, [255, 0, 0, 255]);
+        assert_eq!(preview.get_pixel(256, 1023).0, [0, 0, 255, 255]);
     }
 }

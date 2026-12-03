@@ -59,7 +59,7 @@ test('name-only settings preserve newer icons and use the persisted room', async
     return new Response(JSON.stringify(persisted), { status: 200 });
   };
   try {
-    assert.deepEqual(await updateRoomSettings('room', 'Renamed'), persisted);
+    assert.deepEqual((await updateRoomSettings('room', 'Renamed')).room, persisted);
     await updateRoomSettings('room', 'Renamed', null);
     await updateRoomSettings('room', 'Renamed', 'chosen image');
     assert.deepEqual(bodies, [{ name: 'Renamed' }, { name: 'Renamed', icon: null }, { name: 'Renamed', icon: 'chosen image' }]);
@@ -97,8 +97,10 @@ test('legacy settings replies preserve renames and report unsupported icons', as
     return new Response(JSON.stringify(method === 'PATCH' ? { ok:true } : { room:persisted }));
   };
   try {
-    assert.deepEqual(await updateRoomSettings('room','Renamed'),persisted);
-    await assert.rejects(updateRoomSettings('room','Renamed','chosen'),/name was saved. Update your Cubie server/);
+    assert.deepEqual((await updateRoomSettings('room','Renamed')).room,persisted);
+    const partial = await updateRoomSettings('room','Renamed','chosen');
+    assert.deepEqual(partial.room,persisted);
+    assert.match(partial.warning!,/name was saved. Update your Cubie server/);
     assert.deepEqual(methods,['PATCH','GET','PATCH','GET']);
   } finally { globalThis.fetch = original; }
 });
