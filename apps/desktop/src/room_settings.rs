@@ -1,11 +1,11 @@
 //! The room's name and icon, edited together in a modal on Home.
-use std::{cell::Cell, io::Cursor, path::Path, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::HashMap, io::Cursor, path::Path, rc::Rc, sync::Arc};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use gpui::prelude::*;
 use gpui::{
-    App, Bounds, Context, Div, Entity, EventEmitter, FontWeight, Image, ImageFormat, MouseButton,
-    PathPromptOptions, Pixels, Point, RenderImage, Subscription, Window, canvas, div, img, px, rgb,
+    App, Bounds, Context, Div, Entity, EventEmitter, FontWeight, MouseButton, PathPromptOptions,
+    Pixels, Point, RenderImage, Subscription, Window, canvas, div, img, px, rgb,
 };
 use image::{DynamicImage, ImageDecoder as _, ImageReader};
 use serde_json::json;
@@ -62,44 +62,110 @@ fn read_image(path: &Path) -> anyhow::Result<Source> {
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(96 * 1024 * 1024);
-    reader.limits(limits);
+    reader.limits(limits.clone());
     let mut decoder = reader.into_decoder()?;
     let (width, height) = decoder.dimensions();
     anyhow::ensure!(
         u64::from(width) * u64::from(height) <= 24_000_000,
         "Choose an image no larger than 24 megapixels."
     );
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
     let orientation = decoder.orientation()?;
     let mut decoded = DynamicImage::from_decoder(decoder)?;
     decoded.apply_orientation(orientation);
-    let preview = decoded.thumbnail(1024, 1024);
+    let preview = if decoded.width() > 1024 || decoded.height() > 1024 {
+        decoded.thumbnail(1024, 1024)
+    } else {
+        decoded
+    };
     let pixels = preview.into_rgba8();
-    let mut bgra = pixels.clone();
-    for pixel in bgra.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    Ok(Source {
-        pixels,
-        // Bypass GPUI's global decoded-asset cache for temporary previews.
-        image: Arc::new(RenderImage::new(vec![image::Frame::new(bgra)])),
-    })
+    let image = render_image(pixels.clone());
+    Ok(Source { pixels, image })
 }
 
-pub fn icon_image(icon: &str) -> Option<Arc<Image>> {
+fn render_image(mut pixels: image::RgbaImage) -> Arc<RenderImage> {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]))
+}
+fn icon_image(icon: &str) -> Option<Arc<RenderImage>> {
+    if icon.len() > 90_000 {
+        return None;
+    }
     let bytes = STANDARD
         .decode(icon.strip_prefix("data:image/png;base64,")?)
         .ok()?;
-    Some(Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(128);
+    limits.max_image_height = Some(128);
+    limits.max_alloc = Some(1024 * 1024);
+    reader.limits(limits);
+    Some(render_image(reader.decode().ok()?.into_rgba8()))
 }
-pub fn face(icon: Option<&str>, name: &str, size: f32) -> Div {
-    match icon.and_then(icon_image) {
+fn face(image: Option<Arc<RenderImage>>, name: &str, size: f32) -> Div {
+    match image {
         Some(image) => div()
             .size(px(size))
             .flex_none()
-            .rounded_full()
-            .overflow_hidden()
             .child(img(image).size_full().rounded_full()),
         None => avatar(name, size),
+    }
+}
+
+struct CachedIcon {
+    data: String,
+    image: Arc<RenderImage>,
+}
+/// Home owns only the current icon for each room. Modal images are independent.
+#[derive(Default)]
+pub(crate) struct RoomIcons {
+    icons: HashMap<String, CachedIcon>,
+}
+impl RoomIcons {
+    pub fn sync(&mut self, rooms: &[SavedRoom]) -> Vec<Arc<RenderImage>> {
+        let mut removed = Vec::new();
+        self.icons.retain(|id, entry| {
+            let keep = rooms
+                .iter()
+                .any(|r| r.id == *id && r.icon.as_ref() == Some(&entry.data));
+            if !keep {
+                removed.push(entry.image.clone());
+            }
+            keep
+        });
+        for room in rooms {
+            if !self.icons.contains_key(&room.id)
+                && let Some(data) = &room.icon
+                && let Some(image) = icon_image(data)
+            {
+                self.icons.insert(
+                    room.id.clone(),
+                    CachedIcon {
+                        data: data.clone(),
+                        image,
+                    },
+                );
+            }
+        }
+        removed
+    }
+    pub fn get(&self, id: &str) -> Option<Arc<RenderImage>> {
+        self.icons.get(id).map(|i| i.image.clone())
+    }
+    pub fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+        self.icons.drain().map(|(_, i)| i.image).collect()
+    }
+}
+pub(crate) fn release_icons(images: Vec<Arc<RenderImage>>, cx: &mut App) {
+    if !images.is_empty() {
+        cx.defer(move |cx| {
+            for image in images {
+                cx.drop_image(image, None);
+            }
+        });
     }
 }
 
@@ -116,6 +182,7 @@ pub struct RoomSettings {
     owner: bool,
     input: Entity<TextInput>,
     icon: Option<String>,
+    icon_image: Option<Arc<RenderImage>>,
     icon_changed: bool,
     source: Option<Source>,
     zoom: f32,
@@ -145,6 +212,7 @@ impl RoomSettings {
         });
         Self {
             icon: room.icon.clone(),
+            icon_image: room.icon.as_deref().and_then(icon_image),
             icon_changed: false,
             room,
             args,
@@ -162,9 +230,11 @@ impl RoomSettings {
             error: String::new(),
             _input: subscription,
             _release: cx.on_release(|this, cx| {
+                let mut images: Vec<_> = this.icon_image.take().into_iter().collect();
                 if let Some(source) = this.source.take() {
-                    cx.defer(move |cx| cx.drop_image(source.image, None));
+                    images.push(source.image);
                 }
+                release_icons(images, cx);
             }),
         }
     }
@@ -549,14 +619,14 @@ impl Render for RoomSettings {
                     .on_mouse_down(MouseButton::Left,cx.listener(|this,_,window,cx| this.input.update(cx,|i,cx| i.focus(window,cx))))))
             .when(self.owner, |el| el.when(self.source.is_none(), |el| el.child(label("Room icon")))
                 .child(div().flex().flex_col().items_center().gap(px(8.0))
-                    .child(if self.source.is_some() { self.crop_view(cx) } else { face(self.icon.as_deref(), &name, 88.0).into_any_element() })
+                    .child(if self.source.is_some() { self.crop_view(cx) } else { face(self.icon_image.clone(), &name, 88.0).into_any_element() })
                     .when(self.source.is_some(), |el| el.child(hint("Drag to position"))
                         .child(div().w_full().flex().items_center().gap(px(12.0)).child(label("Zoom")).child(slider).child(label(&format!("{}%",(self.zoom*100.0).round() as u32)))))
                     .child(div().flex().items_center().gap(px(14.0))
                         .child(action_button("choose-icon", if self.loading { "Opening…" } else if self.source.is_some() || self.icon.is_some() { "Change image" } else { "Choose image" },Kind::Secondary,enabled)
                             .on_click(cx.listener(|this,_,_,cx| this.choose(cx))))
                         .when(self.source.is_some() || self.icon.is_some(), |el| el.child(action_button("remove-icon","Remove",Kind::Secondary,enabled)
-                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy && !this.loading { this.replace_source(None,cx); this.icon=None; this.icon_changed=true; this.error.clear(); cx.notify(); } })))))
+                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy && !this.loading { this.replace_source(None,cx); release_icons(this.icon_image.take().into_iter().collect(),cx); this.icon=None; this.icon_changed=true; this.error.clear(); cx.notify(); } })))))
                     .when(self.source.is_none(), |el| el.child(hint("PNG, JPG or WebP · up to 10 MB")))))
             .when(!self.owner, |el| el.child(hint("This name is only for you on this computer.\nOnly the owner can change the room’s icon.")))
             .when(!self.error.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(rgb(DANGER)).child(self.error.clone())))
@@ -581,7 +651,7 @@ async fn update_settings(
     icon: Option<Option<String>>,
 ) -> anyhow::Result<SavedRoom> {
     let mut body = json!({"name":name});
-    if let Some(icon) = icon {
+    if let Some(icon) = &icon {
         body["icon"] = json!(icon);
     }
     let response = auth::request(
@@ -592,6 +662,21 @@ async fn update_settings(
         "PATCH",
     )
     .await?;
+    if response["ok"] == true {
+        let detail = auth::request(
+            &args.server,
+            args.session.as_deref(),
+            &format!("/rooms/{id}"),
+            None,
+            "GET",
+        )
+        .await?;
+        anyhow::ensure!(
+            !(icon.as_ref().is_some_and(Option::is_some) && detail["room"].get("icon").is_none()),
+            "The room name was saved. Update your Cubie server to change room icons."
+        );
+        return Ok(serde_json::from_value(detail["room"].clone())?);
+    }
     Ok(serde_json::from_value(response)?)
 }
 
@@ -750,5 +835,129 @@ mod tests {
                 .pixels()
                 .all(|p| p.0 == [17, 80, 140, 120])
         );
+    }
+    #[test]
+    fn small_sources_stay_small_and_sixteen_bit_output_is_budgeted() {
+        let dir = std::env::temp_dir().join(format!("cubie-icon-limits-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tiny = dir.join("tiny.png");
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]))
+            .save(&tiny)
+            .unwrap();
+        assert_eq!(read_image(&tiny).unwrap().pixels.dimensions(), (1, 1));
+        // A 4000×6000 RGBA16 header requires 192 MB, rejected before pixel data is read.
+        let large = dir.join("large.png");
+        std::fs::write(&large, STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAD6AAABdwEAYAAAD44PHHAAAACElEQVR4nAMAAAAAAUgGidIAAAAASUVORK5CYII=").unwrap()).unwrap();
+        let error = read_image(&large).err().unwrap();
+        let image::ImageError::Limits(limit) = error.downcast_ref::<image::ImageError>().unwrap()
+        else {
+            panic!("expected a pre-allocation limit: {error}");
+        };
+        assert!(matches!(
+            limit.kind(),
+            image::error::LimitErrorKind::InsufficientMemory
+        ));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn saved_icon_cache_keeps_only_current_rooms_and_versions() {
+        let encode = |red| {
+            let pixels = image::RgbaImage::from_pixel(128, 128, image::Rgba([red, 30, 40, 255]));
+            let mut png = Cursor::new(Vec::new());
+            pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            format!(
+                "data:image/png;base64,{}",
+                STANDARD.encode(png.into_inner())
+            )
+        };
+        let mut room = SavedRoom {
+            id: "room".into(),
+            icon: Some(encode(10)),
+            ..Default::default()
+        };
+        let mut cache = RoomIcons::default();
+        assert!(cache.sync(&[room.clone()]).is_empty());
+        let first = cache.get("room").unwrap();
+        let first_weak = Arc::downgrade(&first);
+        assert!(cache.sync(&[room.clone()]).is_empty());
+        assert!(Arc::ptr_eq(&first, &cache.get("room").unwrap()));
+        drop(first);
+        room.icon = Some(encode(20));
+        let removed = cache.sync(&[room]);
+        assert_eq!(removed.len(), 1);
+        assert!(first_weak.upgrade().is_some());
+        drop(removed);
+        assert!(first_weak.upgrade().is_none());
+        let latest_weak = Arc::downgrade(&cache.get("room").unwrap());
+        drop(cache.sync(&[]));
+        assert!(cache.icons.is_empty());
+        assert!(latest_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn legacy_success_responses_keep_renaming_working_and_explain_unsupported_icons() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let responder = std::thread::spawn(move || {
+            for i in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                    .unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0];
+                    stream.read_exact(&mut byte).unwrap();
+                    headers.push(byte[0]);
+                }
+                let headers = String::from_utf8(headers).unwrap();
+                let method = if i % 2 == 0 { "PATCH" } else { "GET" };
+                assert!(headers.starts_with(&format!("{method} /api/rooms/room ")));
+                let length: usize = headers
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length: ")
+                            .map(|v| v.parse().unwrap())
+                    })
+                    .unwrap_or(0);
+                let mut input = vec![0; length];
+                stream.read_exact(&mut input).unwrap();
+                let body=if i%2==0 { json!({"ok":true}) } else { json!({"room":{"id":"room","name":"Server name","kind":"private","owner":"owner"}}) }.to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+        });
+        let args = Args {
+            server,
+            web: "http://localhost".into(),
+            session: Some("fixture".into()),
+            name: "Owner".into(),
+            name_given: true,
+            room: None,
+            camera: false,
+            regular: false,
+        };
+        let saved =
+            crate::test_support::block_on(update_settings(&args, "room", "Rename", None)).unwrap();
+        assert_eq!(saved.name, "Server name");
+        let error = crate::test_support::block_on(update_settings(
+            &args,
+            "room",
+            "Rename",
+            Some(Some("chosen".into())),
+        ))
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("name was saved. Update your Cubie server")
+        );
+        responder.join().unwrap();
     }
 }

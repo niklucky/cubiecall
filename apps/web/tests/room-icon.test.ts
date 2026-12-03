@@ -86,3 +86,19 @@ test('dimension preflight accepts the three WebP encodings and JPEG metadata bef
   for (const data of [new Uint8Array(), new Uint8Array([0xff,0xd8,0xff,0xe1,0xff,0xff]), riff('VP8X',new Uint8Array(2))])
     assert.throws(() => imageDimensions(data), /could not be opened/);
 });
+
+test('legacy settings replies preserve renames and report unsupported icons', async () => {
+  const { updateRoomSettings } = await import('../src/api.ts');
+  const original = globalThis.fetch;
+  const persisted = { id:'room',name:'Server name',kind:'private',owner:'owner' };
+  const methods: string[] = [];
+  globalThis.fetch = async (_url, init) => {
+    const method=init?.method ?? 'GET'; methods.push(method);
+    return new Response(JSON.stringify(method === 'PATCH' ? { ok:true } : { room:persisted }));
+  };
+  try {
+    assert.deepEqual(await updateRoomSettings('room','Renamed'),persisted);
+    await assert.rejects(updateRoomSettings('room','Renamed','chosen'),/name was saved. Update your Cubie server/);
+    assert.deepEqual(methods,['PATCH','GET','PATCH','GET']);
+  } finally { globalThis.fetch = original; }
+});

@@ -96,6 +96,8 @@ pub struct Home {
     /// The call you're in, if Home was opened during one.
     in_call: Option<InCall>,
     _subscription: Subscription,
+    icons: crate::room_settings::RoomIcons,
+    _icons_release: Subscription,
 }
 
 /// Watching the call you're in, for Home's line about it.
@@ -263,6 +265,10 @@ impl Home {
             selected,
             tab: Tab::Transcript,
             room_settings: None,
+            icons: Default::default(),
+            _icons_release: cx.on_release(|this, cx| {
+                crate::room_settings::release_icons(this.icons.clear(), cx);
+            }),
             playback: None,
             confirm_remove: None,
             in_call: None,
@@ -631,6 +637,11 @@ fn when(item: &HistoryItem, short: bool) -> String {
 
 impl Render for Home {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let removed = {
+            let shell = Shell::global(cx);
+            self.icons.sync(&shell.read(cx).store.rooms)
+        };
+        crate::room_settings::release_icons(removed, cx);
         div()
             .relative()
             .size_full()
@@ -700,7 +711,7 @@ impl Home {
                         let join = room.id.clone();
                         row(("room", ix), selected)
                             .child(room_face(
-                                room.icon.as_deref(),
+                                self.icons.get(&room.id),
                                 room_badge(
                                     people.first().map(String::as_str),
                                     people.len().saturating_sub(1),
@@ -810,7 +821,7 @@ impl Home {
                     rows.push(
                         row(("call", ix), selected)
                             .child(room_face(
-                                saved.and_then(|r| r.icon.as_deref()),
+                                self.icons.get(&item.room_id),
                                 room_badge(
                                     item.people.first().map(String::as_str),
                                     item.people.len().saturating_sub(1),
@@ -1787,8 +1798,8 @@ fn nav_button(id: &'static str, glyph: Icon, enabled: bool) -> Stateful<Div> {
         ))
 }
 
-fn room_face(icon: Option<&str>, fallback: Div, size: f32) -> Div {
-    match icon.and_then(crate::room_settings::icon_image) {
+fn room_face(image: Option<std::sync::Arc<gpui::RenderImage>>, fallback: Div, size: f32) -> Div {
+    match image {
         Some(image) => div()
             .size(px(size))
             .flex_none()

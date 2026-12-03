@@ -20,8 +20,13 @@ export async function api<T>(path: string, body?: unknown, method?: string): Pro
 }
 
 /** An untouched icon is omitted so a name-only save preserves newer images. */
-export function updateRoomSettings(id: string, name: string, icon?: string | null): Promise<CallRoom> {
-  return api<CallRoom>(`/rooms/${id}`, { name, ...(icon === undefined ? {} : { icon }) }, 'PATCH');
+export async function updateRoomSettings(id: string, name: string, icon?: string | null): Promise<CallRoom> {
+  const result = await api<CallRoom | { ok: true }>(`/rooms/${id}`, { name, ...(icon === undefined ? {} : { icon }) }, 'PATCH');
+  if ('id' in result) return result;
+  if (!result.ok) throw new Error('Could not save room settings. Try again.');
+  const { room } = await api<RoomDetail>(`/rooms/${id}`);
+  if (icon != null && !('icon' in room)) throw new Error('The room name was saved. Update your Cubie server to change room icons.');
+  return room;
 }
 
 export type Entry = {
