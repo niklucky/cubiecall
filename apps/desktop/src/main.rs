@@ -65,7 +65,7 @@ mod video;
 
 use std::io::IsTerminal as _;
 
-use gpui::{App, AppContext as _, Context, Entity, Global, Subscription, WindowHandle};
+use gpui::{App, AppContext as _, Context, Entity, Global, Subscription, Task, WindowHandle};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
@@ -257,6 +257,8 @@ pub struct Shell {
     pokes_over: std::collections::HashMap<String, u64>,
     home: Option<WindowHandle<Home>>,
     home_pending: bool,
+    /// A save of the store a moment from now (see [`Shell::save_soon`]).
+    save_soon: Option<Task<()>>,
     /// Signed in with an account that has no name yet: Home waits for
     /// "What should people call you?".
     naming: bool,
@@ -647,6 +649,20 @@ impl Shell {
         }
     }
 
+    /// Save the store a moment from now: typing doesn't write the whole
+    /// file for every key, and closing the window that typed loses nothing.
+    pub fn save_soon(&mut self, cx: &mut Context<Self>) {
+        self.save_soon = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |this, _| {
+                this.save_soon = None;
+                this.store.save();
+            });
+        }));
+    }
+
     /// Quitting mid-call: leave properly, or the server shows a ghost of you
     /// in the room for another 20 s. Resolves once it has heard you leave.
     fn leave_for_quit(
@@ -654,6 +670,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<impl Future<Output = ()> + use<>> {
         self.quitting = true;
+        if self.save_soon.take().is_some() {
+            self.store.save();
+        }
         // The call that waits for you too, and any still saying goodbye.
         let calls: Vec<Entity<Call>> = [&self.call, &self.waiting]
             .into_iter()
@@ -831,6 +850,7 @@ fn main() {
             home_pending: false,
             naming: false,
             quitting: false,
+            save_soon: None,
         });
         cx.set_global(GlobalShell(shell.clone()));
         shell.update(cx, |s, cx| s.refresh_account(cx));

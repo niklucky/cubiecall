@@ -120,7 +120,6 @@ struct SummaryFields {
     /// "List all models…" was pressed: all of them are offered.
     show_all: HashSet<&'static str>,
     checks: HashMap<u64, Check>,
-    _save: Option<Task<()>>,
     _work: HashMap<String, Task<()>>,
     _keys: Vec<Subscription>,
 }
@@ -178,7 +177,6 @@ impl Settings {
                 asked: HashSet::new(),
                 show_all: HashSet::new(),
                 checks: HashMap::new(),
-                _save: None,
                 _work: HashMap::new(),
                 _keys: Vec::new(),
             }
@@ -196,15 +194,25 @@ impl Settings {
                 InputEvent::Changed => cx.notify(),
             }),
             cx.subscribe(&fields.url, |this, input, event, cx| {
-                if let InputEvent::Changed = event {
-                    let text = input.read(cx).text().to_owned();
-                    this.edit_summaries(cx, |s| {
-                        if let Some(p) = s.connected_mut("custom") {
-                            p.base_url = text;
-                        }
-                    });
-                    this.fields.listed.remove("custom");
-                    this.fields.asked.remove("custom");
+                let Some(custom) = summarize::provider("custom") else {
+                    return;
+                };
+                match event {
+                    // Nothing goes to an address while it's typed: Enter,
+                    // Test or List all models asks it.
+                    InputEvent::Changed => {
+                        let text = input.read(cx).text().to_owned();
+                        this.edit_summaries(cx, |s| {
+                            if let Some(p) = s.connected_mut("custom") {
+                                p.base_url = text;
+                            }
+                        });
+                        this.forget_listed(custom);
+                        this.fields.asked.insert(custom.id);
+                        this.forget_checks_of(custom, cx);
+                    }
+                    InputEvent::Submit => this.list_models(custom, false, cx),
+                    InputEvent::Cancel => {}
                 }
             }),
             cx.subscribe(&fields.instructions, |this, input, event, cx| {
@@ -1066,15 +1074,9 @@ impl Settings {
     ) {
         self.shell.update(cx, |shell, cx| {
             f(&mut shell.store.summaries);
+            shell.save_soon(cx);
             cx.notify();
         });
-        // Typing doesn't write the whole file for every key.
-        self.fields._save = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(std::time::Duration::from_millis(600))
-                .await;
-            let _ = this.update(cx, |this, cx| this.shell.read(cx).store.save());
-        }));
     }
 
     /// Connect `provider` and start adding its first model, its usual one
@@ -1153,12 +1155,13 @@ impl Settings {
                 s.summarizer = None;
             }
         });
-        self.fields.checks.remove(&id);
+        self.forget_checks([id]);
         cx.notify();
     }
 
     /// Forget the provider, its models and its key.
     fn disconnect(&mut self, provider: &'static Provider, cx: &mut Context<Self>) {
+        self.forget_checks_of(provider, cx);
         self.edit_summaries(cx, |s| s.providers.retain(|p| p.id != provider.id));
         crate::keys::remove(provider.id);
         Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, false, cx));
@@ -1206,12 +1209,42 @@ impl Settings {
         if key.is_empty() {
             return;
         }
+        // Other's key is for the address it's saved with, and only that.
+        let key_for = if provider.id == "custom" {
+            let url = self
+                .shell
+                .read(cx)
+                .store
+                .summaries
+                .connected(provider.id)
+                .map(|p| p.base_url.clone())
+                .unwrap_or_default();
+            let Some(origin) = summarize::origin(&url) else {
+                self.fields.key_error = Some((
+                    provider.id,
+                    "Put in the address first: the key goes only there.".into(),
+                ));
+                cx.notify();
+                return;
+            };
+            Some(origin)
+        } else {
+            None
+        };
         match crate::keys::save(provider.id, &key) {
             Ok(()) => {
                 input.update(cx, |i, cx| i.set_text("", cx));
                 self.fields.key_error = None;
+                if let Some(origin) = key_for {
+                    self.edit_summaries(cx, |s| {
+                        if let Some(p) = s.connected_mut(provider.id) {
+                            p.key_for = origin;
+                        }
+                    });
+                }
                 Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, true, cx));
                 self.forget_listed(provider);
+                self.forget_checks_of(provider, cx);
             }
             Err(e) => {
                 self.fields.key_error = Some((provider.id, format!("Couldn't save the key: {e}")))
@@ -1223,6 +1256,12 @@ impl Settings {
     fn remove_key(&mut self, provider: &'static Provider, cx: &mut Context<Self>) {
         crate::keys::remove(provider.id);
         self.forget_listed(provider);
+        self.forget_checks_of(provider, cx);
+        self.edit_summaries(cx, |s| {
+            if let Some(p) = s.connected_mut(provider.id) {
+                p.key_for.clear();
+            }
+        });
         Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, false, cx));
         cx.notify();
     }
@@ -1250,6 +1289,30 @@ impl Settings {
     fn forget_listed(&mut self, provider: &'static Provider) {
         self.fields.listed.remove(provider.id);
         self.fields.asked.remove(provider.id);
+        // One on its way answers for the old key or address: drop it.
+        self.fields._work.remove(&format!("list-{}", provider.id));
+        self.fields.listing.remove(provider.id);
+    }
+
+    /// Test results no longer true: the model, its effort, the key or the
+    /// address changed. Tests on their way are dropped too.
+    fn forget_checks(&mut self, ids: impl IntoIterator<Item = u64>) {
+        for id in ids {
+            self.fields.checks.remove(&id);
+            self.fields._work.remove(&format!("check-{id}"));
+        }
+    }
+
+    fn forget_checks_of(&mut self, provider: &'static Provider, cx: &mut Context<Self>) {
+        let ids: Vec<u64> = self
+            .shell
+            .read(cx)
+            .store
+            .summaries
+            .connected(provider.id)
+            .map(|p| p.models.iter().map(|m| m.id).collect())
+            .unwrap_or_default();
+        self.forget_checks(ids);
     }
 
     /// Ask each connected provider for its models, once, where it can be
@@ -1292,22 +1355,20 @@ impl Settings {
         if base_url.is_empty() {
             return;
         }
+        let key_for = s
+            .connected(provider.id)
+            .map(|p| p.key_for.clone())
+            .unwrap_or_default();
+        let base_url = base_url.trim_end_matches('/').to_owned();
         let endpoint = Endpoint {
             api: provider.api,
-            base_url: base_url.trim_end_matches('/').to_owned(),
-            key: crate::keys::load(provider.id),
+            key: crate::summaries::key_to(provider, &base_url, &key_for),
+            base_url,
             model: String::new(),
             effort: None,
         };
-        // Other's address is asked as it's typed: wait for a pause.
-        let wait = provider.id == "custom" && !show;
         self.fields.listing.insert(provider.id);
         let task = cx.spawn(async move |this, cx| {
-            if wait {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(800))
-                    .await;
-            }
             let listed = summarize::models(endpoint)
                 .await
                 .map_err(|e| format!("{e:#}"));
@@ -1378,7 +1439,7 @@ impl Settings {
                 }
             }
         });
-        self.fields.checks.remove(&id);
+        self.forget_checks([id]);
         cx.notify();
     }
 
@@ -1482,6 +1543,11 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let has_key = Summaries::global(cx).update(cx, |s, _| s.has_key(provider.id));
+        // Other's key, saved for another address than the one now set.
+        let elsewhere = (has_key
+            && provider.id == "custom"
+            && summarize::origin(&connected.base_url).as_deref() != Some(&connected.key_for))
+        .then(|| connected.key_for.clone());
         let mut card = div()
             .mb(px(10.0))
             .p(px(12.0))
@@ -1542,7 +1608,17 @@ impl Settings {
                     "Any OpenAI-compatible API, up to its version: OpenRouter's is shown.",
                 ));
         }
-        if !provider.local && !has_key {
+        if let Some(origin) = &elsewhere {
+            card = card.child(
+                hint(if origin.is_empty() {
+                    "Save the key again to use it at this address.".to_owned()
+                } else {
+                    format!("The key is for {origin}: save it again to use it at this address.")
+                })
+                .mt_0(),
+            );
+        }
+        if !provider.local && (!has_key || elsewhere.is_some()) {
             let input = self.key_input(provider, cx);
             card = card.child(
                 div()
@@ -1720,6 +1796,7 @@ impl Settings {
                     m.effort.is_none(),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.forget_checks([id]);
                     this.edit_summaries(cx, |s| {
                         if let Some(m) = s.model_mut(id) {
                             m.effort = None;
@@ -1738,6 +1815,7 @@ impl Settings {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         let effort = effort.clone();
+                        this.forget_checks([id]);
                         this.edit_summaries(cx, |s| {
                             if let Some(m) = s.model_mut(id) {
                                 m.effort = Some(effort);

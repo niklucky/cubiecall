@@ -209,7 +209,10 @@ impl Batch {
         let mut pending: Vec<f32> = Vec::with_capacity(FRAME * 64);
         let mut consumed = 0u64;
         let (session, run) = (&mut self.session, &self.run);
-        let mut heard = |cut: Cut| {
+        // A part that couldn't be transcribed fails the whole: a transcript
+        // with holes would be kept as if it were complete.
+        let mut failed: Option<anyhow::Error> = None;
+        let mut heard = |cut: Cut, failed: &mut Option<anyhow::Error>| {
             if !cut.done || cut.audio.is_empty() {
                 return;
             }
@@ -222,7 +225,11 @@ impl Batch {
                     text: t.text.trim().to_owned(),
                 }),
                 Ok(_) => {}
-                Err(e) => tracing::warn!("transcribing {:.1} s: {e}", (end - start).as_secs_f32()),
+                Err(e) => {
+                    let e =
+                        anyhow::anyhow!("transcribing {:.1} s: {e}", (end - start).as_secs_f32());
+                    failed.get_or_insert(e);
+                }
             }
         };
         for chunk in chunks {
@@ -238,24 +245,24 @@ impl Batch {
                 } else {
                     match vad.stream_feed(frame) {
                         Ok(r) => r.probs.last().copied().unwrap_or(0.0),
-                        Err(e) => {
-                            tracing::warn!("VAD: {e}");
-                            0.0
-                        }
+                        Err(e) => return Err(anyhow::anyhow!("VAD: {e}")),
                     }
                 };
                 let when = base + Duration::from_secs_f64(consumed as f64 / RATE as f64);
                 consumed += FRAME as u64;
                 if let Some(cut) = seg.push(frame, p, when, &mut next_id) {
-                    heard(cut);
+                    heard(cut, &mut failed);
                 }
             }
             pending.drain(..at);
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
         }
         if let Some(cut) = seg.finish() {
-            heard(cut);
+            heard(cut, &mut failed);
         }
-        Ok(())
+        failed.map_or(Ok(()), Err)
     }
 }
 

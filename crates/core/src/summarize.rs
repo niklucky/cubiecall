@@ -392,17 +392,37 @@ fn client() -> anyhow::Result<&'static reqwest::Client> {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
                 .timeout(Duration::from_secs(600))
+                // A redirect elsewhere would take the key (Anthropic's
+                // header isn't one reqwest drops) and the transcript with it.
+                .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                    let from = attempt.previous().last().map(|u| u.origin());
+                    if attempt.previous().len() > 5 {
+                        attempt.error("too many redirects")
+                    } else if from.is_some_and(|o| o != attempt.url().origin()) {
+                        attempt.stop()
+                    } else {
+                        attempt.follow()
+                    }
+                }))
                 .build()
         })
         .as_ref()
         .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
+/// A summary, and the model that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Summarized {
+    pub text: String,
+    /// The one asked, or the one Anthropic fell back to when it declined.
+    pub model: String,
+}
+
 /// Summarize a call. Plain text, laid out as [`SYSTEM`] asks.
 pub fn summarize(
     endpoint: Endpoint,
     call: CallInfo,
-) -> impl Future<Output = anyhow::Result<String>> + Send + 'static {
+) -> impl Future<Output = anyhow::Result<Summarized>> + Send + 'static {
     let mut system = SYSTEM.to_owned();
     let extra = call.instructions.trim();
     if !extra.is_empty() {
@@ -418,10 +438,18 @@ pub fn summarize(
         call.transcript.trim()
     );
     on_runtime(async move {
-        let text = complete(&endpoint, &system, &user, 16_000).await?;
-        let text = tidy(&text);
+        let answer = complete(&endpoint, &system, &user, 16_000).await?;
+        anyhow::ensure!(
+            !answer.cut,
+            "{} ran out of room before it finished: try a lower effort",
+            endpoint.model
+        );
+        let text = tidy(&answer.text);
         anyhow::ensure!(!text.is_empty(), "{} answered with nothing", endpoint.model);
-        Ok(text)
+        Ok(Summarized {
+            text,
+            model: answer.model.unwrap_or(endpoint.model),
+        })
     })
 }
 
@@ -458,7 +486,7 @@ pub fn models(
             };
             let request =
                 authorized(client()?.get(url), &endpoint).timeout(Duration::from_secs(20));
-            let body = send(request).await?;
+            let body = send(request, &endpoint).await?;
             let page = body["data"]
                 .as_array()
                 // Ollama's own API, for a base URL without /v1.
@@ -517,10 +545,20 @@ fn efforts_listed(model: &Value) -> Option<Vec<String>> {
 }
 
 /// Runs `f` on the app's tokio runtime, so any executor can await it.
+/// Dropping the future (Cancel, or the window that asked closing) stops
+/// the request too: a dropped tokio handle would leave it running.
 async fn on_runtime<T: Send + 'static>(
     f: impl Future<Output = anyhow::Result<T>> + Send + 'static,
 ) -> anyhow::Result<T> {
-    crate::runtime()?.spawn(f).await?
+    struct Abort(tokio::task::AbortHandle);
+    impl Drop for Abort {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let task = crate::runtime()?.spawn(f);
+    let _abort = Abort(task.abort_handle());
+    task.await?
 }
 
 fn authorized(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> reqwest::RequestBuilder {
@@ -535,12 +573,21 @@ fn authorized(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> reqwest:
     }
 }
 
+/// What a model answered.
+struct Answer {
+    text: String,
+    /// The model that answered, where it isn't the one asked.
+    model: Option<String>,
+    /// Stopped at the token limit.
+    cut: bool,
+}
+
 async fn complete(
     endpoint: &Endpoint,
     system: &str,
     user: &str,
     max_tokens: u32,
-) -> anyhow::Result<String> {
+) -> anyhow::Result<Answer> {
     anyhow::ensure!(!endpoint.base_url.is_empty(), "no address set");
     anyhow::ensure!(!endpoint.model.is_empty(), "no model chosen");
     let http = client()?;
@@ -561,7 +608,7 @@ async fn complete(
                 body["fallbacks"] = json!("default");
                 request = request.header("anthropic-beta", "server-side-fallback-2026-07-01");
             }
-            let answer = send(authorized(request, endpoint).json(&body)).await?;
+            let answer = send(authorized(request, endpoint).json(&body), endpoint).await?;
             if answer["stop_reason"] == "refusal" {
                 let why = answer["stop_details"]["explanation"].as_str().unwrap_or("");
                 anyhow::bail!("{} declined to summarize this call. {why}", endpoint.model);
@@ -573,7 +620,15 @@ async fn complete(
                 .filter(|b| b["type"] == "text")
                 .filter_map(|b| b["text"].as_str())
                 .collect();
-            Ok(text)
+            let model = answer["model"]
+                .as_str()
+                .filter(|m| *m != endpoint.model)
+                .map(str::to_owned);
+            Ok(Answer {
+                text,
+                model,
+                cut: answer["stop_reason"] == "max_tokens",
+            })
         }
         Api::OpenAi => {
             let mut body = json!({
@@ -586,13 +641,27 @@ async fn complete(
             if let Some(effort) = &endpoint.effort {
                 body["reasoning_effort"] = json!(effort);
             }
+            // OpenAI's reasoning models refuse `max_tokens`; everyone else
+            // (DeepSeek, Gemini, OpenRouter, local servers) takes it.
+            let limit = if origin(&endpoint.base_url).as_deref() == Some("https://api.openai.com") {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            body[limit] = json!(max_tokens);
             let request = http.post(format!("{}/chat/completions", endpoint.base_url));
-            let answer = send(authorized(request, endpoint).json(&body)).await?;
+            let answer = send(authorized(request, endpoint).json(&body), endpoint).await?;
             let choice = &answer["choices"][0];
-            let text = choice["message"]["content"]
-                .as_str()
-                .context("no message in the answer")?;
-            Ok(text.to_owned())
+            let text = choice["message"]["content"].as_str().unwrap_or_default();
+            anyhow::ensure!(
+                !text.is_empty() || choice["finish_reason"] == "length",
+                "no message in the answer"
+            );
+            Ok(Answer {
+                text: text.to_owned(),
+                model: None,
+                cut: choice["finish_reason"] == "length",
+            })
         }
     }
 }
@@ -606,7 +675,15 @@ const FALLBACKS: &[&str] = &[
     "claude-fable-5-1",
 ];
 
-async fn send(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
+/// `scheme://host[:port]` of `url`, as requests are kept to.
+pub fn origin(url: &str) -> Option<String> {
+    let url = reqwest::Url::parse(url.trim()).ok()?;
+    url.has_host().then(|| url.origin().ascii_serialization())
+}
+
+/// Sends `request`; a failure comes back in words, with the provider's own
+/// message cut short and the key taken out (some echo what they were sent).
+async fn send(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> anyhow::Result<Value> {
     let response = request.send().await.map_err(|e| {
         if e.is_connect() {
             anyhow::anyhow!("can't connect: is the address right, and the server running?")
@@ -627,7 +704,15 @@ async fn send(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
         .as_str()
         .or_else(|| body[0]["error"]["message"].as_str())
         .or_else(|| body["error"].as_str())
-        .or_else(|| body["message"].as_str());
+        .or_else(|| body["message"].as_str())
+        .map(|said| {
+            let mut said: String = said.chars().take(300).collect();
+            if let Some(key) = endpoint.key.as_deref().filter(|k| k.len() >= 8) {
+                said = said.replace(key, "…");
+            }
+            said
+        });
+    let said = said.as_deref();
     Err(match (status.as_u16(), said) {
         (401 | 403, _) => anyhow::anyhow!("the API key was refused"),
         (404, Some(said)) => anyhow::anyhow!("not found: {said}"),
@@ -745,7 +830,8 @@ mod tests {
             call(),
         ))
         .unwrap();
-        assert_eq!(text, "## Summary\n• Ship Friday.");
+        assert_eq!(text.text, "## Summary\n• Ship Friday.");
+        assert_eq!(text.model, "deepseek-v4-flash");
         let (head, body) = server.join().unwrap();
         assert!(head.starts_with("POST /v1/chat/completions "), "{head}");
         assert!(
@@ -755,6 +841,7 @@ mod tests {
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["model"], "deepseek-v4-flash");
         assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["max_tokens"], 16_000);
         assert!(
             body["messages"][0]["content"]
                 .as_str()
@@ -773,7 +860,7 @@ mod tests {
     fn anthropic() {
         let (url, server) = serve(
             200,
-            r###"{"stop_reason":"end_turn","content":[{"type":"thinking","thinking":""},{"type":"text","text":"## Summary\nShip Friday."}]}"###,
+            r###"{"model":"claude-sonnet-5","stop_reason":"end_turn","content":[{"type":"thinking","thinking":""},{"type":"text","text":"## Summary\nShip Friday."}]}"###,
         );
         let text = block(summarize(
             Endpoint {
@@ -786,7 +873,9 @@ mod tests {
             call(),
         ))
         .unwrap();
-        assert_eq!(text, "## Summary\nShip Friday.");
+        assert_eq!(text.text, "## Summary\nShip Friday.");
+        // Declined and answered by the fallback: it's the one credited.
+        assert_eq!(text.model, "claude-sonnet-5");
         let (head, body) = server.join().unwrap();
         let head = head.to_lowercase();
         assert!(head.starts_with("post /v1/messages "), "{head}");
@@ -951,6 +1040,59 @@ mod tests {
             e.to_string(),
             "API key not valid. Please pass a valid API key."
         );
+    }
+
+    #[test]
+    fn a_key_the_provider_echoes_is_taken_out() {
+        let (url, server) = serve(
+            400,
+            r#"{"error":{"message":"Invalid header: Bearer sk-secret-123456 is malformed"}}"#,
+        );
+        let e = block(check(Endpoint {
+            api: Api::OpenAi,
+            base_url: url,
+            key: Some("sk-secret-123456".into()),
+            model: "m".into(),
+            effort: None,
+        }))
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(e.to_string(), "Invalid header: Bearer … is malformed");
+    }
+
+    #[test]
+    fn a_summary_cut_short_is_a_failure() {
+        let (url, server) = serve(
+            200,
+            r###"{"choices":[{"finish_reason":"length","message":{"content":"## Summary\nThe team"}}]}"###,
+        );
+        let e = block(summarize(
+            Endpoint {
+                api: Api::OpenAi,
+                base_url: url,
+                key: None,
+                model: "m".into(),
+                effort: Some("max".into()),
+            },
+            call(),
+        ))
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(e.to_string().contains("ran out of room"), "{e}");
+    }
+
+    #[test]
+    fn openai_is_given_its_own_limit() {
+        // Only OpenAI's own address gets `max_completion_tokens`.
+        assert_eq!(
+            origin("https://api.openai.com/v1/").as_deref(),
+            Some("https://api.openai.com")
+        );
+        assert_eq!(
+            origin("http://127.0.0.1:8765/v1").as_deref(),
+            Some("http://127.0.0.1:8765")
+        );
+        assert_eq!(origin("not a url"), None);
     }
 
     #[test]

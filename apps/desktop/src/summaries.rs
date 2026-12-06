@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cubie_core::recorded::{self, RecordedEvent};
-use cubie_core::summarize::{self, CallInfo, Endpoint};
+use cubie_core::summarize::{self, CallInfo, Endpoint, Provider};
 use gpui::{App, AppContext as _, Context, Entity, Global, Task};
 
 use crate::Shell;
@@ -251,7 +251,7 @@ impl Summaries {
                     return;
                 }
             }
-            let (model, effort) = (endpoint.model.clone(), endpoint.effort.clone());
+            let effort = endpoint.effort.clone();
             let call = call_info(&item, &transcript, &me, instructions);
             let result = summarize::summarize(endpoint, call).await;
             let _ = this.update(cx, |this, cx| {
@@ -260,7 +260,8 @@ impl Summaries {
                     return;
                 }
                 match result {
-                    Ok(text) => {
+                    // The model that wrote it: Claude's fallback when it declined.
+                    Ok(summarize::Summarized { text, model }) => {
                         let made = SystemTime::now()
                             .duration_since(UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs());
@@ -311,12 +312,21 @@ pub fn effort_label(effort: &str) -> &str {
     }
 }
 
+/// The provider's key, where it may go to `base_url`: Other's only to the
+/// address it was saved for.
+pub fn key_to(provider: &Provider, base_url: &str, key_for: &str) -> Option<String> {
+    if provider.id == "custom" && summarize::origin(base_url).as_deref() != Some(key_for) {
+        return None;
+    }
+    crate::keys::load(provider.id)
+}
+
 /// A request to `chosen`, with its provider's key.
 pub fn endpoint_of(chosen: &store::Chosen) -> Endpoint {
     Endpoint {
         api: chosen.provider.api,
         base_url: chosen.base_url.clone(),
-        key: crate::keys::load(chosen.provider.id),
+        key: key_to(chosen.provider, &chosen.base_url, &chosen.key_for),
         model: chosen.setup.model.trim().to_owned(),
         effort: chosen.setup.effort.clone(),
     }

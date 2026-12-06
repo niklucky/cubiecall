@@ -401,6 +401,11 @@ impl EntityInputHandler for TextInput {
     ) -> Option<String> {
         let range = self.range_from_utf16(&range_utf16);
         actual_range.replace(self.range_to_utf16(&range));
+        // The system's text services (spelling, dictation, lookup) see a
+        // secret only as it's shown. It's ASCII: a byte is a UTF-16 unit.
+        if self.secret {
+            return Some("*".repeat(range.len()));
+        }
         Some(self.content[range].to_string())
     }
 

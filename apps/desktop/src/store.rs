@@ -116,6 +116,10 @@ pub struct ConnectedProvider {
     pub base_url: String,
     #[serde(default)]
     pub models: Vec<ModelSetup>,
+    /// Other's key goes only to the address it was saved for (its origin):
+    /// a new address needs the key saved again.
+    #[serde(default)]
+    pub key_for: String,
 }
 
 /// A model under its provider.
@@ -134,6 +138,7 @@ pub struct Chosen {
     pub provider: &'static cubie_core::summarize::Provider,
     pub setup: ModelSetup,
     pub base_url: String,
+    pub key_for: String,
 }
 
 impl SummarySettings {
@@ -168,6 +173,7 @@ impl SummarySettings {
                 provider,
                 setup,
                 base_url: url.trim_end_matches('/').to_owned(),
+                key_for: p.key_for.clone(),
             })
         })
     }
