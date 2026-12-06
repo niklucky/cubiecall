@@ -1170,6 +1170,14 @@ impl Settings {
         }
         self.forget_listed(provider);
         self.fields.show_all.remove(provider.id);
+        // Connected again, it starts empty, as the store has it.
+        if let Some(input) = self.fields.keys.get(provider.id) {
+            input.update(cx, |i, cx| i.set_text("", cx));
+        }
+        if provider.id == "custom" {
+            self.fields.url.update(cx, |i, cx| i.set_text("", cx));
+        }
+        self.fields.key_error = None;
         cx.notify();
     }
 

@@ -282,12 +282,16 @@ impl Provider {
         let kind = words(gone)
             .into_iter()
             .find(|w| KINDS.contains(&w.as_str()));
+        // OpenRouter's `<maker>/<model>`: one from the same maker.
+        let maker = gone.split_once('/').map(|(m, _)| m);
         let candidates: Vec<&str> = self
             .models
             .iter()
             .copied()
-            .chain(listed.iter().map(|m| m.id.as_str()))
+            // Newest first, as far as names tell: `…-5-5` before `…-4-1`.
+            .chain(listed.iter().rev().map(|m| m.id.as_str()))
             .filter(|c| *c != gone && is_listed(listed, c) && !taken.iter().any(|t| t == c))
+            .filter(|c| maker.is_none_or(|m| c.split_once('/').is_some_and(|(cm, _)| cm == m)))
             .collect();
         kind.and_then(|k| candidates.iter().find(|c| words(c).contains(&k)))
             .or_else(|| candidates.iter().find(|c| self.models.contains(c)))
@@ -333,7 +337,7 @@ pub fn find_listed<'a>(listed: &'a [Listed], model: &str) -> Option<&'a Listed> 
 }
 
 /// Where a request goes, as set up in Settings.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Endpoint {
     pub api: Api,
     /// Without a trailing slash.
@@ -342,6 +346,19 @@ pub struct Endpoint {
     pub model: String,
     /// One of the efforts the model takes; `None` for its default.
     pub effort: Option<String>,
+}
+
+/// Without the key: an endpoint in a log mustn't put it there.
+impl std::fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Endpoint")
+            .field("api", &self.api)
+            .field("base_url", &self.base_url)
+            .field("key", &self.key.as_ref().map(|_| "…"))
+            .field("model", &self.model)
+            .field("effort", &self.effort)
+            .finish()
+    }
 }
 
 /// The call being summarized.
@@ -652,6 +669,12 @@ async fn complete(
             let request = http.post(format!("{}/chat/completions", endpoint.base_url));
             let answer = send(authorized(request, endpoint).json(&body), endpoint).await?;
             let choice = &answer["choices"][0];
+            if let Some(why) = choice["message"]["refusal"]
+                .as_str()
+                .filter(|r| !r.is_empty())
+            {
+                anyhow::bail!("{} declined to summarize this call. {why}", endpoint.model);
+            }
             let text = choice["message"]["content"].as_str().unwrap_or_default();
             anyhow::ensure!(
                 !text.is_empty() || choice["finish_reason"] == "length",
@@ -714,7 +737,10 @@ async fn send(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> anyhow::
         });
     let said = said.as_deref();
     Err(match (status.as_u16(), said) {
-        (401 | 403, _) => anyhow::anyhow!("the API key was refused"),
+        (401, _) => anyhow::anyhow!("the API key was refused"),
+        // Also a region, an account not verified, a model not enabled.
+        (403, Some(said)) => anyhow::anyhow!("not allowed: {said}"),
+        (403, None) => anyhow::anyhow!("the API key was refused, or isn't allowed this"),
         (404, Some(said)) => anyhow::anyhow!("not found: {said}"),
         (404, None) => anyhow::anyhow!("not found: check the address and the model"),
         (402, _) => anyhow::anyhow!("the account is out of credit"),
@@ -728,11 +754,11 @@ async fn send(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> anyhow::
 /// emphasis, or blank lines at either end.
 fn tidy(text: &str) -> String {
     let mut text = text.to_owned();
-    while let (Some(start), Some(end)) = (text.find("<think>"), text.find("</think>")) {
-        if end < start {
+    while let Some(start) = text.find("<think>") {
+        let Some(end) = text[start..].find("</think>") else {
             break;
-        }
-        text.replace_range(start..end + "</think>".len(), "");
+        };
+        text.replace_range(start..start + end + "</think>".len(), "");
     }
     text.lines()
         .map(|line| {
@@ -1096,6 +1122,60 @@ mod tests {
     }
 
     #[test]
+    fn successors_are_newer_and_from_the_same_maker() {
+        let listed: Vec<Listed> = [
+            "anthropic/claude-haiku-5.5",
+            "google/gemini-3.5-flash-lite",
+            "openai/gpt-4.1-mini",
+            "openai/gpt-6-luna",
+            "openai/gpt-6.2-mini",
+        ]
+        .iter()
+        .map(|id| Listed {
+            id: (*id).into(),
+            efforts: None,
+        })
+        .collect();
+        let or = provider("openrouter").unwrap();
+        assert_eq!(
+            or.successor("openai/gpt-5.4-mini", &listed, &[]).as_deref(),
+            Some("openai/gpt-6.2-mini")
+        );
+    }
+
+    #[test]
+    fn an_openai_refusal_is_said_as_one() {
+        let (url, server) = serve(
+            200,
+            r#"{"choices":[{"finish_reason":"stop","message":{"content":null,"refusal":"I can't help with that."}}]}"#,
+        );
+        let e = block(summarize(
+            Endpoint {
+                api: Api::OpenAi,
+                base_url: url,
+                key: None,
+                model: "m".into(),
+                effort: None,
+            },
+            call(),
+        ))
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "m declined to summarize this call. I can't help with that."
+        );
+        let endpoint = Endpoint {
+            api: Api::OpenAi,
+            base_url: String::new(),
+            key: Some("sk-secret".into()),
+            model: "m".into(),
+            effort: None,
+        };
+        assert!(!format!("{endpoint:?}").contains("sk-secret"));
+    }
+
+    #[test]
     fn efforts_by_family() {
         let p = |id| provider(id).unwrap();
         assert_eq!(p("anthropic").efforts_of("claude-opus-5-5").len(), 5);
@@ -1201,5 +1281,7 @@ mod tests {
             tidy("<think>hmm</think>\n## Summary\n- **Ship** it\n* Later\n\n"),
             "## Summary\n• Ship it\n• Later"
         );
+        // A stray closing tag first doesn't keep later thinking in.
+        assert_eq!(tidy("a </think> b<think>x</think> c"), "a </think> b c");
     }
 }

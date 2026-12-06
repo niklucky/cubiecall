@@ -154,6 +154,8 @@ mod decode {
         reader: Retained<AVAssetReader>,
         output: Retained<AVAssetReaderTrackOutput>,
         pub(super) seconds: f64,
+        /// A buffer that couldn't be copied: the rest isn't read.
+        broken: Option<i32>,
     }
 
     impl Decoder {
@@ -219,6 +221,7 @@ mod decode {
                 reader,
                 output,
                 seconds: if seconds.is_finite() { seconds } else { 0.0 },
+                broken: None,
             })
         }
 
@@ -229,27 +232,43 @@ mod decode {
                 // SAFETY: the buffer's bytes are copied into a Vec of
                 // exactly their length, rounded down to whole samples.
                 unsafe {
-                    let buffer = self.output.copyNextSampleBuffer()?;
-                    let block = buffer.data_buffer()?;
-                    let len = block.data_length() / 4;
-                    let mut samples = vec![0.0f32; len];
-                    let status = block.copy_data_bytes(
-                        0,
-                        len * 4,
-                        NonNull::new(samples.as_mut_ptr())?.cast(),
-                    );
-                    (status == 0).then_some(samples)
+                    loop {
+                        let buffer = self.output.copyNextSampleBuffer()?;
+                        // A buffer with no sound in it (a marker): the next.
+                        let Some(block) = buffer.data_buffer() else {
+                            continue;
+                        };
+                        let len = block.data_length() / 4;
+                        if len == 0 {
+                            continue;
+                        }
+                        let mut samples = vec![0.0f32; len];
+                        let status = block.copy_data_bytes(
+                            0,
+                            len * 4,
+                            NonNull::new(samples.as_mut_ptr())?.cast(),
+                        );
+                        if status != 0 {
+                            self.broken = Some(status);
+                            return None;
+                        }
+                        return Some(samples);
+                    }
                 }
             })
         }
 
-        /// The file was read to its end.
+        /// The file was read to its end, not cut short by an error.
         pub(super) fn finished(&self) -> anyhow::Result<()> {
+            if let Some(status) = self.broken {
+                anyhow::bail!("its sound couldn't be copied out (error {status})");
+            }
             // SAFETY: a property read.
             let status = unsafe { self.reader.status() };
-            if status == AVAssetReaderStatus::Failed {
-                anyhow::bail!(failure(&self.reader));
-            }
+            anyhow::ensure!(
+                status == AVAssetReaderStatus::Completed,
+                failure(&self.reader)
+            );
             Ok(())
         }
     }
