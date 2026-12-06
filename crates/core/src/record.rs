@@ -668,11 +668,15 @@ impl VoiceFile {
         Ok(())
     }
 
+    /// Closes the file; an error if it doesn't hold all of the voice.
     fn finish(mut self) -> anyhow::Result<()> {
         if !self.chunk.is_empty() {
             self.writer.write(&self.chunk)?;
         }
-        self.writer.finish().map(|_| ())
+        let skipped = self.writer.skipped_audio();
+        self.writer.finish()?;
+        anyhow::ensure!(!skipped, "the encoder fell behind: some of it is silence");
+        Ok(())
     }
 }
 
@@ -688,6 +692,9 @@ impl Writer {
     }
     fn write(&mut self, _: &[f32]) -> anyhow::Result<()> {
         Ok(())
+    }
+    fn skipped_audio(&self) -> bool {
+        false
     }
     fn finish(self) -> anyhow::Result<u64> {
         Ok(0)

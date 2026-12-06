@@ -355,10 +355,20 @@ fn voices_of(item: &HistoryItem) -> Vec<recorded::Voice> {
     let mut voices = Vec::new();
     for r in &item.recordings {
         let at_ms = r.start_ms();
+        // Two recordings with one folder (from before their names were kept
+        // apart): whose voice is whose isn't known.
+        let shared = |dir: &std::path::PathBuf| {
+            item.recordings
+                .iter()
+                .filter(|o| o.voices.as_ref() == Some(dir))
+                .count()
+                > 1
+        };
         let each: Vec<_> = r
             .voices
             .as_ref()
             .filter(|dir| !dir.join(cubie_core::record::VOICES_INCOMPLETE).exists())
+            .filter(|dir| !shared(dir))
             .and_then(|dir| std::fs::read_dir(dir).ok())
             .into_iter()
             .flatten()

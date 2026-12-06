@@ -668,6 +668,10 @@ fn stopped_short(model: &str, reason: &Value) -> Option<String> {
         "model_context_window_exceeded" => Some(format!(
             "the call is too long for {model} to read: try a model that reads more"
         )),
+        // Azure's filter can stop an answer part way.
+        "content_filter" => Some(format!(
+            "{model}'s provider filtered the answer before it finished"
+        )),
         _ => None,
     }
 }
@@ -756,7 +760,7 @@ async fn complete(
                 match send(request, endpoint).await {
                     Err(e)
                         if limit == "max_tokens"
-                            && e.to_string().contains("max_completion_tokens") =>
+                            && e.downcast_ref::<Refused>().is_some_and(Refused::max_tokens) =>
                     {
                         body.as_object_mut().map(|b| b.remove(limit));
                         limit = "max_completion_tokens";
@@ -825,19 +829,61 @@ async fn send(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> anyhow::
         .or_else(|| body["error"].as_str())
         .or_else(|| body["message"].as_str())
         .map(|said| scrub(said, endpoint));
+    let names_limit = said
+        .as_deref()
+        .is_some_and(|s| s.contains("max_completion_tokens"));
     let said = said.as_deref();
-    Err(match (status.as_u16(), said) {
-        (401, _) => anyhow::anyhow!("the API key was refused"),
+    let words = match (status.as_u16(), said) {
+        (401, _) => "the API key was refused".into(),
         // Also a region, an account not verified, a model not enabled.
-        (403, Some(said)) => anyhow::anyhow!("not allowed: {said}"),
-        (403, None) => anyhow::anyhow!("the API key was refused, or isn't allowed this"),
-        (404, Some(said)) => anyhow::anyhow!("not found: {said}"),
-        (404, None) => anyhow::anyhow!("not found: check the address and the model"),
-        (402, _) => anyhow::anyhow!("the account is out of credit"),
-        (429, _) => anyhow::anyhow!("too many requests, or the account is out of credit"),
-        (_, Some(said)) => anyhow::anyhow!("{said}"),
-        (code, None) => anyhow::anyhow!("the provider answered {code}"),
-    })
+        (403, Some(said)) => format!("not allowed: {said}"),
+        (403, None) => "the API key was refused, or isn't allowed this".into(),
+        (404, Some(said)) => format!("not found: {said}"),
+        (404, None) => "not found: check the address and the model".into(),
+        (402, _) => "the account is out of credit".into(),
+        (429, _) => "too many requests, or the account is out of credit".into(),
+        (_, Some(said)) => said.to_owned(),
+        (code, None) => format!("the provider answered {code}"),
+    };
+    Err(Refused {
+        words,
+        status: status.as_u16(),
+        param: body["error"]["param"].as_str().map(str::to_owned),
+        names_limit,
+    }
+    .into())
+}
+
+/// A request the provider turned down: in words, and what's needed to
+/// decide whether to ask again.
+#[derive(Debug)]
+struct Refused {
+    words: String,
+    status: u16,
+    /// OpenAI's `error.param`: the field it took issue with.
+    param: Option<String>,
+    /// The message points to `max_completion_tokens` instead.
+    names_limit: bool,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+impl Refused {
+    /// The request was invalid for its `max_tokens`, and nothing else: it
+    /// was never run, so asking again costs nothing twice.
+    fn max_tokens(&self) -> bool {
+        self.status == 400
+            && match self.param.as_deref() {
+                Some(param) => param == "max_tokens",
+                None => self.names_limit,
+            }
+    }
 }
 
 /// What a provider said, fit to show: the key taken out (some echo what
@@ -1338,6 +1384,46 @@ mod tests {
             or.successor("openai/gpt-5-mini", &listed, &[]).as_deref(),
             Some("openai/gpt-6.1-mini")
         );
+    }
+
+    #[test]
+    fn an_answer_the_filter_stopped_is_a_failure() {
+        let (url, server) = serve(
+            200,
+            r#"{"choices":[{"finish_reason":"content_filter","message":{"content":"Summary: the team"}}]}"#,
+        );
+        let e = block(summarize(
+            Endpoint {
+                api: Api::OpenAi,
+                base_url: url,
+                key: None,
+                model: "m".into(),
+                effort: None,
+            },
+            call(),
+        ))
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(e.to_string().contains("filtered"), "{e}");
+    }
+
+    #[test]
+    fn a_gateway_error_is_never_asked_again() {
+        // Naming the field isn't enough: only a 400 for it was never run.
+        let (url, server) = serve(
+            502,
+            r#"{"error":{"message":"upstream failed after max_completion_tokens"}}"#,
+        );
+        let e = block(check(Endpoint {
+            api: Api::OpenAi,
+            base_url: url,
+            key: None,
+            model: "m".into(),
+            effort: None,
+        }))
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(e.to_string().contains("upstream failed"), "{e}");
     }
 
     #[test]

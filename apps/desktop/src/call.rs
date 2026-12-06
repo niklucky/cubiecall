@@ -2605,12 +2605,20 @@ fn recording_path(dir: &std::path::Path, room: &str, ext: &str) -> PathBuf {
         .duration_since(SystemTime::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let base = format!("{} {}", room.trim(), store::file_stamp(now));
+    // A name no other recording has, whatever its kind: the voices' folder
+    // goes by the name alone.
     (1..)
         .map(|n| match n {
-            1 => dir.join(format!("{base}.{ext}")),
-            n => dir.join(format!("{base} {n}.{ext}")),
+            1 => base.clone(),
+            n => format!("{base} {n}"),
         })
-        .find(|p| !p.exists())
+        .find(|name| {
+            ["m4a", "mp4", ext]
+                .iter()
+                .all(|e| !dir.join(format!("{name}.{e}")).exists())
+                && !dir.join(format!("{name} voices")).exists()
+        })
+        .map(|name| dir.join(format!("{name}.{ext}")))
         .expect("unbounded range")
 }
 

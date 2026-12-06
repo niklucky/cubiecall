@@ -202,7 +202,10 @@ impl Settings {
                     // summaries keep the address before, until Enter, Test,
                     // Save key or List all models takes it.
                     InputEvent::Changed => cx.notify(),
-                    InputEvent::Submit => this.list_models(custom, false, cx),
+                    InputEvent::Submit => {
+                        this.commit_url(cx);
+                        this.list_models(custom, false, cx);
+                    }
                     InputEvent::Cancel => {
                         let url = this
                             .shell
@@ -1356,16 +1359,18 @@ impl Settings {
     }
 
     /// Ask `provider` for its models; `show` offers all of them for adding.
+    /// Only `show` (List all models…) takes Other's address as typed:
+    /// asked in the background, it's the one in use.
     fn list_models(&mut self, provider: &'static Provider, show: bool, cx: &mut Context<Self>) {
         if show {
+            if provider.id == "custom" {
+                self.commit_url(cx);
+            }
             self.fields.show_all.insert(provider.id);
             if self.live(provider).is_some() {
                 cx.notify();
                 return;
             }
-        }
-        if provider.id == "custom" {
-            self.commit_url(cx);
         }
         self.fields.asked.insert(provider.id);
         let s = &self.shell.read(cx).store.summaries;

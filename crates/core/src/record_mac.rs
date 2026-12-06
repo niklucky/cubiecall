@@ -60,6 +60,8 @@ pub(crate) struct MediaWriter {
     format: CFRetained<CMFormatDescription>,
     /// Samples written so far; the time of the next one.
     written: i64,
+    /// Audio the encoder couldn't take in time: silence in its place.
+    skipped_audio: bool,
     video: Option<Video>,
 }
 
@@ -162,6 +164,7 @@ impl MediaWriter {
             // SAFETY: a +1 reference from a Create function.
             format: unsafe { CFRetained::from_raw(format) },
             written: 0,
+            skipped_audio: false,
             video,
         })
     }
@@ -267,6 +270,7 @@ impl MediaWriter {
             if waited.elapsed() > BACKPRESSURE {
                 tracing::warn!("recording: the encoder fell behind, skipping a chunk");
                 self.written += samples.len() as i64;
+                self.skipped_audio = true;
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(2));
@@ -277,6 +281,11 @@ impl MediaWriter {
         );
         self.written += samples.len() as i64;
         Ok(())
+    }
+
+    /// Some audio was skipped: the encoder fell behind.
+    pub fn skipped_audio(&self) -> bool {
+        self.skipped_audio
     }
 
     /// Close the file. Returns its size in bytes.
