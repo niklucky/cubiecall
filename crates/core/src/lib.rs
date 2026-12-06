@@ -27,9 +27,12 @@ pub mod player;
 pub mod record;
 #[cfg(target_os = "macos")]
 mod record_mac;
+#[cfg(feature = "transcribe")]
+pub mod recorded;
 mod screen;
 #[cfg(target_os = "macos")]
 mod screen_mac;
+pub mod summarize;
 mod tasks;
 mod transcribe;
 #[cfg(feature = "transcribe")]

@@ -68,9 +68,121 @@ pub struct HistoryItem {
     /// What you recorded in the call, on this Mac.
     #[serde(default)]
     pub recordings: Vec<RecordingFile>,
-    /// What was said, if the call was transcribed.
+    /// What was said, if the call was transcribed (or its recording was,
+    /// afterwards).
     #[serde(default)]
     pub transcript: Vec<SaidLine>,
+    /// What a language model made of the transcript.
+    #[serde(default)]
+    pub summary: Option<Summary>,
+}
+
+/// A call's summary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    /// Headings start with `## `, list items with `• `.
+    pub text: String,
+    /// The provider's name, as Settings shows it.
+    pub by: String,
+    pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// Unix seconds.
+    pub made: u64,
+}
+
+/// Language models, as set in Settings: a tree of the providers connected
+/// (their API keys are in the Keychain) and the models set up under each,
+/// one of which writes summaries.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummarySettings {
+    /// By provider id (`cubie_core::summarize::PROVIDERS`), in the order
+    /// they were connected.
+    #[serde(default)]
+    pub providers: Vec<ConnectedProvider>,
+    /// The [`ModelSetup::id`] that writes summaries; `None` for the first.
+    #[serde(default)]
+    pub summarizer: Option<u64>,
+    /// Added to the instructions the model gets.
+    #[serde(default)]
+    pub instructions: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectedProvider {
+    pub id: String,
+    /// Empty for the provider's own.
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<ModelSetup>,
+}
+
+/// A model under its provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSetup {
+    /// Stable while models come and go: when it was added, in ms.
+    pub id: u64,
+    pub model: String,
+    /// One of the provider's efforts; `None` for the model's own default.
+    #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// A model ready to be asked: what it takes to make a request.
+pub struct Chosen {
+    pub provider: &'static cubie_core::summarize::Provider,
+    pub setup: ModelSetup,
+    pub base_url: String,
+}
+
+impl SummarySettings {
+    pub fn connected(&self, id: &str) -> Option<&ConnectedProvider> {
+        self.providers.iter().find(|p| p.id == id)
+    }
+
+    pub fn connected_mut(&mut self, id: &str) -> Option<&mut ConnectedProvider> {
+        self.providers.iter_mut().find(|p| p.id == id)
+    }
+
+    /// The model `id`, wherever it is in the tree.
+    pub fn model_mut(&mut self, id: u64) -> Option<&mut ModelSetup> {
+        self.providers
+            .iter_mut()
+            .flat_map(|p| p.models.iter_mut())
+            .find(|m| m.id == id)
+    }
+
+    /// The model `id`, ready to be asked; `None` if it's gone or its
+    /// provider isn't offered any more.
+    pub fn chosen(&self, id: u64) -> Option<Chosen> {
+        self.providers.iter().find_map(|p| {
+            let provider = cubie_core::summarize::provider(&p.id)?;
+            let setup = p.models.iter().find(|m| m.id == id)?.clone();
+            let url = if p.base_url.trim().is_empty() {
+                provider.base_url
+            } else {
+                p.base_url.trim()
+            };
+            Some(Chosen {
+                provider,
+                setup,
+                base_url: url.trim_end_matches('/').to_owned(),
+            })
+        })
+    }
+
+    /// The model that writes summaries: the one picked, else the first.
+    pub fn summarizer_id(&self) -> Option<u64> {
+        let all = || self.providers.iter().flat_map(|p| p.models.iter());
+        self.summarizer
+            .filter(|id| all().any(|m| m.id == *id))
+            .or_else(|| all().next().map(|m| m.id))
+    }
+
+    pub fn summarizer(&self) -> Option<Chosen> {
+        self.chosen(self.summarizer_id()?)
+    }
 }
 
 /// A line of a call's transcript.
@@ -239,6 +351,8 @@ pub struct Store {
     pub recording: RecordingSettings,
     #[serde(default)]
     pub call: CallSettings,
+    #[serde(default)]
+    pub summaries: SummarySettings,
 }
 
 /// Retain the state and Keychain isolation of older development launches.
@@ -520,6 +634,14 @@ impl Store {
             .expect("unbounded range")
     }
 
+    /// A call, by its room and when it started: what stays the same while
+    /// newer calls push it down the history.
+    pub fn call_mut(&mut self, room_id: &str, started: u64) -> Option<&mut HistoryItem> {
+        self.history
+            .iter_mut()
+            .find(|h| h.room_id == room_id && h.started == started)
+    }
+
     pub fn record(&mut self, ended: &Ended) {
         let started = ended
             .started
@@ -537,6 +659,7 @@ impl Store {
                 events: ended.events.clone(),
                 recordings: ended.recordings.clone(),
                 transcript: ended.transcript.clone(),
+                summary: None,
             },
         );
         self.history.truncate(HISTORY_LIMIT);

@@ -65,6 +65,7 @@ enum Side {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Transcript,
+    Summary,
     Recordings,
     Files,
 }
@@ -98,6 +99,8 @@ pub struct Home {
     _subscription: Subscription,
     icons: crate::room_settings::RoomIcons,
     _icons_release: Subscription,
+    /// Summaries being written, and speech models arriving for them.
+    _summaries: [Subscription; 2],
 }
 
 /// Watching the call you're in, for Home's line about it.
@@ -214,6 +217,27 @@ impl Home {
         cx.notify();
     }
 
+    /// Snapshot tests: the Summary tab.
+    #[cfg(feature = "snapshot")]
+    pub fn show_summary(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Summary;
+        cx.notify();
+    }
+
+    /// Snapshot tests: press Summarize on the selected call.
+    #[cfg(feature = "snapshot")]
+    pub fn summarize(&mut self, cx: &mut Context<Self>) {
+        let shell = Shell::global(cx);
+        let key = self.selected.as_ref().and_then(|sel| {
+            calls(&shell.read(cx).store, &sel.room)
+                .get(sel.call)
+                .map(|i| crate::summaries::key_of(i))
+        });
+        if let Some(key) = key {
+            crate::summaries::Summaries::global(cx).update(cx, |s, cx| s.start(key, cx));
+        }
+    }
+
     /// Snapshot tests: play the selected call from its first line.
     #[cfg(feature = "snapshot")]
     pub fn play_first_line(&mut self, cx: &mut Context<Self>) {
@@ -230,6 +254,12 @@ impl Home {
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let summaries = crate::summaries::Summaries::global(cx);
+        let models = crate::models::Models::global(cx);
+        let watch_summaries = [
+            cx.observe(&summaries, |_, _, cx| cx.notify()),
+            cx.observe(&models, |_, _, cx| cx.notify()),
+        ];
         let shell = Shell::global(cx);
         let store = &shell.read(cx).store;
         let call = shell.read(cx).call();
@@ -261,6 +291,7 @@ impl Home {
             ),
         };
         let mut home = Self {
+            _summaries: watch_summaries,
             side,
             selected,
             tab: Tab::Transcript,
@@ -1364,6 +1395,7 @@ impl Home {
             .border_b_1()
             .border_color(rgb(LINE))
             .child(tab("tab-transcript", Tab::Transcript, "Transcript", None))
+            .child(tab("tab-summary", Tab::Summary, "Summary", None))
             .child(tab(
                 "tab-recordings",
                 Tab::Recordings,
@@ -1396,6 +1428,13 @@ impl Home {
                 })
                 .children(self.transcript_items(item, &me, cx))
                 .into_any_element(),
+            (Some(item), Tab::Summary) if item.started == 0 => empty_state(
+                Icon::PhoneOff,
+                "This call didn't connect",
+                "There's nothing to summarize.",
+            )
+            .into_any_element(),
+            (Some(item), Tab::Summary) => self.summary_view(item, cx),
             (Some(item), Tab::Recordings) if item.recordings.is_empty() => empty_state(
                 Icon::CircleDot,
                 "No recordings",
@@ -1449,6 +1488,231 @@ impl Home {
 }
 
 impl Home {
+    /// A call's summary, or what it takes to have one: Summarize, the
+    /// work going on, or what's missing.
+    fn summary_view(&self, item: &HistoryItem, cx: &mut Context<Self>) -> AnyElement {
+        use crate::summaries::{Blocked, Stage, Summaries, key_of};
+        let key = key_of(item);
+        let summaries = Summaries::global(cx);
+        let stage = summaries.read(cx).stage(&key).cloned();
+        let failure = summaries.read(cx).failure(&key).map(str::to_owned);
+        let blocked = summaries.update(cx, |s, cx| s.blocked(item, cx));
+        let start = {
+            let (summaries, key) = (summaries.clone(), key.clone());
+            move |_: &gpui::ClickEvent, _: &mut Window, cx: &mut App| {
+                summaries.update(cx, |s, cx| s.start(key.clone(), cx))
+            }
+        };
+
+        if let Some(stage) = stage {
+            let (summaries, key) = (summaries.clone(), key.clone());
+            let what = match stage {
+                Stage::Transcribing(p) => format!(
+                    "Transcribing the recording on {} · {}%",
+                    ui::THIS_COMPUTER,
+                    (p * 100.0).round() as u32
+                ),
+                Stage::Summarizing { model } => format!("{model} is writing the summary…"),
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(ui::note(Icon::Zap, what))
+                .child(
+                    div().flex().child(
+                        button("summary-cancel", "Cancel", None, Kind::Secondary, true).on_click(
+                            move |_, _, cx| summaries.update(cx, |s, cx| s.cancel(&key, cx)),
+                        ),
+                    ),
+                )
+                .into_any_element();
+        }
+
+        let mut out = div().flex().flex_col().gap(px(12.0));
+        if let Some(why) = failure {
+            out = out.child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(rgb(RAISED))
+                    .text_size(px(12.0))
+                    .text_color(rgb(0xff8a80))
+                    .child(why),
+            );
+        }
+        if let Some(summary) = &item.summary {
+            let text = summary.text.clone();
+            let effort = summary
+                .effort
+                .as_ref()
+                .map(|e| match e.as_str() {
+                    "none" => " · no thinking".to_owned(),
+                    e => format!(
+                        " · {} effort",
+                        crate::summaries::effort_label(e).to_lowercase()
+                    ),
+                })
+                .unwrap_or_default();
+            let meta = format!(
+                "{} · {}{effort} · {} {}",
+                summary.by,
+                summary.model,
+                store::day(summary.made),
+                store::clock(summary.made)
+            );
+            let actions = div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(rgb(TEXT_FAINT))
+                        .child(meta),
+                )
+                .child(
+                    button(
+                        "summary-copy",
+                        "Copy",
+                        Some(Icon::Copy),
+                        Kind::Secondary,
+                        true,
+                    )
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
+                    }),
+                )
+                .child(match blocked {
+                    None => button(
+                        "summary-again",
+                        "Summarize again",
+                        None,
+                        Kind::Secondary,
+                        true,
+                    )
+                    .on_click(start)
+                    .into_any_element(),
+                    Some(_) => ui::dimmed_button(
+                        "summary-again",
+                        "Summarize again",
+                        None,
+                        Kind::Secondary,
+                        true,
+                    )
+                    .into_any_element(),
+                });
+            return out
+                .child(actions)
+                .child(summary_text(&summary.text))
+                .into_any_element();
+        }
+
+        let from_recording = item.transcript.is_empty();
+        let model_name = Shell::global(cx)
+            .read(cx)
+            .store
+            .summaries
+            .summarizer()
+            .map(|c| c.setup.model);
+        match blocked {
+            Some(Blocked::Nothing) => empty_state(
+                Icon::Zap,
+                "Nothing to summarize",
+                "Transcribe or record a call, and a summary of it can be written here.",
+            )
+            .into_any_element(),
+            Some(Blocked::NoProvider) => out
+                .child(ui::note(
+                    Icon::Zap,
+                    "A language model of your choice writes the summary: Claude, OpenAI, \
+                     DeepSeek, GLM or another. Set one up in Settings.",
+                ))
+                .child(
+                    div().flex().child(
+                        button(
+                            "summary-setup",
+                            "Set up summaries",
+                            Some(Icon::Settings),
+                            Kind::Primary,
+                            false,
+                        )
+                        .on_click(|_, _, cx| crate::settings::open_summaries(cx)),
+                    ),
+                )
+                .into_any_element(),
+            Some(Blocked::NoSpeechModel(model)) => {
+                let models = crate::models::Models::global(cx);
+                let state = models.read(cx).state(model);
+                let downloading = matches!(state, crate::models::State::Downloading { .. });
+                out.child(ui::note(
+                    Icon::Captions,
+                    format!(
+                        "This call was recorded but not transcribed. {} turns the recording \
+                         into text on {}, then it's summarized.",
+                        model.name,
+                        ui::THIS_COMPUTER
+                    ),
+                ))
+                .child(div().flex().child(if downloading {
+                    ui::dimmed_button(
+                        "summary-download",
+                        format!("Downloading {}…", model.name),
+                        Some(Icon::Download),
+                        Kind::Secondary,
+                        false,
+                    )
+                } else {
+                    button(
+                        "summary-download",
+                        format!(
+                            "Download {} · {}",
+                            model.name,
+                            store::file_size(model.bytes)
+                        ),
+                        Some(Icon::Download),
+                        Kind::Primary,
+                        false,
+                    )
+                    .on_click(move |_, _, cx| models.update(cx, |m, cx| m.fetch(model, cx)))
+                }))
+                .into_any_element()
+            }
+            None => out
+                .child(ui::note(
+                    Icon::Zap,
+                    match (from_recording, model_name) {
+                        (true, Some(model)) => format!(
+                            "The recording is transcribed on {}, then {model} summarizes it: \
+                             decisions, action items, and who said what.",
+                            ui::THIS_COMPUTER
+                        ),
+                        (_, Some(model)) => format!(
+                            "{model} summarizes the transcript: decisions, action items, and \
+                             who said what."
+                        ),
+                        _ => String::new(),
+                    },
+                ))
+                .child(
+                    div().flex().child(
+                        button(
+                            "summary-start",
+                            "Summarize",
+                            Some(Icon::Zap),
+                            Kind::Primary,
+                            false,
+                        )
+                        .on_click(start),
+                    ),
+                )
+                .into_any_element(),
+        }
+    }
+
     /// A past call: its timeline with what was said between, in time order.
     /// With a recording, a line plays from where it was said, and the line
     /// playing is outlined.
@@ -1532,6 +1796,38 @@ impl Home {
         }
         out
     }
+}
+
+/// A summary as the model laid it out: `## ` headings and `• ` items.
+fn summary_text(text: &str) -> Div {
+    let mut out = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .text_size(px(13.0))
+        .line_height(px(19.0))
+        .text_color(rgb(TEXT));
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        out = out.child(if let Some(heading) = line.strip_prefix('#') {
+            div()
+                .mt(px(10.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(heading.trim_start_matches('#').trim().to_owned())
+        } else if let Some(item) = line.strip_prefix('•') {
+            div()
+                .flex()
+                .gap(px(8.0))
+                .child(div().flex_none().text_color(rgb(TEXT_FAINT)).child("•"))
+                .child(div().flex_1().min_w_0().child(item.trim().to_owned()))
+        } else {
+            div().child(line.to_owned())
+        });
+    }
+    out
 }
 
 /// One of a call's recordings: opens in QuickTime Player, or shows in Finder.

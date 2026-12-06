@@ -13,6 +13,9 @@
 //!
 //! Loading a model takes a moment, and the first run of each new build
 //! compiles Metal shaders (about 3 s), so [`Transcriber::start`] blocks.
+//!
+//! A recording made earlier goes through [`Batch`] instead: one voice at a
+//! time, as fast as the model goes, with no drafts and nothing dropped.
 
 pub mod catalog;
 mod resample;
@@ -74,41 +77,46 @@ pub struct Transcriber {
     threads: Vec<JoinHandle<()>>,
 }
 
+/// The VAD, and a session of the speech model, warmed up.
+fn load(options: Options) -> Result<(tc::Model, tc::Session, tc::RunOptions)> {
+    static LOG: Once = Once::new();
+    LOG.call_once(tc::init_logging);
+
+    let begun = Instant::now();
+    let vad = tc::Model::load_with(
+        &options.vad,
+        &tc::ModelOptions {
+            backend: tc::Backend::Cpu,
+            ..Default::default()
+        },
+    )
+    .with_context(|| format!("loading {}", options.vad.display()))?;
+    let model = tc::Model::load(&options.model)
+        .with_context(|| format!("loading {}", options.model.display()))?;
+    let languages = model.capabilities()?.languages;
+    let mut session = model.session()?;
+    let run = tc::RunOptions {
+        language: options
+            .language
+            .filter(|l| languages.iter().any(|m| m == l)),
+        ..Default::default()
+    };
+    // Compiles the GPU code now rather than on the first words.
+    pooled(|| session.run(&vec![0.0; 16_000], &run)).context("warming up")?;
+    tracing::info!(
+        "transcribing with {} on {} (ready in {:?}, language {:?})",
+        model.arch(),
+        model.backend(),
+        begun.elapsed(),
+        run.language
+    );
+    Ok((vad, session, run))
+}
+
 impl Transcriber {
     /// Loads the models and starts. `on_line` is called on a worker thread.
     pub fn start(options: Options, on_line: impl Fn(Line) + Send + 'static) -> Result<Self> {
-        static LOG: Once = Once::new();
-        LOG.call_once(tc::init_logging);
-
-        let begun = Instant::now();
-        let vad = tc::Model::load_with(
-            &options.vad,
-            &tc::ModelOptions {
-                backend: tc::Backend::Cpu,
-                ..Default::default()
-            },
-        )
-        .with_context(|| format!("loading {}", options.vad.display()))?;
-        let model = tc::Model::load(&options.model)
-            .with_context(|| format!("loading {}", options.model.display()))?;
-        let languages = model.capabilities()?.languages;
-        let mut session = model.session()?;
-        let run = tc::RunOptions {
-            language: options
-                .language
-                .filter(|l| languages.iter().any(|m| m == l)),
-            ..Default::default()
-        };
-        // Compiles the GPU code now rather than on the first words.
-        pooled(|| session.run(&vec![0.0; 16_000], &run)).context("warming up")?;
-        tracing::info!(
-            "transcribing with {} on {} (ready in {:?}, language {:?})",
-            model.arch(),
-            model.backend(),
-            begun.elapsed(),
-            run.language
-        );
-
+        let (vad, session, run) = load(options)?;
         let queue = Arc::new(Queue::default());
         let (input, frames) = mpsc::sync_channel(QUEUE);
         let start = Instant::now();
@@ -152,6 +160,109 @@ impl Transcriber {
 impl Drop for Transcriber {
     fn drop(&mut self) {
         self.finish();
+    }
+}
+
+/// The rate [`Batch::voice`] takes: decoders resample for free.
+pub const BATCH_RATE: u32 = 16_000;
+
+/// Something said in a recording.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Heard {
+    /// From the start of the voice's audio.
+    pub start: Duration,
+    pub end: Duration,
+    pub text: String,
+}
+
+/// Recordings made earlier, transcribed as fast as the model goes: cut
+/// into utterances by the VAD as in a call, finals only.
+pub struct Batch {
+    vad: tc::Model,
+    session: tc::Session,
+    run: tc::RunOptions,
+}
+
+impl Batch {
+    /// Loads the models (blocks, as [`Transcriber::start`] does).
+    pub fn load(options: Options) -> Result<Self> {
+        let (vad, session, run) = load(options)?;
+        Ok(Self { vad, session, run })
+    }
+
+    /// One voice, start to end: mono [`BATCH_RATE`] audio in chunks of any
+    /// length. `on_heard` gets each utterance with words in it, in order.
+    /// A chunk iterator that ends early (cancelled) just ends the voice.
+    pub fn voice(
+        &mut self,
+        chunks: impl IntoIterator<Item = Vec<f32>>,
+        mut on_heard: impl FnMut(Heard),
+    ) -> Result<()> {
+        let mut vad = self.vad.vad_session()?;
+        let mut seg = Segmenter::without_drafts();
+        let base = Instant::now();
+        let mut id = 0;
+        let mut next_id = || {
+            id += 1;
+            id
+        };
+        let mut pending: Vec<f32> = Vec::with_capacity(FRAME * 64);
+        let mut consumed = 0u64;
+        let (session, run) = (&mut self.session, &self.run);
+        // A part that couldn't be transcribed fails the whole: a transcript
+        // with holes would be kept as if it were complete.
+        let mut failed: Option<anyhow::Error> = None;
+        let mut heard = |cut: Cut, failed: &mut Option<anyhow::Error>| {
+            if !cut.done || cut.audio.is_empty() {
+                return;
+            }
+            let start = cut.at.saturating_duration_since(base);
+            let end = start + Duration::from_secs_f32(cut.audio.len() as f32 / RATE);
+            match pooled(|| session.run(&cut.audio, run)) {
+                Ok(t) if !t.text.trim().is_empty() => on_heard(Heard {
+                    start,
+                    end,
+                    text: t.text.trim().to_owned(),
+                }),
+                Ok(_) => {}
+                Err(e) => {
+                    let e =
+                        anyhow::anyhow!("transcribing {:.1} s: {e}", (end - start).as_secs_f32());
+                    failed.get_or_insert(e);
+                }
+            }
+        };
+        for chunk in chunks {
+            pending.extend_from_slice(&chunk);
+            let mut at = 0;
+            while pending.len() - at >= FRAME {
+                let frame = &pending[at..at + FRAME];
+                at += FRAME;
+                let quiet =
+                    frame.iter().map(|s| s * s).sum::<f32>() / (FRAME as f32) < QUIET * QUIET;
+                let p = if quiet {
+                    0.0
+                } else {
+                    match vad.stream_feed(frame) {
+                        Ok(r) => r.probs.last().copied().unwrap_or(0.0),
+                        Err(e) => return Err(anyhow::anyhow!("VAD: {e}")),
+                    }
+                };
+                let when = base + Duration::from_secs_f64(consumed as f64 / RATE as f64);
+                consumed += FRAME as u64;
+                if let Some(cut) = seg.push(frame, p, when, &mut next_id) {
+                    heard(cut, &mut failed);
+                }
+            }
+            pending.drain(..at);
+            if let Some(e) = failed.take() {
+                return Err(e);
+            }
+        }
+        if let Some(cut) = seg.finish() {
+            heard(cut, &mut failed);
+        }
+        failed.map_or(Ok(()), Err)
     }
 }
 
