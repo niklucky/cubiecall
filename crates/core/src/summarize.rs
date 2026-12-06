@@ -284,12 +284,19 @@ impl Provider {
             .find(|w| KINDS.contains(&w.as_str()));
         // OpenRouter's `<maker>/<model>`: one from the same maker.
         let maker = gone.split_once('/').map(|(m, _)| m);
+        // Newest first: by when the provider says it came out, else as far
+        // as names tell (`…-5-10` before `…-5-9`).
+        let mut newest: Vec<&Listed> = listed.iter().collect();
+        newest.sort_by(|a, b| {
+            b.created
+                .cmp(&a.created)
+                .then_with(|| natural(&b.id, &a.id))
+        });
         let candidates: Vec<&str> = self
             .models
             .iter()
             .copied()
-            // Newest first, as far as names tell: `…-5-5` before `…-4-1`.
-            .chain(listed.iter().rev().map(|m| m.id.as_str()))
+            .chain(newest.iter().map(|m| m.id.as_str()))
             .filter(|c| *c != gone && is_listed(listed, c) && !taken.iter().any(|t| t == c))
             .filter(|c| maker.is_none_or(|m| c.split_once('/').is_some_and(|(cm, _)| cm == m)))
             .collect();
@@ -300,12 +307,62 @@ impl Provider {
 }
 
 /// A model as its provider lists it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Listed {
     pub id: String,
     /// The efforts it takes, least first, when the provider says (Anthropic
     /// does); `None` when it doesn't.
     pub efforts: Option<Vec<String>>,
+    /// When it came out, in seconds since 1970, where the provider says.
+    pub created: Option<i64>,
+}
+
+/// `a` and `b` compared with their numbers as numbers: `gpt-5.10` after
+/// `gpt-5.9`.
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    let chunks = |s: &str| -> Vec<(bool, String)> {
+        let mut out: Vec<(bool, String)> = Vec::new();
+        for c in s.chars() {
+            let digit = c.is_ascii_digit();
+            match out.last_mut() {
+                Some((d, chunk)) if *d == digit => chunk.push(c),
+                _ => out.push((digit, c.to_string())),
+            }
+        }
+        out
+    };
+    let (a, b) = (chunks(a), chunks(b));
+    for (x, y) in a.iter().zip(&b) {
+        let order = match (x, y) {
+            ((true, x), (true, y)) => {
+                let (x, y) = (x.trim_start_matches('0'), y.trim_start_matches('0'));
+                x.len().cmp(&y.len()).then_with(|| x.cmp(y))
+            }
+            ((_, x), (_, y)) => x.cmp(y),
+        };
+        if order.is_ne() {
+            return order;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+/// When a listed model came out: OpenAI's and OpenRouter's `created`
+/// (seconds), Anthropic's `created_at` (`2026-02-17T00:00:00Z`, to the day).
+fn created(model: &Value) -> Option<i64> {
+    if let Some(secs) = model["created"].as_i64() {
+        return Some(secs);
+    }
+    let date = model["created_at"].as_str()?.get(..10)?;
+    let mut parts = date.split('-').map(|p| p.parse::<i64>().ok());
+    let (y, m, d) = (parts.next()??, parts.next()??, parts.next()??);
+    // Days since 1970 of a civil date (Howard Hinnant's algorithm).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400)
 }
 
 /// `model` is among what the provider lists.
@@ -456,11 +513,6 @@ pub fn summarize(
     );
     on_runtime(async move {
         let answer = complete(&endpoint, &system, &user, 16_000).await?;
-        anyhow::ensure!(
-            !answer.cut,
-            "{} ran out of room before it finished: try a lower effort",
-            endpoint.model
-        );
         let text = tidy(&answer.text);
         anyhow::ensure!(!text.is_empty(), "{} answered with nothing", endpoint.model);
         Ok(Summarized {
@@ -478,10 +530,17 @@ pub fn check(endpoint: Endpoint) -> impl Future<Output = anyhow::Result<()>> + S
             "Answer with the single word OK.",
             "Are you there?",
             // Room for a model that thinks before it answers.
-            2_000,
+            4_000,
         )
         .await
-        .map(drop)
+        .and_then(|answer| {
+            anyhow::ensure!(
+                !answer.text.trim().is_empty(),
+                "{} answered with nothing",
+                endpoint.model
+            );
+            Ok(())
+        })
     })
 }
 
@@ -515,6 +574,7 @@ pub fn models(
                     // Gemini's say `models/gemini-…`; requests take them bare.
                     id: id.strip_prefix("models/").unwrap_or(id).to_owned(),
                     efforts: efforts_listed(m),
+                    created: created(m),
                 })
             }));
             match body["last_id"].as_str() {
@@ -590,13 +650,24 @@ fn authorized(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> reqwest:
     }
 }
 
-/// What a model answered.
+/// What a model answered, all of it.
 struct Answer {
     text: String,
     /// The model that answered, where it isn't the one asked.
     model: Option<String>,
-    /// Stopped at the token limit.
-    cut: bool,
+}
+
+/// Why an answer stopped short, in words, or `None` if it didn't.
+fn stopped_short(model: &str, reason: &Value) -> Option<String> {
+    match reason.as_str()? {
+        "max_tokens" | "length" => Some(format!(
+            "{model} ran out of room before it finished: try a lower effort"
+        )),
+        "model_context_window_exceeded" => Some(format!(
+            "the call is too long for {model} to read: try a model that reads more"
+        )),
+        _ => None,
+    }
 }
 
 async fn complete(
@@ -628,7 +699,11 @@ async fn complete(
             let answer = send(authorized(request, endpoint).json(&body), endpoint).await?;
             if answer["stop_reason"] == "refusal" {
                 let why = answer["stop_details"]["explanation"].as_str().unwrap_or("");
+                let why = scrub(why, endpoint);
                 anyhow::bail!("{} declined to summarize this call. {why}", endpoint.model);
+            }
+            if let Some(short) = stopped_short(&endpoint.model, &answer["stop_reason"]) {
+                anyhow::bail!(short);
             }
             let text: String = answer["content"]
                 .as_array()
@@ -641,11 +716,7 @@ async fn complete(
                 .as_str()
                 .filter(|m| *m != endpoint.model)
                 .map(str::to_owned);
-            Ok(Answer {
-                text,
-                model,
-                cut: answer["stop_reason"] == "max_tokens",
-            })
+            Ok(Answer { text, model })
         }
         Api::OpenAi => {
             let mut body = json!({
@@ -658,32 +729,55 @@ async fn complete(
             if let Some(effort) = &endpoint.effort {
                 body["reasoning_effort"] = json!(effort);
             }
-            // OpenAI's reasoning models refuse `max_tokens`; everyone else
-            // (DeepSeek, Gemini, OpenRouter, local servers) takes it.
-            let limit = if origin(&endpoint.base_url).as_deref() == Some("https://api.openai.com") {
+            // OpenAI's reasoning models (on Azure too) refuse `max_tokens`;
+            // everyone else (DeepSeek, Gemini, OpenRouter, local servers)
+            // takes it. A server that refuses it says so: asked again.
+            let openai = origin(&endpoint.base_url).is_some_and(|o| {
+                o == "https://api.openai.com"
+                    || [
+                        ".openai.azure.com",
+                        ".cognitiveservices.azure.com",
+                        ".ai.azure.com",
+                    ]
+                    .iter()
+                    .any(|host| o.ends_with(host))
+            });
+            let mut limit = if openai {
                 "max_completion_tokens"
             } else {
                 "max_tokens"
             };
-            body[limit] = json!(max_tokens);
-            let request = http.post(format!("{}/chat/completions", endpoint.base_url));
-            let answer = send(authorized(request, endpoint).json(&body), endpoint).await?;
+            let url = format!("{}/chat/completions", endpoint.base_url);
+            let answer = loop {
+                body[limit] = json!(max_tokens);
+                let request = authorized(http.post(&url), endpoint).json(&body);
+                match send(request, endpoint).await {
+                    Err(e)
+                        if limit == "max_tokens"
+                            && e.to_string().contains("max_completion_tokens") =>
+                    {
+                        body.as_object_mut().map(|b| b.remove(limit));
+                        limit = "max_completion_tokens";
+                    }
+                    answer => break answer?,
+                }
+            };
             let choice = &answer["choices"][0];
             if let Some(why) = choice["message"]["refusal"]
                 .as_str()
                 .filter(|r| !r.is_empty())
             {
+                let why = scrub(why, endpoint);
                 anyhow::bail!("{} declined to summarize this call. {why}", endpoint.model);
             }
+            if let Some(short) = stopped_short(&endpoint.model, &choice["finish_reason"]) {
+                anyhow::bail!(short);
+            }
             let text = choice["message"]["content"].as_str().unwrap_or_default();
-            anyhow::ensure!(
-                !text.is_empty() || choice["finish_reason"] == "length",
-                "no message in the answer"
-            );
+            anyhow::ensure!(!text.is_empty(), "no message in the answer");
             Ok(Answer {
                 text: text.to_owned(),
                 model: None,
-                cut: choice["finish_reason"] == "length",
             })
         }
     }
@@ -728,13 +822,7 @@ async fn send(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> anyhow::
         .or_else(|| body[0]["error"]["message"].as_str())
         .or_else(|| body["error"].as_str())
         .or_else(|| body["message"].as_str())
-        .map(|said| {
-            let mut said: String = said.chars().take(300).collect();
-            if let Some(key) = endpoint.key.as_deref().filter(|k| k.len() >= 8) {
-                said = said.replace(key, "…");
-            }
-            said
-        });
+        .map(|said| scrub(said, endpoint));
     let said = said.as_deref();
     Err(match (status.as_u16(), said) {
         (401, _) => anyhow::anyhow!("the API key was refused"),
@@ -748,6 +836,17 @@ async fn send(request: reqwest::RequestBuilder, endpoint: &Endpoint) -> anyhow::
         (_, Some(said)) => anyhow::anyhow!("{said}"),
         (code, None) => anyhow::anyhow!("the provider answered {code}"),
     })
+}
+
+/// What a provider said, fit to show: the key taken out (some echo what
+/// they were sent), then cut short. A key of a few letters (a local
+/// server's placeholder) would take out pieces of words, and hides nothing.
+fn scrub(said: &str, endpoint: &Endpoint) -> String {
+    let said = match endpoint.key.as_deref().filter(|k| k.len() >= 4) {
+        Some(key) => said.replace(key, "…"),
+        None => said.to_owned(),
+    };
+    said.chars().take(300).collect()
 }
 
 /// The answer without a reasoning model's `<think>` part, stray Markdown
@@ -789,9 +888,29 @@ mod tests {
         status: u16,
         body: &'static str,
     ) -> (String, std::thread::JoinHandle<(String, String)>) {
+        let (url, all) = serve_all(&[(status, body)]);
+        let one = std::thread::spawn(move || all.join().unwrap().remove(0));
+        (url, one)
+    }
+
+    /// Answers requests in turn, one each; gives back what each sent.
+    fn serve_all(
+        answers: &[(u16, &'static str)],
+    ) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
+        let answers = answers.to_vec();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let handle = std::thread::spawn(move || {
+            answers
+                .into_iter()
+                .map(|(status, body)| answer_one(&listener, status, body))
+                .collect()
+        });
+        (url, handle)
+    }
+
+    fn answer_one(listener: &std::net::TcpListener, status: u16, body: &str) -> (String, String) {
+        {
             let (stream, _) = listener.accept().unwrap();
             let mut reader = BufReader::new(stream.try_clone().unwrap());
             let mut head = String::new();
@@ -817,8 +936,7 @@ mod tests {
             )
             .unwrap();
             (head, String::from_utf8(sent).unwrap())
-        });
-        (url, handle)
+        }
     }
 
     fn call() -> CallInfo {
@@ -1108,6 +1226,119 @@ mod tests {
     }
 
     #[test]
+    fn a_call_too_long_for_the_model_is_said_so() {
+        let (url, server) = serve(
+            200,
+            r#"{"model":"m","stop_reason":"model_context_window_exceeded","content":[{"type":"text","text":"Summary"}]}"#,
+        );
+        let e = block(summarize(
+            Endpoint {
+                api: Api::Anthropic,
+                base_url: url,
+                key: None,
+                model: "m".into(),
+                effort: None,
+            },
+            call(),
+        ))
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(e.to_string().contains("too long for m"), "{e}");
+    }
+
+    #[test]
+    fn a_check_that_answers_nothing_fails() {
+        let (url, server) = serve(
+            200,
+            r#"{"choices":[{"finish_reason":"length","message":{"content":""}}]}"#,
+        );
+        let e = block(check(Endpoint {
+            api: Api::OpenAi,
+            base_url: url,
+            key: None,
+            model: "m".into(),
+            effort: Some("max".into()),
+        }))
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(e.to_string().contains("ran out of room"), "{e}");
+    }
+
+    #[test]
+    fn a_server_that_refuses_max_tokens_is_asked_again() {
+        let (url, server) = serve_all(&[
+            (
+                400,
+                r#"{"error":{"message":"Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."}}"#,
+            ),
+            (
+                200,
+                r#"{"choices":[{"finish_reason":"stop","message":{"content":"OK"}}]}"#,
+            ),
+        ]);
+        block(check(Endpoint {
+            api: Api::OpenAi,
+            base_url: url,
+            key: None,
+            model: "m".into(),
+            effort: None,
+        }))
+        .unwrap();
+        let sent = server.join().unwrap();
+        let first: Value = serde_json::from_str(&sent[0].1).unwrap();
+        let second: Value = serde_json::from_str(&sent[1].1).unwrap();
+        assert_eq!(first["max_tokens"], 4000);
+        assert_eq!(second["max_completion_tokens"], 4000);
+        assert!(second.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn a_short_key_is_taken_out_before_the_message_is_cut() {
+        let long = format!("{}key9", "x".repeat(298));
+        let endpoint = Endpoint {
+            api: Api::OpenAi,
+            base_url: String::new(),
+            key: Some("key9".into()),
+            model: "m".into(),
+            effort: None,
+        };
+        let said = scrub(&long, &endpoint);
+        assert!(!said.contains("key"), "{said}");
+        assert!(said.ends_with('…'));
+    }
+
+    #[test]
+    fn listed_models_are_ordered_by_when_they_came_out() {
+        assert_eq!(
+            created(&json!({"created_at": "2026-02-17T00:00:00Z"})),
+            Some(1_771_286_400)
+        );
+        assert_eq!(
+            created(&json!({"created": 1_700_000_000})),
+            Some(1_700_000_000)
+        );
+        assert!(natural("gpt-5.10-mini", "gpt-5.9-mini").is_gt());
+        let listed = vec![
+            Listed {
+                id: "openai/gpt-6.2-mini".into(),
+                created: Some(100),
+                ..Default::default()
+            },
+            Listed {
+                id: "openai/gpt-6.1-mini".into(),
+                created: Some(200),
+                ..Default::default()
+            },
+        ];
+        let or = provider("openrouter").unwrap();
+        // The provider's dates outrank the names.
+        assert_eq!(
+            or.successor("openai/gpt-5-mini", &listed, &[]).as_deref(),
+            Some("openai/gpt-6.1-mini")
+        );
+    }
+
+    #[test]
     fn openai_is_given_its_own_limit() {
         // Only OpenAI's own address gets `max_completion_tokens`.
         assert_eq!(
@@ -1133,7 +1364,7 @@ mod tests {
         .iter()
         .map(|id| Listed {
             id: (*id).into(),
-            efforts: None,
+            ..Default::default()
         })
         .collect();
         let or = provider("openrouter").unwrap();
@@ -1232,7 +1463,7 @@ mod tests {
             .iter()
             .map(|id| Listed {
                 id: (*id).into(),
-                efforts: None,
+                ..Default::default()
             })
             .collect();
         let claude = provider("anthropic").unwrap();
@@ -1260,11 +1491,11 @@ mod tests {
         let listed = vec![
             Listed {
                 id: "deepseek-flash".into(),
-                efforts: None,
+                ..Default::default()
             },
             Listed {
                 id: "deepseek-v4-pro".into(),
-                efforts: None,
+                ..Default::default()
             },
         ];
         assert_eq!(

@@ -39,8 +39,9 @@ struct Job {
 pub struct Summaries {
     jobs: HashMap<CallKey, Job>,
     failed: HashMap<CallKey, String>,
-    /// Whether each provider has a key, read from the Keychain once.
-    keyed: HashMap<&'static str, bool>,
+    /// Providers with a key saved, and the origin each is for (Other's):
+    /// read from the Keychain once.
+    keyed: HashMap<&'static str, Option<Option<String>>>,
 }
 
 struct GlobalSummaries(Entity<Summaries>);
@@ -80,14 +81,25 @@ impl Summaries {
 
     /// `provider` has an API key saved.
     pub fn has_key(&mut self, provider: &'static str) -> bool {
-        *self
-            .keyed
-            .entry(provider)
-            .or_insert_with(|| crate::keys::load(provider).is_some())
+        self.key_saved(provider).is_some()
     }
 
-    /// Settings saved or removed a key.
-    pub fn key_changed(&mut self, provider: &'static str, saved: bool, cx: &mut Context<Self>) {
+    /// `Some` if `provider` has a key saved, with the origin it's for, if
+    /// it's bound to one (Other's).
+    pub fn key_saved(&mut self, provider: &'static str) -> Option<Option<String>> {
+        self.keyed
+            .entry(provider)
+            .or_insert_with(|| crate::keys::load(provider).map(|k| k.origin))
+            .clone()
+    }
+
+    /// Settings saved a key (for `origin`, if bound to one) or removed it.
+    pub fn key_changed(
+        &mut self,
+        provider: &'static str,
+        saved: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
         self.keyed.insert(provider, saved);
         cx.notify();
     }
@@ -314,11 +326,16 @@ pub fn effort_label(effort: &str) -> &str {
 
 /// The provider's key, where it may go to `base_url`: Other's only to the
 /// address it was saved for.
-pub fn key_to(provider: &Provider, base_url: &str, key_for: &str) -> Option<String> {
-    if provider.id == "custom" && summarize::origin(base_url).as_deref() != Some(key_for) {
+pub fn key_to(provider: &Provider, base_url: &str) -> Option<String> {
+    let saved = crate::keys::load(provider.id)?;
+    if provider.id == "custom"
+        && saved
+            .origin
+            .is_none_or(|o| summarize::origin(base_url) != Some(o))
+    {
         return None;
     }
-    crate::keys::load(provider.id)
+    Some(saved.key)
 }
 
 /// A request to `chosen`, with its provider's key.
@@ -326,14 +343,14 @@ pub fn endpoint_of(chosen: &store::Chosen) -> Endpoint {
     Endpoint {
         api: chosen.provider.api,
         base_url: chosen.base_url.clone(),
-        key: key_to(chosen.provider, &chosen.base_url, &chosen.key_for),
+        key: key_to(chosen.provider, &chosen.base_url),
         model: chosen.setup.model.trim().to_owned(),
         effort: chosen.setup.effort.clone(),
     }
 }
 
 /// What to transcribe of a call: each voice's file where the recording
-/// kept them, else the mix.
+/// kept them all whole, else the mix.
 fn voices_of(item: &HistoryItem) -> Vec<recorded::Voice> {
     let mut voices = Vec::new();
     for r in &item.recordings {
@@ -341,6 +358,7 @@ fn voices_of(item: &HistoryItem) -> Vec<recorded::Voice> {
         let each: Vec<_> = r
             .voices
             .as_ref()
+            .filter(|dir| !dir.join(cubie_core::record::VOICES_INCOMPLETE).exists())
             .and_then(|dir| std::fs::read_dir(dir).ok())
             .into_iter()
             .flatten()

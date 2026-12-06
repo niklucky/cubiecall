@@ -67,11 +67,20 @@ pub fn transcribe(
         .name("stt-recorded".into())
         .spawn(move || {
             // One at a time: each would load its own copy of the model.
+            // A waiting one that's cancelled gives up its place.
             static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let _one = ONE.lock().unwrap_or_else(|e| e.into_inner());
-            if stopping.load(Ordering::Relaxed) {
-                return;
-            }
+            let _one = loop {
+                if stopping.load(Ordering::Relaxed) {
+                    return;
+                }
+                match ONE.try_lock() {
+                    Ok(one) => break one,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(250))
+                    }
+                }
+            };
             let last = match run(model, dir, language, voices, &stopping, &tx) {
                 Ok(said) => RecordedEvent::Done(said),
                 Err(e) => RecordedEvent::Failed(format!("{e:#}")),

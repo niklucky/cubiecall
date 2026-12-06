@@ -198,21 +198,22 @@ impl Settings {
                     return;
                 };
                 match event {
-                    // Nothing goes to an address while it's typed: Enter,
-                    // Test or List all models asks it.
-                    InputEvent::Changed => {
-                        let text = input.read(cx).text().to_owned();
-                        this.edit_summaries(cx, |s| {
-                            if let Some(p) = s.connected_mut("custom") {
-                                p.base_url = text;
-                            }
-                        });
-                        this.forget_listed(custom);
-                        this.fields.asked.insert(custom.id);
-                        this.forget_checks_of(custom, cx);
-                    }
+                    // A draft while it's typed: nothing goes to it, and
+                    // summaries keep the address before, until Enter, Test,
+                    // Save key or List all models takes it.
+                    InputEvent::Changed => cx.notify(),
                     InputEvent::Submit => this.list_models(custom, false, cx),
-                    InputEvent::Cancel => {}
+                    InputEvent::Cancel => {
+                        let url = this
+                            .shell
+                            .read(cx)
+                            .store
+                            .summaries
+                            .connected("custom")
+                            .map(|p| p.base_url.clone())
+                            .unwrap_or_default();
+                        input.update(cx, |i, cx| i.set_text(url, cx));
+                    }
                 }
             }),
             cx.subscribe(&fields.instructions, |this, input, event, cx| {
@@ -1164,7 +1165,7 @@ impl Settings {
         self.forget_checks_of(provider, cx);
         self.edit_summaries(cx, |s| s.providers.retain(|p| p.id != provider.id));
         crate::keys::remove(provider.id);
-        Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, false, cx));
+        Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, None, cx));
         if self.fields.adding == Some(provider.id) {
             self.fields.adding = None;
         }
@@ -1218,7 +1219,8 @@ impl Settings {
             return;
         }
         // Other's key is for the address it's saved with, and only that.
-        let key_for = if provider.id == "custom" {
+        let origin = if provider.id == "custom" {
+            self.commit_url(cx);
             let url = self
                 .shell
                 .read(cx)
@@ -1239,18 +1241,12 @@ impl Settings {
         } else {
             None
         };
-        match crate::keys::save(provider.id, &key) {
+        match crate::keys::save(provider.id, &key, origin.as_deref()) {
             Ok(()) => {
                 input.update(cx, |i, cx| i.set_text("", cx));
                 self.fields.key_error = None;
-                if let Some(origin) = key_for {
-                    self.edit_summaries(cx, |s| {
-                        if let Some(p) = s.connected_mut(provider.id) {
-                            p.key_for = origin;
-                        }
-                    });
-                }
-                Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, true, cx));
+                Summaries::global(cx)
+                    .update(cx, |s, cx| s.key_changed(provider.id, Some(origin), cx));
                 self.forget_listed(provider);
                 self.forget_checks_of(provider, cx);
             }
@@ -1265,13 +1261,28 @@ impl Settings {
         crate::keys::remove(provider.id);
         self.forget_listed(provider);
         self.forget_checks_of(provider, cx);
+        Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, None, cx));
+        cx.notify();
+    }
+
+    /// Other's address as typed becomes the one used. What was listed or
+    /// tested at the one before is forgotten.
+    fn commit_url(&mut self, cx: &mut Context<Self>) {
+        let Some(custom) = summarize::provider("custom") else {
+            return;
+        };
+        let text = self.fields.url.read(cx).text().trim().to_owned();
+        let s = &self.shell.read(cx).store.summaries;
+        if s.connected(custom.id).is_none_or(|p| p.base_url == text) {
+            return;
+        }
         self.edit_summaries(cx, |s| {
-            if let Some(p) = s.connected_mut(provider.id) {
-                p.key_for.clear();
+            if let Some(p) = s.connected_mut(custom.id) {
+                p.base_url = text;
             }
         });
-        Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, false, cx));
-        cx.notify();
+        self.forget_listed(custom);
+        self.forget_checks_of(custom, cx);
     }
 
     /// What `provider` listed, if it did.
@@ -1353,6 +1364,9 @@ impl Settings {
                 return;
             }
         }
+        if provider.id == "custom" {
+            self.commit_url(cx);
+        }
         self.fields.asked.insert(provider.id);
         let s = &self.shell.read(cx).store.summaries;
         let base_url = s
@@ -1363,14 +1377,10 @@ impl Settings {
         if base_url.is_empty() {
             return;
         }
-        let key_for = s
-            .connected(provider.id)
-            .map(|p| p.key_for.clone())
-            .unwrap_or_default();
         let base_url = base_url.trim_end_matches('/').to_owned();
         let endpoint = Endpoint {
             api: provider.api,
-            key: crate::summaries::key_to(provider, &base_url, &key_for),
+            key: crate::summaries::key_to(provider, &base_url),
             base_url,
             model: String::new(),
             effort: None,
@@ -1427,6 +1437,7 @@ impl Settings {
                 }
             }
         });
+        self.forget_checks(wrong);
     }
 
     /// Put `model` in place of the one `id` names, which its provider no
@@ -1452,6 +1463,11 @@ impl Settings {
     }
 
     fn check(&mut self, id: u64, cx: &mut Context<Self>) {
+        let custom =
+            |s: &store::SummarySettings| s.chosen(id).is_some_and(|c| c.provider.id == "custom");
+        if custom(&self.shell.read(cx).store.summaries) {
+            self.commit_url(cx);
+        }
         let Some(chosen) = self.shell.read(cx).store.summaries.chosen(id) else {
             return;
         };
@@ -1550,12 +1566,16 @@ impl Settings {
         summarizer: Option<u64>,
         cx: &mut Context<Self>,
     ) -> Div {
-        let has_key = Summaries::global(cx).update(cx, |s, _| s.has_key(provider.id));
+        let saved = Summaries::global(cx).update(cx, |s, _| s.key_saved(provider.id));
+        let has_key = saved.is_some();
         // Other's key, saved for another address than the one now set.
-        let elsewhere = (has_key
-            && provider.id == "custom"
-            && summarize::origin(&connected.base_url).as_deref() != Some(&connected.key_for))
-        .then(|| connected.key_for.clone());
+        let elsewhere = saved
+            .filter(|_| provider.id == "custom")
+            .map(Option::unwrap_or_default)
+            .filter(|o| summarize::origin(&connected.base_url).as_deref() != Some(o.as_str()));
+        // Other's address as typed, not yet used: Enter (or Test) uses it.
+        let draft = provider.id == "custom"
+            && self.fields.url.read(cx).text().trim() != connected.base_url.trim();
         let mut card = div()
             .mb(px(10.0))
             .p(px(12.0))
@@ -1612,9 +1632,11 @@ impl Settings {
         if provider.id == "custom" {
             card = card
                 .child(div().flex().child(field(&self.fields.url)))
-                .child(hint(
-                    "Any OpenAI-compatible API, up to its version: OpenRouter's is shown.",
-                ));
+                .child(hint(if draft {
+                    "Press Enter to use this address: until then summaries go to the one before."
+                } else {
+                    "Any OpenAI-compatible API, up to its version: OpenRouter's is shown."
+                }));
         }
         if let Some(origin) = &elsewhere {
             card = card.child(

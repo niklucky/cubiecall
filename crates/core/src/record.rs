@@ -427,12 +427,21 @@ struct VoiceThread {
     dropped: u64,
     /// The last frame, if the files missed it: they're made as long.
     missed_last: Option<u64>,
-    thread: JoinHandle<()>,
+    /// The files missed a frame at some point: they aren't the whole call.
+    missed_any: bool,
+    dir: PathBuf,
+    /// Whether every voice got a file that holds all of it.
+    thread: JoinHandle<bool>,
 }
+
+/// In a voices' folder whose files aren't the whole call (one couldn't be
+/// made, broke, or fell behind): whoever reads them should read the mix.
+pub const VOICES_INCOMPLETE: &str = ".incomplete";
 
 impl VoiceThread {
     fn start(voices: Voices) -> anyhow::Result<Self> {
         let (frames, from_mix) = std::sync::mpsc::sync_channel(VOICES_QUEUE);
+        let dir = voices.dir.clone();
         let thread = std::thread::Builder::new()
             .name("cubie-voices".into())
             .spawn(move || {
@@ -441,12 +450,14 @@ impl VoiceThread {
                 while let Ok((mut each, at)) = from_mix.recv() {
                     files.add(&mut each, at);
                 }
-                files.finish();
+                files.finish()
             })?;
         Ok(Self {
             frames,
             dropped: 0,
             missed_last: None,
+            missed_any: false,
+            dir,
             thread,
         })
     }
@@ -457,6 +468,7 @@ impl VoiceThread {
         if self.frames.try_send((std::mem::take(each), at)).is_err() {
             self.dropped += 1;
             self.missed_last = Some(at);
+            self.missed_any = true;
         } else {
             self.missed_last = None;
             if self.dropped > 0 {
@@ -483,8 +495,18 @@ impl VoiceThread {
             let _ = self.frames.send((HashMap::new(), at));
         }
         drop(self.frames);
-        if self.thread.join().is_err() {
-            tracing::warn!("the voices' files: their thread panicked");
+        let whole = match self.thread.join() {
+            Ok(whole) => whole,
+            Err(_) => {
+                tracing::warn!("the voices' files: their thread panicked");
+                false
+            }
+        };
+        if (!whole || self.missed_any)
+            && self.dir.is_dir()
+            && let Err(e) = std::fs::write(self.dir.join(VOICES_INCOMPLETE), b"")
+        {
+            tracing::warn!("the voices' folder: {e}");
         }
     }
 }
@@ -587,12 +609,16 @@ impl VoiceFiles {
         }
     }
 
-    fn finish(self) {
+    /// Whether every voice heard has a file that holds all of it.
+    fn finish(self) -> bool {
+        let mut whole = self.failed.is_empty();
         for (_, file) in self.files {
             if let Err(e) = file.finish() {
                 tracing::warn!("a voice's file: {e:#}");
+                whole = false;
             }
         }
+        whole
     }
 }
 
