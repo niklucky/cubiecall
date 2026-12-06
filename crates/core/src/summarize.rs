@@ -298,6 +298,8 @@ impl Provider {
             .copied()
             .chain(newest.iter().map(|m| m.id.as_str()))
             .filter(|c| *c != gone && is_listed(listed, c) && !taken.iter().any(|t| t == c))
+            // OpenRouter's `:batch` copies answer later, in bulk: no use here.
+            .filter(|c| !c.ends_with(":batch"))
             .filter(|c| maker.is_none_or(|m| c.split_once('/').is_some_and(|(cm, _)| cm == m)))
             .collect();
         kind.and_then(|k| candidates.iter().find(|c| words(c).contains(&k)))
@@ -1360,6 +1362,7 @@ mod tests {
             "openai/gpt-4.1-mini",
             "openai/gpt-6-luna",
             "openai/gpt-6.2-mini",
+            "openai/gpt-6.2-mini:batch",
         ]
         .iter()
         .map(|id| Listed {

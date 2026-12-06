@@ -1931,6 +1931,9 @@ impl Settings {
             .collect();
         let chips_empty = chips.is_empty();
         let listing = show_all && self.fields.listing.contains(provider.id);
+        // Until the whole list is on show (not asked, failed, or the address
+        // changed), it can be asked for again.
+        let on_show = show_all && self.live(provider).is_some();
         let mut adding = div()
             .flex()
             .flex_col()
@@ -1961,7 +1964,7 @@ impl Settings {
                     .items_center()
                     .gap(px(4.0))
                     .children(chips)
-                    .when(!show_all || listing, |el| {
+                    .when(!on_show, |el| {
                         el.child(if listing {
                             chip("list-models", "Listing…", false)
                         } else {
