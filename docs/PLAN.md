@@ -218,9 +218,13 @@ Started early (2026-11-03), ahead of Stages 3–6, with open room links. Invite-
 
 ## Stage 10 — LLM summaries
 
-- [ ] `Summarizer` trait: Claude API (`claude-haiku-5-5` / `claude-sonnet-5-5`), plus a local backend (llama.cpp-compatible)
-- [ ] Summaries on demand and at the end of a call, stored in call history
-- [ ] Prompt covers decisions, action items, and highlights per speaker, written in the transcript's language
+Desktop first (2026-12-06): summaries run on the computer that has the call's history, with the user's own key, so the server never sees a transcript.
+
+- [x] ~~`Summarizer` trait: Claude API (`claude-haiku-5-5` / `claude-sonnet-5-5`), plus a local backend (llama.cpp-compatible)~~ — `crates/core/src/summarize.rs`: Anthropic's Messages API, and the OpenAI-compatible chat completions API for OpenAI, DeepSeek, GLM, other services and local servers (Ollama, LM Studio, llama.cpp's server) instead of bundling llama.cpp. Settings › Summaries: provider, model (or the provider's list), key in the Keychain / Credential Manager, address, your own instructions, Test
+- [x] ~~Summaries on demand~~, stored in call history — Home's Summary tab; a call that was only recorded is transcribed on the Mac first (`crates/core/src/recorded.rs`, each voice's file when there are some)
+- [ ] Summaries at the end of a call, if Settings says so
+- [x] ~~Prompt covers decisions, action items, and highlights per speaker, written in the transcript's language~~
+- [ ] Summaries on the iPhone and the web (neither keeps call history with transcripts yet)
 
 **Done when:** a summary of a test call is generated and visible on both desktop and web.
 

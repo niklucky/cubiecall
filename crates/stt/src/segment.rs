@@ -53,6 +53,8 @@ pub(crate) struct Segmenter {
     /// Recent frames before speech, oldest first.
     preroll: VecDeque<(Box<[f32]>, Instant)>,
     speech: Option<Speech>,
+    /// Send drafts while someone talks; a recording needs only the finals.
+    drafts: bool,
 }
 
 impl Segmenter {
@@ -60,6 +62,15 @@ impl Segmenter {
         Self {
             preroll: VecDeque::with_capacity(PREROLL + 1),
             speech: None,
+            drafts: true,
+        }
+    }
+
+    /// Finished utterances only.
+    pub(crate) fn without_drafts() -> Self {
+        Self {
+            drafts: false,
+            ..Self::new()
         }
     }
 
@@ -128,7 +139,11 @@ impl Segmenter {
             });
             return cut;
         }
-        if s.since_draft >= DRAFT_EVERY && s.audio.len() >= MIN_DRAFT * FRAME && s.silent == 0 {
+        if self.drafts
+            && s.since_draft >= DRAFT_EVERY
+            && s.audio.len() >= MIN_DRAFT * FRAME
+            && s.silent == 0
+        {
             s.since_draft = 0;
             s.drafted = true;
             return Some(Cut {

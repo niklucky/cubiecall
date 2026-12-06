@@ -22,6 +22,7 @@ mod fullscreen;
 mod geometry;
 mod handle;
 mod home;
+mod keys;
 #[cfg(target_os = "macos")]
 mod menus;
 mod models;
@@ -47,6 +48,7 @@ mod sign_in;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod store;
+mod summaries;
 #[cfg(test)]
 mod test_support;
 mod text_input;

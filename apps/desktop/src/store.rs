@@ -68,9 +68,83 @@ pub struct HistoryItem {
     /// What you recorded in the call, on this Mac.
     #[serde(default)]
     pub recordings: Vec<RecordingFile>,
-    /// What was said, if the call was transcribed.
+    /// What was said, if the call was transcribed (or its recording was,
+    /// afterwards).
     #[serde(default)]
     pub transcript: Vec<SaidLine>,
+    /// What a language model made of the transcript.
+    #[serde(default)]
+    pub summary: Option<Summary>,
+}
+
+/// A call's summary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Summary {
+    /// Headings start with `## `, list items with `• `.
+    pub text: String,
+    /// The provider's name, as Settings shows it.
+    pub by: String,
+    pub model: String,
+    /// Unix seconds.
+    pub made: u64,
+}
+
+/// Summaries, as set in Settings. The API keys are in the Keychain.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SummarySettings {
+    /// A provider id (`cubie_core::summarize::PROVIDERS`); `None` until
+    /// one is picked.
+    #[serde(default)]
+    pub provider: Option<String>,
+    /// The model and address chosen for each provider, by id.
+    #[serde(default)]
+    pub choices: std::collections::BTreeMap<String, ProviderChoice>,
+    /// Added to the instructions the model gets.
+    #[serde(default)]
+    pub instructions: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderChoice {
+    /// Empty for the provider's default.
+    #[serde(default)]
+    pub model: String,
+    /// Empty for the provider's default.
+    #[serde(default)]
+    pub base_url: String,
+}
+
+impl SummarySettings {
+    pub fn provider(&self) -> Option<&'static cubie_core::summarize::Provider> {
+        self.provider
+            .as_deref()
+            .and_then(cubie_core::summarize::provider)
+    }
+
+    pub fn choice(&self, id: &str) -> ProviderChoice {
+        self.choices.get(id).cloned().unwrap_or_default()
+    }
+
+    /// The model to use with `provider`.
+    pub fn model(&self, provider: &cubie_core::summarize::Provider) -> String {
+        let chosen = self.choice(provider.id).model;
+        if chosen.trim().is_empty() {
+            provider.model.to_owned()
+        } else {
+            chosen.trim().to_owned()
+        }
+    }
+
+    /// Where to send requests for `provider`.
+    pub fn base_url(&self, provider: &cubie_core::summarize::Provider) -> String {
+        let chosen = self.choice(provider.id).base_url;
+        let url = if chosen.trim().is_empty() {
+            provider.base_url
+        } else {
+            chosen.trim()
+        };
+        url.trim_end_matches('/').to_owned()
+    }
 }
 
 /// A line of a call's transcript.
@@ -239,6 +313,8 @@ pub struct Store {
     pub recording: RecordingSettings,
     #[serde(default)]
     pub call: CallSettings,
+    #[serde(default)]
+    pub summaries: SummarySettings,
 }
 
 /// Retain the state and Keychain isolation of older development launches.
@@ -520,6 +596,14 @@ impl Store {
             .expect("unbounded range")
     }
 
+    /// A call, by its room and when it started: what stays the same while
+    /// newer calls push it down the history.
+    pub fn call_mut(&mut self, room_id: &str, started: u64) -> Option<&mut HistoryItem> {
+        self.history
+            .iter_mut()
+            .find(|h| h.room_id == room_id && h.started == started)
+    }
+
     pub fn record(&mut self, ended: &Ended) {
         let started = ended
             .started
@@ -537,6 +621,7 @@ impl Store {
                 events: ended.events.clone(),
                 recordings: ended.recordings.clone(),
                 transcript: ended.transcript.clone(),
+                summary: None,
             },
         );
         self.history.truncate(HISTORY_LIMIT);

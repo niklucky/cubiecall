@@ -1,6 +1,7 @@
 //! A one-line text field, adapted from GPUI's `input.rs` example: IME and
 //! dictation through the platform input handler, selection with mouse and
-//! keys, copy and paste. Enter and Esc are reported as events.
+//! keys, copy and paste. Enter and Esc are reported as events. A secret
+//! field (an API key) shows a star per character and copies nothing.
 
 use std::ops::Range;
 
@@ -77,6 +78,9 @@ pub struct TextInput {
     placeholder: SharedString,
     max_len: usize,
     read_only: bool,
+    /// Shown as stars, never copied; printable ASCII only, so a star
+    /// stands for each byte and offsets in the shown line are the text's.
+    secret: bool,
     selected_range: Range<usize>,
     selection_reversed: bool,
     marked_range: Option<Range<usize>>,
@@ -91,6 +95,25 @@ impl TextInput {
     pub fn with_max_len(mut self, max_len: usize) -> Self {
         self.max_len = max_len;
         self
+    }
+
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    /// What the line shows: the text, or a star per byte of a secret.
+    fn shown(&self) -> SharedString {
+        if self.secret {
+            "*".repeat(self.content.len()).into()
+        } else {
+            self.content.clone()
+        }
+    }
+
+    pub fn set_placeholder(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.placeholder = text.into();
+        cx.notify();
     }
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
@@ -121,6 +144,7 @@ impl TextInput {
             placeholder: placeholder.into(),
             max_len: 64,
             read_only: false,
+            secret: false,
             selected_range: 0..end,
             selection_reversed: false,
             marked_range: None,
@@ -244,7 +268,7 @@ impl TextInput {
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.secret {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -252,7 +276,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &Cut, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.selected_range.is_empty() {
+        if !self.selected_range.is_empty() && !self.secret {
             cx.write_to_clipboard(ClipboardItem::new_string(
                 self.content[self.selected_range.clone()].to_string(),
             ));
@@ -360,7 +384,11 @@ impl TextInput {
         let room = self.max_len.saturating_sub(
             self.content.chars().count() - self.content[range.clone()].chars().count(),
         );
-        let new_text: String = new_text.chars().take(room).collect();
+        let new_text: String = new_text
+            .chars()
+            .filter(|c| !self.secret || c.is_ascii_graphic())
+            .take(room)
+            .collect();
         self.content =
             (self.content[0..range.start].to_owned() + &new_text + &self.content[range.end..])
                 .into();
@@ -489,7 +517,7 @@ impl EntityInputHandler for TextInput {
         _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.shown() {
             return None;
         }
         let range = self.range_from_utf16(&range_utf16);
@@ -525,7 +553,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
         let last_layout = self.last_layout.as_ref()?;
-        if last_layout.text != self.content {
+        if last_layout.text != self.shown() {
             return None;
         }
         Some(self.offset_to_utf16(last_layout.closest_index_for_x(line_point.x)))
@@ -585,7 +613,7 @@ impl Element for TextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let input = self.input.read(cx);
-        let content = input.content.clone();
+        let content = input.shown();
         let selected_range = input.selected_range.clone();
         let cursor = input.cursor_offset();
         let style = window.text_style();

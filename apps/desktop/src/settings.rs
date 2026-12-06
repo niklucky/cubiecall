@@ -6,7 +6,12 @@
 //!   be removed again. "Try it" runs the model on your microphone.
 //! - **Recording**: what Record offers first, each voice in its own file too,
 //!   and the folder.
+//! - **Summaries**: the language model that summarizes calls (Claude,
+//!   OpenAI, DeepSeek, GLM, a local server, or any other OpenAI-compatible
+//!   one), its model, API key (kept in the Keychain) and address, and the
+//!   user's own instructions. Test sends a one-word request.
 
+use cubie_core::summarize::{self, Endpoint, PROVIDERS, Provider};
 use cubie_core::trial::{self, Trial, TrialEvent};
 use cubie_core::{ModelInfo, catalog};
 use gpui::prelude::*;
@@ -20,7 +25,9 @@ use crate::Shell;
 use crate::assets::Icon;
 use crate::models::{Models, State};
 use crate::store;
-use crate::theme::{ACCENT, BG, LINE, RAISED, RAISED_2, TEXT, TEXT_DIM, TEXT_FAINT, white};
+use crate::summaries::Summaries;
+use crate::text_input::{InputEvent, TextInput};
+use crate::theme::{ACCENT, BG, FIELD, LINE, RAISED, RAISED_2, TEXT, TEXT_DIM, TEXT_FAINT, white};
 use crate::ui::{Kind, button};
 
 actions!(settings, [OpenSettings]);
@@ -32,9 +39,24 @@ pub fn bind_keys(cx: &mut App) {
 
 /// Open Settings, or bring it to the front.
 pub fn open(cx: &mut App) {
+    open_at(None, cx);
+}
+
+/// Open Settings on its Summaries tab.
+pub fn open_summaries(cx: &mut App) {
+    open_at(Some(Tab::Summaries), cx);
+}
+
+fn open_at(tab: Option<Tab>, cx: &mut App) {
     for handle in cx.windows() {
         if let Some(existing) = handle.downcast::<Settings>() {
-            let _ = existing.update(cx, |_, window, _| window.activate_window());
+            let _ = existing.update(cx, |settings, window, cx| {
+                if let Some(tab) = tab {
+                    settings.tab = tab;
+                    cx.notify();
+                }
+                window.activate_window()
+            });
             return;
         }
     }
@@ -50,7 +72,15 @@ pub fn open(cx: &mut App) {
         ..Default::default()
     };
     let _ = cx
-        .open_window(options, |_, cx| cx.new(Settings::new))
+        .open_window(options, |_, cx| {
+            cx.new(|cx| {
+                let mut settings = Settings::new(cx);
+                if let Some(tab) = tab {
+                    settings.tab = tab;
+                }
+                settings
+            })
+        })
         .inspect_err(|e| tracing::warn!("open settings: {e:#}"));
 }
 
@@ -59,6 +89,30 @@ enum Tab {
     Transcription,
     Recording,
     Call,
+    Summaries,
+}
+
+/// Test, on the Summaries tab.
+enum Check {
+    Idle,
+    Checking,
+    Works(String),
+    Failed(String),
+}
+
+/// The Summaries tab's fields and what it's waiting for.
+struct SummaryFields {
+    model: Entity<TextInput>,
+    url: Entity<TextInput>,
+    key: Entity<TextInput>,
+    instructions: Entity<TextInput>,
+    /// The provider's models, once listed.
+    listed: Option<Result<Vec<String>, String>>,
+    listing: bool,
+    check: Check,
+    key_error: Option<String>,
+    _save: Option<Task<()>>,
+    _work: Option<Task<()>>,
 }
 
 /// "Try it with your voice".
@@ -78,18 +132,81 @@ pub struct Settings {
     /// What you said in the try: id, text, final.
     tried: Vec<(u64, String, bool)>,
     _trial_task: Option<Task<()>>,
-    _subscriptions: [Subscription; 2],
+    _subscriptions: [Subscription; 6],
+    fields: SummaryFields,
 }
 
 impl Settings {
     fn new(cx: &mut Context<Self>) -> Self {
         let shell = Shell::global(cx);
         let models = Models::global(cx);
+        let fields = {
+            let s = &shell.read(cx).store.summaries;
+            let provider = s.provider();
+            let choice = provider.map(|p| s.choice(p.id)).unwrap_or_default();
+            let instructions = s.instructions.clone();
+            SummaryFields {
+                model: cx.new(|cx| {
+                    TextInput::new(choice.model, model_placeholder(provider), cx).with_max_len(120)
+                }),
+                url: cx.new(|cx| {
+                    TextInput::new(choice.base_url, provider.map_or("", |p| p.base_url), cx)
+                        .with_max_len(300)
+                }),
+                key: cx.new(|cx| {
+                    TextInput::new("", "Paste the API key", cx)
+                        .with_max_len(400)
+                        .secret()
+                }),
+                instructions: cx.new(|cx| {
+                    TextInput::new(
+                        instructions,
+                        "Anything else: \"keep it short\", \"write in English\"…",
+                        cx,
+                    )
+                    .with_max_len(500)
+                }),
+                listed: None,
+                listing: false,
+                check: Check::Idle,
+                key_error: None,
+                _save: None,
+                _work: None,
+            }
+        };
         let subscriptions = [
             cx.observe(&shell, |_, _, cx| cx.notify()),
             cx.observe(&models, |_, _, cx| cx.notify()),
+            cx.subscribe(&fields.model, |this, input, event, cx| {
+                if let InputEvent::Changed = event {
+                    let text = input.read(cx).text().to_owned();
+                    this.edit_choice(cx, |c| c.model = text);
+                }
+            }),
+            cx.subscribe(&fields.url, |this, input, event, cx| {
+                if let InputEvent::Changed = event {
+                    let text = input.read(cx).text().to_owned();
+                    this.edit_choice(cx, |c| c.base_url = text);
+                    this.fields.listed = None;
+                }
+            }),
+            cx.subscribe(&fields.instructions, |this, input, event, cx| {
+                if let InputEvent::Changed = event {
+                    let text = input.read(cx).text().to_owned();
+                    this.edit_summaries(cx, |s| s.instructions = text);
+                }
+            }),
+            cx.subscribe(&fields.key, |this, _, event, cx| match event {
+                InputEvent::Submit => this.save_key(cx),
+                InputEvent::Changed => {
+                    this.fields.key_error = None;
+                    cx.notify();
+                }
+                InputEvent::Cancel => {}
+            }),
         ];
         Self {
+            fields,
             shell,
             models,
             tab: Tab::Transcription,
@@ -181,6 +298,13 @@ impl Settings {
             shell.store.save();
             cx.notify();
         });
+    }
+
+    /// The Summaries tab (snapshot tests).
+    #[cfg(feature = "snapshot")]
+    pub fn show_summaries(&mut self, cx: &mut Context<Self>) {
+        self.tab = Tab::Summaries;
+        cx.notify();
     }
 
     /// The Call tab (snapshot tests).
@@ -403,11 +527,13 @@ impl Render for Settings {
             .when(crate::call::RECORDS_HERE, |el| {
                 el.child(tab("tab-recording", Tab::Recording, "Recording", cx))
             })
-            .child(tab("tab-call", Tab::Call, "Call", cx));
+            .child(tab("tab-call", Tab::Call, "Call", cx))
+            .child(tab("tab-summaries", Tab::Summaries, "Summaries", cx));
         let body = match self.tab {
             Tab::Transcription => self.transcription_pane(cx),
             Tab::Recording => self.recording_pane(cx),
             Tab::Call => self.call_pane(cx),
+            Tab::Summaries => self.summaries_pane(cx),
         };
         div()
             .size_full()
@@ -840,6 +966,381 @@ impl Settings {
             }
         })
         .detach();
+    }
+}
+
+fn model_placeholder(provider: Option<&Provider>) -> String {
+    match provider {
+        Some(p) if !p.model.is_empty() => p.model.to_owned(),
+        Some(p) if p.local => "The model's name, as the server lists it".to_owned(),
+        _ => "Model name".to_owned(),
+    }
+}
+
+/// A one-line field, as on Home's dialogs.
+fn field(input: &Entity<TextInput>) -> Div {
+    div()
+        .h(px(32.0))
+        .flex_1()
+        .min_w_0()
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .rounded(px(8.0))
+        .bg(rgb(FIELD))
+        .border_1()
+        .border_color(rgb(LINE))
+        .child(input.clone())
+}
+
+fn hint(text: impl Into<gpui::SharedString>) -> Div {
+    div()
+        .mt(px(6.0))
+        .text_size(px(11.5))
+        .text_color(rgb(TEXT_FAINT))
+        .child(text.into())
+}
+
+impl Settings {
+    fn edit_summaries(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut store::SummarySettings),
+    ) {
+        self.shell.update(cx, |shell, cx| {
+            f(&mut shell.store.summaries);
+            cx.notify();
+        });
+        self.fields.check = Check::Idle;
+        // Typing doesn't write the whole file for every key.
+        self.fields._save = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+            let _ = this.update(cx, |this, cx| this.shell.read(cx).store.save());
+        }));
+    }
+
+    /// The provider picked: its model and address.
+    fn edit_choice(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut store::ProviderChoice)) {
+        let Some(id) = self.shell.read(cx).store.summaries.provider.clone() else {
+            return;
+        };
+        self.edit_summaries(cx, |s| f(s.choices.entry(id).or_default()));
+    }
+
+    fn pick_provider(&mut self, provider: &'static Provider, cx: &mut Context<Self>) {
+        self.edit_summaries(cx, |s| s.provider = Some(provider.id.to_owned()));
+        let choice = self.shell.read(cx).store.summaries.choice(provider.id);
+        let f = &mut self.fields;
+        f.model.update(cx, |i, cx| {
+            i.set_text(choice.model, cx);
+            i.set_placeholder(model_placeholder(Some(provider)), cx);
+        });
+        f.url.update(cx, |i, cx| {
+            i.set_text(choice.base_url, cx);
+            i.set_placeholder(provider.base_url, cx);
+        });
+        f.key.update(cx, |i, cx| i.set_text("", cx));
+        f.listed = None;
+        f.listing = false;
+        f.key_error = None;
+        f._work = None;
+        f.check = Check::Idle;
+        cx.notify();
+    }
+
+    fn endpoint(&self, cx: &mut Context<Self>) -> Option<Endpoint> {
+        let s = &self.shell.read(cx).store.summaries;
+        let provider = s.provider()?;
+        Some(Endpoint {
+            api: provider.api,
+            base_url: s.base_url(provider),
+            key: crate::keys::load(provider.id),
+            model: s.model(provider),
+        })
+    }
+
+    fn save_key(&mut self, cx: &mut Context<Self>) {
+        let Some(provider) = self.shell.read(cx).store.summaries.provider() else {
+            return;
+        };
+        let key = self.fields.key.read(cx).text().trim().to_owned();
+        if key.is_empty() {
+            return;
+        }
+        match crate::keys::save(provider.id, &key) {
+            Ok(()) => {
+                self.fields.key.update(cx, |i, cx| i.set_text("", cx));
+                self.fields.key_error = None;
+                self.fields.check = Check::Idle;
+                Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, true, cx));
+            }
+            Err(e) => self.fields.key_error = Some(format!("Couldn't save the key: {e}")),
+        }
+        cx.notify();
+    }
+
+    fn remove_key(&mut self, provider: &'static Provider, cx: &mut Context<Self>) {
+        crate::keys::remove(provider.id);
+        self.fields.check = Check::Idle;
+        Summaries::global(cx).update(cx, |s, cx| s.key_changed(provider.id, false, cx));
+        cx.notify();
+    }
+
+    fn list_models(&mut self, cx: &mut Context<Self>) {
+        let Some(endpoint) = self.endpoint(cx) else {
+            return;
+        };
+        self.fields.listing = true;
+        self.fields._work = Some(cx.spawn(async move |this, cx| {
+            let listed = summarize::models(endpoint)
+                .await
+                .map_err(|e| format!("{e:#}"));
+            let _ = this.update(cx, |this, cx| {
+                this.fields.listing = false;
+                this.fields.listed = Some(listed);
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn check(&mut self, cx: &mut Context<Self>) {
+        let Some(endpoint) = self.endpoint(cx) else {
+            return;
+        };
+        let model = endpoint.model.clone();
+        self.fields.check = Check::Checking;
+        self.fields._work = Some(cx.spawn(async move |this, cx| {
+            let result = summarize::check(endpoint).await;
+            let _ = this.update(cx, |this, cx| {
+                this.fields.check = match result {
+                    Ok(()) => Check::Works(model),
+                    Err(e) => Check::Failed(format!("{e:#}")),
+                };
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn summaries_pane(&mut self, cx: &mut Context<Self>) -> Div {
+        let settings = self.shell.read(cx).store.summaries.clone();
+        let provider = settings.provider();
+        let chips: Vec<_> = PROVIDERS
+            .iter()
+            .map(|p| {
+                let on = provider.is_some_and(|c| c.id == p.id);
+                div()
+                    .id(p.id)
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .rounded_full()
+                    .text_size(px(12.0))
+                    .cursor_pointer()
+                    .bg(if on { rgb(TEXT) } else { rgb(RAISED) })
+                    .text_color(if on { rgb(BG) } else { rgb(TEXT) })
+                    .hover(|s| s.opacity(0.88))
+                    .child(p.name)
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_provider(p, cx)))
+            })
+            .collect();
+        let mut pane = div()
+            .pt(px(24.0))
+            .px(px(28.0))
+            .pb(px(28.0))
+            .flex()
+            .flex_col()
+            .child(div().text_size(px(12.5)).text_color(rgb(TEXT_DIM)).child(
+                "After a call, Summary on Home has a language model write up what was said: \
+                 decisions, action items, who said what. The transcript goes from this \
+                 computer straight to the provider you choose, with your own key; a local \
+                 model keeps it on your computer.",
+            ))
+            .child(heading("Provider"))
+            .child(div().flex().flex_wrap().gap(px(6.0)).children(chips));
+        let Some(provider) = provider else {
+            return div().child(pane);
+        };
+        let has_key = Summaries::global(cx).update(cx, |s, _| s.has_key(provider.id));
+
+        // Model, with the provider's list to pick from.
+        let mut models = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(field(&self.fields.model))
+            .child(if self.fields.listing {
+                crate::ui::dimmed_button("list-models", "Listing…", None, Kind::Secondary, false)
+            } else {
+                button("list-models", "List models", None, Kind::Secondary, false)
+                    .on_click(cx.listener(|this, _, _, cx| this.list_models(cx)))
+            });
+        models = div().flex().flex_col().child(models);
+        match &self.fields.listed {
+            Some(Ok(ids)) if ids.is_empty() => {
+                models = models.child(hint("The provider lists no models."))
+            }
+            Some(Ok(ids)) => {
+                let current = settings.model(provider);
+                let ids: Vec<_> = ids
+                    .iter()
+                    .take(40)
+                    .map(|id| {
+                        let on = *id == current;
+                        let picked = id.clone();
+                        div()
+                            .id(gpui::ElementId::Name(format!("model-{id}").into()))
+                            .h(px(22.0))
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(6.0))
+                            .text_size(px(11.5))
+                            .cursor_pointer()
+                            .bg(if on { rgb(TEXT) } else { rgb(RAISED) })
+                            .text_color(if on { rgb(BG) } else { rgb(TEXT_DIM) })
+                            .hover(|s| s.text_color(if on { rgb(BG) } else { rgb(TEXT) }))
+                            .child(id.clone())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let id = picked.clone();
+                                this.fields
+                                    .model
+                                    .update(cx, |i, cx| i.set_text(id.clone(), cx));
+                                this.edit_choice(cx, |c| c.model = id);
+                            }))
+                    })
+                    .collect();
+                models = models.child(
+                    div()
+                        .mt(px(8.0))
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(4.0))
+                        .children(ids),
+                );
+            }
+            Some(Err(e)) => {
+                models = models
+                    .child(hint(format!("Couldn't list the models: {e}")).text_color(rgb(0xff8a80)))
+            }
+            None => {}
+        }
+        pane = pane.child(heading("Model")).child(models);
+
+        // The key, except for a local server.
+        if !provider.local {
+            pane = pane.child(heading("API key"));
+            if has_key {
+                pane = pane.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_color(rgb(TEXT_DIM))
+                                .child(if cfg!(windows) {
+                                    "Saved in Credential Manager"
+                                } else {
+                                    "Saved in the Keychain"
+                                }),
+                        )
+                        .child(
+                            button(
+                                "key-remove",
+                                "Remove",
+                                Some(Icon::Trash),
+                                Kind::Secondary,
+                                true,
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.remove_key(provider, cx)),
+                            ),
+                        ),
+                );
+            } else {
+                pane = pane.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(field(&self.fields.key))
+                        .child(
+                            button("key-save", "Save", None, Kind::Secondary, false)
+                                .on_click(cx.listener(|this, _, _, cx| this.save_key(cx))),
+                        ),
+                );
+                if let Some(e) = &self.fields.key_error {
+                    pane = pane.child(hint(e.clone()).text_color(rgb(0xff8a80)));
+                } else if !provider.keys_at.is_empty() {
+                    let at = provider.keys_at;
+                    pane = pane.child(
+                        div()
+                            .id("keys-at")
+                            .mt(px(6.0))
+                            .text_size(px(11.5))
+                            .text_color(rgb(ACCENT))
+                            .cursor_pointer()
+                            .child("Get an API key ↗")
+                            .on_click(move |_, _, cx| cx.open_url(at)),
+                    );
+                }
+            }
+        }
+
+        pane = pane
+            .child(heading("Address"))
+            .child(div().flex().child(field(&self.fields.url)))
+            .child(hint(if provider.local {
+                "Ollama's address is shown. LM Studio: http://localhost:1234/v1. Give the \
+                 model a context of 32K or more, or a long call won't fit."
+            } else if provider.id == "custom" {
+                "Any OpenAI-compatible API, up to its version: OpenRouter's is \
+                 https://openrouter.ai/api/v1."
+            } else {
+                "Leave it empty for the provider's own."
+            }))
+            .child(heading("Your instructions"))
+            .child(div().flex().child(field(&self.fields.instructions)))
+            .child(hint("Added to what the model is asked for every summary."));
+
+        // Test.
+        let ready = provider.local || provider.id == "custom" || has_key;
+        let (status, failed) = match &self.fields.check {
+            Check::Idle => (None, false),
+            Check::Checking => (Some("Asking…".to_owned()), false),
+            Check::Works(model) => (
+                Some(format!("{model} answered. Summaries are ready.")),
+                false,
+            ),
+            Check::Failed(e) => (Some(e.clone()), true),
+        };
+        let pane = pane.child(heading("Test")).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.0))
+                .child(if ready && !matches!(self.fields.check, Check::Checking) {
+                    button("summaries-test", "Test", None, Kind::Primary, false)
+                        .on_click(cx.listener(|this, _, _, cx| this.check(cx)))
+                } else {
+                    crate::ui::dimmed_button("summaries-test", "Test", None, Kind::Primary, false)
+                })
+                .children(status.map(|s| {
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.0))
+                        .text_color(if failed { rgb(0xff8a80) } else { rgb(TEXT_DIM) })
+                        .child(s)
+                })),
+        );
+        div().child(pane)
     }
 }
 

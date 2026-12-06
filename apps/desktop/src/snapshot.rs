@@ -20,7 +20,9 @@
 //!   stops your recording), `record-screen` (records the synthetic screen;
 //!   needs `CUBIE_FAKE_SCREEN`), `hover-rec` / `record-choice` (the
 //!   capsule's recording row, or its choice of what to record), `recordings`
-//!   (home's Recordings tab), `transcribe` (starts or stops your transcript;
+//!   (home's Recordings tab), `summary` / `summarize` (home's Summary tab,
+//!   or that and Summarize on the selected call), `settings-summaries`
+//!   (Settings on its Summaries tab), `transcribe` (starts or stops your transcript;
 //!   with `CUBIE_MODELS_DIR` pointing at models already downloaded),
 //!   `transcript-window` (opens or closes it), `transcribe-choice` /
 //!   `hover-transcript` (the capsule's rows), `settings`, `ask` (asks the
@@ -315,6 +317,28 @@ fn act(action: &str, cx: &mut App) {
             }
             cx.notify();
         });
+        return;
+    }
+    if action == "summary" || action == "summarize" {
+        for handle in cx.windows() {
+            if let Some(home) = handle.downcast::<crate::home::Home>() {
+                let _ = home.update(cx, |h, _, cx| {
+                    h.show_summary(cx);
+                    if action == "summarize" {
+                        h.summarize(cx);
+                    }
+                });
+            }
+        }
+        return;
+    }
+    if action == "settings-summaries" {
+        crate::settings::open_summaries(cx);
+        for handle in cx.windows() {
+            if let Some(settings) = handle.downcast::<crate::settings::Settings>() {
+                let _ = settings.update(cx, |s, _, cx| s.show_summaries(cx));
+            }
+        }
         return;
     }
     if action == "settings-call" {

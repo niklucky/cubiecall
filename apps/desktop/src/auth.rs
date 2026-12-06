@@ -117,7 +117,7 @@ fn clear(server: &str) {
 /// One per server and data directory, as there, so test instances keep
 /// sessions of their own.
 #[cfg(windows)]
-mod vault {
+pub(crate) mod vault {
     use windows::Win32::Security::Credentials::{
         CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC, CREDENTIALW, CredDeleteW, CredFree,
         CredReadW, CredWriteW,
@@ -141,12 +141,25 @@ mod vault {
     }
 
     pub fn read(server: &str) -> Option<String> {
+        read_named(&target(server))
+    }
+
+    pub fn write(server: &str, token: &str) -> anyhow::Result<()> {
+        write_named(&target(server), token)
+    }
+
+    pub fn delete(server: &str) {
+        delete_named(&target(server))
+    }
+
+    /// The secret in the generic credential `name`.
+    pub(crate) fn read_named(name: &str) -> Option<String> {
         let mut credential: *mut CREDENTIALW = std::ptr::null_mut();
         // SAFETY: on success CredReadW hands us a credential to free with
         // CredFree, its blob `CredentialBlobSize` bytes long.
         unsafe {
             CredReadW(
-                &HSTRING::from(target(server)),
+                &HSTRING::from(name),
                 CRED_TYPE_GENERIC,
                 None,
                 &mut credential,
@@ -164,8 +177,8 @@ mod vault {
         }
     }
 
-    pub fn write(server: &str, token: &str) -> anyhow::Result<()> {
-        let mut name: Vec<u16> = target(server).encode_utf16().chain([0]).collect();
+    pub(crate) fn write_named(name: &str, token: &str) -> anyhow::Result<()> {
+        let mut name: Vec<u16> = name.encode_utf16().chain([0]).collect();
         let mut user: Vec<u16> = "Cubie".encode_utf16().chain([0]).collect();
         let mut blob = token.as_bytes().to_vec();
         let credential = CREDENTIALW {
@@ -183,9 +196,9 @@ mod vault {
         Ok(())
     }
 
-    pub fn delete(server: &str) {
+    pub(crate) fn delete_named(name: &str) {
         // SAFETY: a plain call; a missing credential just fails.
-        let _ = unsafe { CredDeleteW(&HSTRING::from(target(server)), CRED_TYPE_GENERIC, None) };
+        let _ = unsafe { CredDeleteW(&HSTRING::from(name), CRED_TYPE_GENERIC, None) };
     }
 }
 pub(crate) use cubie_core::http::RequestError;
