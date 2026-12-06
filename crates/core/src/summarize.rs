@@ -62,6 +62,12 @@ const fn family(prefix: &'static str, efforts: &'static [&'static str]) -> Famil
 pub const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 const CLAUDE: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+/// GPT-6 and 5.6: thinking can be turned off.
+const GPT_6: &[&str] = &["none", "low", "medium", "high", "xhigh", "max"];
+/// GPT-6.2, 6.1 Sol and 6 Astra always think.
+const GPT_THINKS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+const GPT_5: &[&str] = &["none", "low", "medium", "high", "xhigh"];
+const GPT_PRO: &[&str] = &["medium", "high", "xhigh"];
 
 pub const PROVIDERS: &[Provider] = &[
     Provider {
@@ -93,11 +99,38 @@ pub const PROVIDERS: &[Provider] = &[
         name: "OpenAI",
         api: Api::OpenAi,
         base_url: "https://api.openai.com/v1",
-        models: &["gpt-5.5"],
-        families: &[family(
-            "gpt-5.5",
-            &["none", "low", "medium", "high", "xhigh"],
-        )],
+        // Sol is plenty for notes; Astra the flagship, Terra and Luna cheaper.
+        models: &[
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
+            "gpt-6-luna",
+        ],
+        // Longer prefixes first: `gpt-5.5` would take `gpt-5.5-pro` too.
+        families: &[
+            family("gpt-6.2-astra", GPT_THINKS),
+            family("gpt-6.2-sol", GPT_THINKS),
+            family("gpt-6.1-terra", GPT_6),
+            family("gpt-6.1-sol", GPT_THINKS),
+            family("gpt-6-astra", GPT_THINKS),
+            family("gpt-6-sol", GPT_6),
+            family("gpt-6-luna", GPT_6),
+            family("gpt-5.6-sol", GPT_6),
+            family("gpt-5.6-terra", GPT_6),
+            family("gpt-5.6-luna", GPT_6),
+            family("gpt-5.5-pro", GPT_PRO),
+            family("gpt-5.5", GPT_5),
+            family("gpt-5.4-pro", GPT_PRO),
+            family("gpt-5.4", GPT_5),
+            family("gpt-5.2-pro", GPT_PRO),
+            family("gpt-5.2-codex", &["low", "medium", "high", "xhigh"]),
+            family("gpt-5.2", GPT_5),
+            family("gpt-5.1-codex-max", &["low", "medium", "high", "xhigh"]),
+            family("gpt-5.1-codex", &["low", "medium", "high"]),
+            family("gpt-5.1", &["none", "low", "medium", "high"]),
+            family("gpt-5-pro", &["high"]),
+            family("gpt-5", &["minimal", "low", "medium", "high"]),
+        ],
         local: false,
         keys_at: "https://platform.openai.com/api-keys",
     },
@@ -171,7 +204,7 @@ pub const PROVIDERS: &[Provider] = &[
         models: &[
             "anthropic/claude-sonnet-5.5",
             "google/gemini-4-hydrogen",
-            "openai/gpt-5.5",
+            "openai/gpt-6.2-sol",
             "deepseek/deepseek-v4.1-flash",
         ],
         // OpenRouter lists what each model takes.
@@ -931,8 +964,21 @@ mod tests {
         assert!(p("anthropic").efforts_of("claude-haiku-4-5").is_empty());
         // Unknown: nothing offered, so nothing is sent that could be refused.
         assert!(p("anthropic").efforts_of("claude-opus-50").is_empty());
-        assert_eq!(p("openai").efforts_of("gpt-5.5")[0], "none");
-        assert!(p("openai").efforts_of("gpt-5.4-mini").is_empty());
+        let openai = p("openai");
+        assert_eq!(
+            openai.efforts_of("gpt-6.2-sol"),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(openai.efforts_of("gpt-6-luna")[0], "none");
+        assert_eq!(openai.efforts_of("gpt-5.5")[0], "none");
+        assert_eq!(
+            openai.efforts_of("gpt-5.5-pro"),
+            ["medium", "high", "xhigh"]
+        );
+        assert_eq!(openai.efforts_of("gpt-5.4-mini").len(), 5);
+        assert_eq!(openai.efforts_of("gpt-5.1-codex-max").len(), 4);
+        assert_eq!(openai.efforts_of("gpt-5-mini")[0], "minimal");
+        assert!(openai.efforts_of("gpt-4.1").is_empty());
         assert_eq!(
             p("deepseek").efforts_of("deepseek-v4-pro"),
             ["none", "high", "max"]
