@@ -878,11 +878,11 @@ impl Refused {
     /// The request was invalid for its `max_tokens`, and nothing else: it
     /// was never run, so asking again costs nothing twice.
     fn max_tokens(&self) -> bool {
+        // A `max_tokens` too large is a 400 for it too, but asking again
+        // without it wouldn't help: only one that points to the other field.
         self.status == 400
-            && match self.param.as_deref() {
-                Some(param) => param == "max_tokens",
-                None => self.names_limit,
-            }
+            && self.names_limit
+            && self.param.as_deref().is_none_or(|p| p == "max_tokens")
     }
 }
 
@@ -1405,6 +1405,24 @@ mod tests {
         .unwrap_err();
         server.join().unwrap();
         assert!(e.to_string().contains("filtered"), "{e}");
+    }
+
+    #[test]
+    fn a_limit_too_large_is_not_asked_again() {
+        let (url, server) = serve(
+            400,
+            r#"{"error":{"message":"max_tokens is too large: 4000. This model supports at most 2048.","param":"max_tokens"}}"#,
+        );
+        let e = block(check(Endpoint {
+            api: Api::OpenAi,
+            base_url: url,
+            key: None,
+            model: "m".into(),
+            effort: None,
+        }))
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(e.to_string().contains("too large"), "{e}");
     }
 
     #[test]
