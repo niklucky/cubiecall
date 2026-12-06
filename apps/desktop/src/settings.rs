@@ -192,7 +192,8 @@ impl Settings {
                     this.fields.adding = None;
                     cx.notify();
                 }
-                InputEvent::Changed => {}
+                // What's typed narrows the list.
+                InputEvent::Changed => cx.notify(),
             }),
             cx.subscribe(&fields.url, |this, input, event, cx| {
                 if let InputEvent::Changed = event {
@@ -330,6 +331,22 @@ impl Settings {
         if let Some(provider) = first.and_then(|p| summarize::provider(&p.id)) {
             self.start_adding(provider, cx);
         }
+    }
+
+    /// Snapshot tests: List all models while adding, with `typed` in the
+    /// field if given.
+    #[cfg(feature = "snapshot")]
+    pub fn show_listing(&mut self, typed: Option<&str>, cx: &mut Context<Self>) {
+        let Some(provider) = self.fields.adding.and_then(summarize::provider) else {
+            return;
+        };
+        self.list_models(provider, true, cx);
+        if let Some(typed) = typed {
+            self.fields
+                .new_model
+                .update(cx, |i, cx| i.set_text(typed, cx));
+        }
+        cx.notify();
     }
 
     /// The Call tab (snapshot tests).
@@ -1770,17 +1787,28 @@ impl Settings {
         let typed = self.fields.new_model.read(cx).text().trim().to_owned();
         let show_all = self.fields.show_all.contains(provider.id);
         let mut offered = self.suggestions(provider);
+        let mut narrowed = false;
         if let Some(listed) = self.live(provider).filter(|_| show_all) {
-            for m in listed {
+            // OpenRouter's `:batch` copies answer later, in bulk: no use here.
+            for m in listed.iter().filter(|m| !m.id.ends_with(":batch")) {
                 if !offered.contains(&m.id) {
                     offered.push(m.id.clone());
                 }
             }
+            // Part of a name narrows a long list (OpenRouter's has hundreds);
+            // a whole one, as when a chip was picked, doesn't.
+            let part = typed.to_lowercase();
+            if !part.is_empty() && !offered.contains(&typed) {
+                offered.retain(|o| o.to_lowercase().contains(&part));
+                narrowed = true;
+            }
         }
         offered.retain(|o| !connected.models.iter().any(|m| m.model == *o));
+        const SHOWN: usize = 40;
+        let hidden = offered.len().saturating_sub(SHOWN);
         let chips: Vec<_> = offered
             .into_iter()
-            .take(40)
+            .take(SHOWN)
             .map(|id| {
                 let on = id == typed;
                 let picked = id.clone();
@@ -1793,6 +1821,7 @@ impl Settings {
                 )
             })
             .collect();
+        let chips_empty = chips.is_empty();
         let listing = show_all && self.fields.listing.contains(provider.id);
         let mut adding = div()
             .flex()
@@ -1834,6 +1863,17 @@ impl Settings {
                         })
                     }),
             );
+        if hidden > 0 {
+            adding = adding.child(
+                hint(format!(
+                    "{hidden} more: type part of a name to narrow the list."
+                ))
+                .mt_0(),
+            );
+        } else if narrowed && chips_empty {
+            adding =
+                adding.child(hint(format!("{} lists no model like that.", provider.name)).mt_0());
+        }
         if let Some(Err(e)) = self.fields.listed.get(provider.id).filter(|_| show_all) {
             adding = adding.child(
                 hint(format!("Couldn't list the models: {e}"))

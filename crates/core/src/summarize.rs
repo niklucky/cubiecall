@@ -1,7 +1,8 @@
 //! Call summaries, written by a language model the user picks, with their
 //! own key: Claude through Anthropic's Messages API, and everything else
-//! through the OpenAI-compatible chat completions API that OpenAI, DeepSeek,
-//! GLM (Z.ai) and local servers (Ollama, LM Studio, llama.cpp) all speak.
+//! through the OpenAI-compatible chat completions API that OpenAI, Gemini,
+//! OpenRouter, DeepSeek, GLM (Z.ai) and local servers (Ollama, LM Studio,
+//! llama.cpp) all speak.
 //!
 //! The transcript goes from this computer straight to the provider; the
 //! Cubie server never sees it. Model names change often, so each provider
@@ -129,6 +130,54 @@ pub const PROVIDERS: &[Provider] = &[
         ],
         local: false,
         keys_at: "https://z.ai/manage-apikey/apikey-list",
+    },
+    Provider {
+        id: "gemini",
+        name: "Gemini",
+        api: Api::OpenAi,
+        // Google's OpenAI-compatible API.
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        models: &[
+            "gemini-4-hydrogen",
+            "gemini-4-carbon",
+            "gemini-3.5-flash-lite",
+        ],
+        // Gemini 3 and later can't turn thinking off; 2.5 Flash-Lite can.
+        families: &[
+            family("gemini-4-hydrogen", &["low", "medium", "high", "xhigh"]),
+            family("gemini-4-neon", &["low", "medium", "high", "xhigh"]),
+            family("gemini-4-carbon", &["low", "medium", "high"]),
+            family("gemini-4-argon", &["low", "medium", "high"]),
+            family("gemini-3.8-flash", &["low", "medium", "high"]),
+            family("gemini-3.7-flash", &["low", "medium", "high"]),
+            family("gemini-3.6-flash", &["minimal", "low", "medium", "high"]),
+            family("gemini-3.5-flash", &["minimal", "low", "medium", "high"]),
+            family(
+                "gemini-3.1-flash-lite",
+                &["minimal", "low", "medium", "high"],
+            ),
+            family("gemini-3.1-pro", &["low", "medium", "high"]),
+            family("gemini-2.5-flash-lite", &["none", "low", "medium", "high"]),
+        ],
+        local: false,
+        keys_at: "https://aistudio.google.com/apikey",
+    },
+    Provider {
+        id: "openrouter",
+        name: "OpenRouter",
+        api: Api::OpenAi,
+        base_url: "https://openrouter.ai/api/v1",
+        // Most providers' models under one key, named `<maker>/<model>`.
+        models: &[
+            "anthropic/claude-sonnet-5.5",
+            "google/gemini-4-hydrogen",
+            "openai/gpt-5.5",
+            "deepseek/deepseek-v4.1-flash",
+        ],
+        // OpenRouter lists what each model takes.
+        families: &[],
+        local: false,
+        keys_at: "https://openrouter.ai/settings/keys",
     },
     // Not offered yet: to be tuned and tested (context size, speed).
     // Provider {
@@ -385,8 +434,9 @@ pub fn models(
             listed.extend(page.iter().filter_map(|m| {
                 let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
                 Some(Listed {
-                    id: id.to_owned(),
-                    efforts: efforts_listed(&m["capabilities"]),
+                    // Gemini's say `models/gemini-…`; requests take them bare.
+                    id: id.strip_prefix("models/").unwrap_or(id).to_owned(),
+                    efforts: efforts_listed(m),
                 })
             }));
             match body["last_id"].as_str() {
@@ -401,10 +451,26 @@ pub fn models(
     })
 }
 
-/// The efforts a model takes, from Anthropic's `capabilities`:
-/// `{"effort": {"supported": true, "low": {"supported": true}, …}}`.
-fn efforts_listed(capabilities: &Value) -> Option<Vec<String>> {
-    let effort = capabilities.get("effort")?;
+/// The efforts a listed model takes, where the provider says: Anthropic
+/// in `capabilities` (`{"effort": {"supported": true, "low": {"supported":
+/// true}, …}}`), OpenRouter in `reasoning` (`{"supported_efforts": ["high",
+/// "low"]}`; null for all, missing for none).
+fn efforts_listed(model: &Value) -> Option<Vec<String>> {
+    if let Some(reasoning) = model.get("reasoning").filter(|r| r.is_object()) {
+        let takes = |e: &str| match reasoning.get("supported_efforts") {
+            Some(Value::Array(all)) => all.iter().any(|a| a == e),
+            Some(Value::Null) => e != "none" || reasoning["mandatory"] != true,
+            _ => false,
+        };
+        return Some(
+            EFFORTS
+                .iter()
+                .filter(|e| takes(e))
+                .map(|e| (*e).to_owned())
+                .collect(),
+        );
+    }
+    let effort = model.get("capabilities")?.get("effort")?;
     if effort["supported"] != true {
         return Some(Vec::new());
     }
@@ -523,15 +589,17 @@ async fn send(request: reqwest::RequestBuilder) -> anyhow::Result<Value> {
         return Ok(body);
     }
     // Anthropic: {"error": {"message"}}; OpenAI and most others the same;
-    // some local servers a bare {"error": "…"}.
+    // Gemini sometimes in a list; some local servers a bare {"error": "…"}.
     let said = body["error"]["message"]
         .as_str()
+        .or_else(|| body[0]["error"]["message"].as_str())
         .or_else(|| body["error"].as_str())
         .or_else(|| body["message"].as_str());
     Err(match (status.as_u16(), said) {
         (401 | 403, _) => anyhow::anyhow!("the API key was refused"),
         (404, Some(said)) => anyhow::anyhow!("not found: {said}"),
         (404, None) => anyhow::anyhow!("not found: check the address and the model"),
+        (402, _) => anyhow::anyhow!("the account is out of credit"),
         (429, _) => anyhow::anyhow!("too many requests, or the account is out of credit"),
         (_, Some(said)) => anyhow::anyhow!("{said}"),
         (code, None) => anyhow::anyhow!("the provider answered {code}"),
@@ -787,6 +855,72 @@ mod tests {
     }
 
     #[test]
+    fn lists_openrouter_and_gemini_with_what_each_takes() {
+        let (url, server) = serve(
+            200,
+            r#"{"data":[
+                {"id":"anthropic/claude-sonnet-5.5","reasoning":{"mandatory":true,
+                  "supported_efforts":["max","xhigh","high","medium","low"]}},
+                {"id":"openai/gpt-5.5","reasoning":{"mandatory":false,
+                  "supported_efforts":["xhigh","high","medium","low","none"]}},
+                {"id":"anthropic/claude-opus-4.5","reasoning":{"mandatory":false}},
+                {"id":"deepseek/deepseek-chat"},
+                {"id":"models/gemini-4-hydrogen"}
+            ]}"#,
+        );
+        let listed = block(models(Endpoint {
+            api: Api::OpenAi,
+            base_url: url,
+            key: Some("k".into()),
+            model: String::new(),
+            effort: None,
+        }))
+        .unwrap();
+        server.join().unwrap();
+        let or = provider("openrouter").unwrap();
+        let takes = |m| or.efforts_for(m, Some(&listed));
+        assert_eq!(
+            takes("anthropic/claude-sonnet-5.5"),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(
+            takes("openai/gpt-5.5"),
+            ["none", "low", "medium", "high", "xhigh"]
+        );
+        assert!(takes("anthropic/claude-opus-4.5").is_empty());
+        assert!(takes("deepseek/deepseek-chat").is_empty());
+        // Gemini's `models/` is dropped, so saved names match.
+        assert!(is_listed(&listed, "gemini-4-hydrogen"));
+        assert_eq!(
+            provider("gemini")
+                .unwrap()
+                .efforts_for("gemini-4-hydrogen", Some(&listed)),
+            ["low", "medium", "high", "xhigh"]
+        );
+    }
+
+    #[test]
+    fn gemini_errors_in_a_list() {
+        let (url, server) = serve(
+            400,
+            r#"[{"error":{"code":400,"message":"API key not valid. Please pass a valid API key.","status":"INVALID_ARGUMENT"}}]"#,
+        );
+        let e = block(check(Endpoint {
+            api: Api::OpenAi,
+            base_url: url,
+            key: Some("k".into()),
+            model: "gemini-4-hydrogen".into(),
+            effort: None,
+        }))
+        .unwrap_err();
+        server.join().unwrap();
+        assert_eq!(
+            e.to_string(),
+            "API key not valid. Please pass a valid API key."
+        );
+    }
+
+    #[test]
     fn efforts_by_family() {
         let p = |id| provider(id).unwrap();
         assert_eq!(p("anthropic").efforts_of("claude-opus-5-5").len(), 5);
@@ -805,6 +939,14 @@ mod tests {
         );
         assert_eq!(p("glm").efforts_of("glm-5.3-flash"), ["low", "high", "max"]);
         assert!(p("glm").efforts_of("glm-5.1").is_empty());
+        assert_eq!(
+            p("gemini").efforts_of("gemini-3.5-flash-lite")[0],
+            "minimal"
+        );
+        assert_eq!(
+            p("gemini").efforts_of("gemini-4-carbon"),
+            ["low", "medium", "high"]
+        );
         for provider in PROVIDERS {
             for f in provider.families {
                 assert!(

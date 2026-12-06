@@ -23,7 +23,8 @@
 //!   (home's Recordings tab), `summary` / `summarize` (home's Summary tab,
 //!   or that and Summarize on the selected call), `settings-summaries`
 //!   (Settings on its Summaries tab), `add-model` (there, Add model under
-//!   the first provider), `transcribe` (starts or stops your transcript;
+//!   the first provider), `list-models` / `list-models=<part of a name>`
+//!   (then List all models…, narrowed), `transcribe` (starts or stops your transcript;
 //!   with `CUBIE_MODELS_DIR` pointing at models already downloaded),
 //!   `transcript-window` (opens or closes it), `transcribe-choice` /
 //!   `hover-transcript` (the capsule's rows), `settings`, `ask` (asks the
@@ -329,6 +330,17 @@ fn act(action: &str, cx: &mut App) {
                         h.summarize(cx);
                     }
                 });
+            }
+        }
+        return;
+    }
+    if let Some(typed) = action
+        .strip_prefix("list-models")
+        .map(|rest| rest.strip_prefix('=').filter(|t| !t.is_empty()))
+    {
+        for handle in cx.windows() {
+            if let Some(settings) = handle.downcast::<crate::settings::Settings>() {
+                let _ = settings.update(cx, |s, _, cx| s.show_listing(typed, cx));
             }
         }
         return;
