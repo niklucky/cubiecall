@@ -34,14 +34,33 @@ pub struct Provider {
     /// Models to offer, the usual choice first. Others can be typed in, or
     /// picked from what [`models`] lists.
     pub models: &'static [&'static str],
-    /// The efforts the API takes, least first; empty if it takes none.
-    /// Unset, the model's own default applies and nothing is sent.
-    pub efforts: &'static [&'static str],
+    /// What each family of models takes as effort (Anthropic's
+    /// `output_config.effort`, everyone else's `reasoning_effort`), for when
+    /// the provider doesn't say itself. A model in none takes none: nothing
+    /// is sent, and the model's own default applies.
+    pub families: &'static [Family],
     /// Runs on this computer (or the user's own network): no key needed.
     pub local: bool,
     /// Where to get an API key.
     pub keys_at: &'static str,
 }
+
+/// Models whose id is `prefix`, or starts with it and a dash, and the
+/// efforts they take, least first.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Family {
+    pub prefix: &'static str,
+    pub efforts: &'static [&'static str],
+}
+
+const fn family(prefix: &'static str, efforts: &'static [&'static str]) -> Family {
+    Family { prefix, efforts }
+}
+
+/// Every effort any provider takes, least first: the order chips are shown in.
+pub const EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+const CLAUDE: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 pub const PROVIDERS: &[Provider] = &[
     Provider {
@@ -51,8 +70,20 @@ pub const PROVIDERS: &[Provider] = &[
         base_url: "https://api.anthropic.com",
         // Sonnet is plenty for notes; Opus for those who want it.
         models: &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
-        // `output_config.effort`.
-        efforts: &["low", "medium", "high", "xhigh", "max"],
+        // Anthropic lists each model's efforts too, and that wins.
+        families: &[
+            family("claude-haiku-4", &[]),
+            family("claude-opus-4-5", &["low", "medium", "high"]),
+            family("claude-opus-4-6", &["low", "medium", "high", "max"]),
+            family("claude-sonnet-4-6", &["low", "medium", "high", "max"]),
+            family("claude-opus-4-7", CLAUDE),
+            family("claude-opus-4-8", CLAUDE),
+            family("claude-opus-5", CLAUDE),
+            family("claude-sonnet-5", CLAUDE),
+            family("claude-haiku-5", CLAUDE),
+            family("claude-fable-5", CLAUDE),
+            family("claude-mythos-5", CLAUDE),
+        ],
         local: false,
         keys_at: "https://platform.claude.com/settings/keys",
     },
@@ -62,8 +93,10 @@ pub const PROVIDERS: &[Provider] = &[
         api: Api::OpenAi,
         base_url: "https://api.openai.com/v1",
         models: &["gpt-5.5"],
-        // `reasoning_effort`, as reasoning models take it.
-        efforts: &["low", "medium", "high"],
+        families: &[family(
+            "gpt-5.5",
+            &["none", "low", "medium", "high", "xhigh"],
+        )],
         local: false,
         keys_at: "https://platform.openai.com/api-keys",
     },
@@ -72,8 +105,13 @@ pub const PROVIDERS: &[Provider] = &[
         name: "DeepSeek",
         api: Api::OpenAi,
         base_url: "https://api.deepseek.com",
-        models: &["deepseek-v4-flash", "deepseek-v4-pro"],
-        efforts: &[],
+        models: &["deepseek-flash", "deepseek-v4-pro"],
+        // Pro takes `low` as `high`.
+        families: &[
+            family("deepseek-flash", &["none", "low", "high", "max"]),
+            family("deepseek-v4-flash", &["none", "low", "high", "max"]),
+            family("deepseek-v4-pro", &["none", "high", "max"]),
+        ],
         local: false,
         keys_at: "https://platform.deepseek.com/api_keys",
     },
@@ -82,8 +120,13 @@ pub const PROVIDERS: &[Provider] = &[
         name: "GLM",
         api: Api::OpenAi,
         base_url: "https://api.z.ai/api/paas/v4",
-        models: &["glm-5.3"],
-        efforts: &[],
+        models: &["glm-5.4", "glm-5.3-flash"],
+        // Older ones only turn thinking on and off.
+        families: &[
+            family("glm-5.4", &["low", "high", "max"]),
+            family("glm-5.3", &["low", "high", "max"]),
+            family("glm-5.2", &["none", "high", "max"]),
+        ],
         local: false,
         keys_at: "https://z.ai/manage-apikey/apikey-list",
     },
@@ -94,7 +137,7 @@ pub const PROVIDERS: &[Provider] = &[
     //     api: Api::OpenAi,
     //     base_url: "http://localhost:11434/v1",
     //     models: &[],
-    //     efforts: &[],
+    //     families: &[],
     //     local: true,
     //     keys_at: "",
     // },
@@ -104,7 +147,7 @@ pub const PROVIDERS: &[Provider] = &[
         api: Api::OpenAi,
         base_url: "",
         models: &[],
-        efforts: &[],
+        families: &[],
         local: false,
         keys_at: "",
     },
@@ -112,6 +155,99 @@ pub const PROVIDERS: &[Provider] = &[
 
 pub fn provider(id: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.id == id)
+}
+
+impl Provider {
+    /// What `model` takes as effort, by its family; empty if none or unknown.
+    pub fn efforts_of(&self, model: &str) -> &'static [&'static str] {
+        self.families
+            .iter()
+            .find(|f| {
+                model == f.prefix
+                    || model
+                        .strip_prefix(f.prefix)
+                        .is_some_and(|rest| rest.starts_with('-'))
+            })
+            .map_or(&[], |f| f.efforts)
+    }
+
+    /// What `model` takes as effort: as the provider lists it if it says,
+    /// else by its family.
+    pub fn efforts_for(&self, model: &str, listed: Option<&[Listed]>) -> Vec<String> {
+        let live = listed
+            .and_then(|l| find_listed(l, model))
+            .and_then(|m| m.efforts.clone());
+        live.unwrap_or_else(|| {
+            self.efforts_of(model)
+                .iter()
+                .map(|e| (*e).to_owned())
+                .collect()
+        })
+    }
+
+    /// A model to take the place of `gone`, which the provider no longer
+    /// lists: one of the same kind (Opus, Flash, mini…) if there is one,
+    /// else the usual one. Never one in `taken`.
+    pub fn successor(&self, gone: &str, listed: &[Listed], taken: &[String]) -> Option<String> {
+        const KINDS: &[&str] = &[
+            "opus", "sonnet", "haiku", "fable", "flash", "pro", "mini", "nano",
+        ];
+        let words = |id: &str| -> Vec<String> {
+            id.split(['-', '.', ':', '/', '_'])
+                .map(str::to_lowercase)
+                .collect()
+        };
+        let kind = words(gone)
+            .into_iter()
+            .find(|w| KINDS.contains(&w.as_str()));
+        let candidates: Vec<&str> = self
+            .models
+            .iter()
+            .copied()
+            .chain(listed.iter().map(|m| m.id.as_str()))
+            .filter(|c| *c != gone && is_listed(listed, c) && !taken.iter().any(|t| t == c))
+            .collect();
+        kind.and_then(|k| candidates.iter().find(|c| words(c).contains(&k)))
+            .or_else(|| candidates.iter().find(|c| self.models.contains(c)))
+            .map(|c| (*c).to_owned())
+    }
+}
+
+/// A model as its provider lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub id: String,
+    /// The efforts it takes, least first, when the provider says (Anthropic
+    /// does); `None` when it doesn't.
+    pub efforts: Option<Vec<String>>,
+}
+
+/// `model` is among what the provider lists.
+pub fn is_listed(listed: &[Listed], model: &str) -> bool {
+    find_listed(listed, model).is_some()
+}
+
+/// `model` as the provider lists it: by its id, or as the alias of a dated
+/// one (`claude-haiku-4-5` for `claude-haiku-4-5-20251001`).
+pub fn find_listed<'a>(listed: &'a [Listed], model: &str) -> Option<&'a Listed> {
+    // `20251001`, or OpenAI's `2025-10-01`.
+    let date = |d: &str| {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        match d.len() {
+            8 => digits(d),
+            10 => d.split('-').map(str::len).eq([4, 2, 2]) && d.split('-').all(digits),
+            _ => false,
+        }
+    };
+    let dated = |m: &&Listed| {
+        m.id.strip_prefix(model)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(date)
+    };
+    listed
+        .iter()
+        .find(|m| m.id == model)
+        .or_else(|| listed.iter().find(dated))
 }
 
 /// Where a request goes, as set up in Settings.
@@ -122,8 +258,7 @@ pub struct Endpoint {
     pub base_url: String,
     pub key: Option<String>,
     pub model: String,
-    /// One of the provider's [`Provider::efforts`]; `None` for the model's
-    /// default.
+    /// One of the efforts the model takes; `None` for its default.
     pub effort: Option<String>,
 }
 
@@ -223,29 +358,63 @@ pub fn check(endpoint: Endpoint) -> impl Future<Output = anyhow::Result<()>> + S
     })
 }
 
-/// The models the provider offers, sorted.
+/// The models the provider offers, sorted by id.
 pub fn models(
     endpoint: Endpoint,
-) -> impl Future<Output = anyhow::Result<Vec<String>>> + Send + 'static {
+) -> impl Future<Output = anyhow::Result<Vec<Listed>>> + Send + 'static {
     on_runtime(async move {
-        let url = match endpoint.api {
-            Api::Anthropic => format!("{}/v1/models?limit=100", endpoint.base_url),
-            Api::OpenAi => format!("{}/models", endpoint.base_url),
-        };
-        let request = authorized(client()?.get(url), &endpoint).timeout(Duration::from_secs(20));
-        let body = send(request).await?;
-        let mut ids: Vec<String> = body["data"]
-            .as_array()
-            // Ollama's own API, for a base URL without /v1.
-            .or_else(|| body["models"].as_array())
-            .context("no list of models in the answer")?
-            .iter()
-            .filter_map(|m| m["id"].as_str().or_else(|| m["name"].as_str()))
-            .map(str::to_owned)
-            .collect();
-        ids.sort();
-        Ok(ids)
+        let mut listed = Vec::new();
+        let mut after: Option<String> = None;
+        // Anthropic's comes in pages; a few are plenty.
+        for _ in 0..5 {
+            let url = match (endpoint.api, &after) {
+                (Api::Anthropic, None) => format!("{}/v1/models?limit=100", endpoint.base_url),
+                (Api::Anthropic, Some(id)) => {
+                    format!("{}/v1/models?limit=100&after_id={id}", endpoint.base_url)
+                }
+                (Api::OpenAi, _) => format!("{}/models", endpoint.base_url),
+            };
+            let request =
+                authorized(client()?.get(url), &endpoint).timeout(Duration::from_secs(20));
+            let body = send(request).await?;
+            let page = body["data"]
+                .as_array()
+                // Ollama's own API, for a base URL without /v1.
+                .or_else(|| body["models"].as_array())
+                .context("no list of models in the answer")?;
+            listed.extend(page.iter().filter_map(|m| {
+                let id = m["id"].as_str().or_else(|| m["name"].as_str())?;
+                Some(Listed {
+                    id: id.to_owned(),
+                    efforts: efforts_listed(&m["capabilities"]),
+                })
+            }));
+            match body["last_id"].as_str() {
+                Some(last) if endpoint.api == Api::Anthropic && body["has_more"] == true => {
+                    after = Some(last.to_owned())
+                }
+                _ => break,
+            }
+        }
+        listed.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(listed)
     })
+}
+
+/// The efforts a model takes, from Anthropic's `capabilities`:
+/// `{"effort": {"supported": true, "low": {"supported": true}, …}}`.
+fn efforts_listed(capabilities: &Value) -> Option<Vec<String>> {
+    let effort = capabilities.get("effort")?;
+    if effort["supported"] != true {
+        return Some(Vec::new());
+    }
+    Some(
+        EFFORTS
+            .iter()
+            .filter(|e| effort[**e]["supported"] == true)
+            .map(|e| (*e).to_owned())
+            .collect(),
+    )
 }
 
 /// Runs `f` on the app's tokio runtime, so any executor can await it.
@@ -568,9 +737,132 @@ mod tests {
             effort: None,
         }))
         .unwrap();
+        let ids: Vec<_> = ids.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["llama3.2", "qwen3:8b"]);
         let (head, _) = server.join().unwrap();
         assert!(head.starts_with("GET /v1/models "), "{head}");
+    }
+
+    #[test]
+    fn lists_claude_with_what_each_takes() {
+        let (url, server) = serve(
+            200,
+            r#"{"data":[
+                {"id":"claude-sonnet-5-5","capabilities":{"effort":{"supported":true,
+                  "low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},
+                  "xhigh":{"supported":true},"max":{"supported":true}}}},
+                {"id":"claude-haiku-4-5-20251001","capabilities":{"effort":{"supported":false}}},
+                {"id":"claude-opus-4-5-20251101","capabilities":{"effort":{"supported":true,
+                  "low":{"supported":true},"medium":{"supported":true},"high":{"supported":true},
+                  "xhigh":{"supported":false},"max":{"supported":false}}}}
+            ],"has_more":false,"last_id":"claude-opus-4-5-20251101"}"#,
+        );
+        let listed = block(models(Endpoint {
+            api: Api::Anthropic,
+            base_url: url,
+            key: Some("k".into()),
+            model: String::new(),
+            effort: None,
+        }))
+        .unwrap();
+        let (head, _) = server.join().unwrap();
+        assert!(head.starts_with("GET /v1/models?limit=100 "), "{head}");
+        let claude = provider("anthropic").unwrap();
+        assert_eq!(
+            claude.efforts_for("claude-sonnet-5-5", Some(&listed)),
+            ["low", "medium", "high", "xhigh", "max"]
+        );
+        // By its alias; the provider says it takes none.
+        assert!(is_listed(&listed, "claude-haiku-4-5"));
+        assert!(
+            claude
+                .efforts_for("claude-haiku-4-5", Some(&listed))
+                .is_empty()
+        );
+        assert_eq!(
+            claude.efforts_for("claude-opus-4-5", Some(&listed)),
+            ["low", "medium", "high"]
+        );
+        assert!(!is_listed(&listed, "claude-opus-4"));
+    }
+
+    #[test]
+    fn efforts_by_family() {
+        let p = |id| provider(id).unwrap();
+        assert_eq!(p("anthropic").efforts_of("claude-opus-5-5").len(), 5);
+        assert_eq!(
+            p("anthropic").efforts_of("claude-opus-4-6"),
+            ["low", "medium", "high", "max"]
+        );
+        assert!(p("anthropic").efforts_of("claude-haiku-4-5").is_empty());
+        // Unknown: nothing offered, so nothing is sent that could be refused.
+        assert!(p("anthropic").efforts_of("claude-opus-50").is_empty());
+        assert_eq!(p("openai").efforts_of("gpt-5.5")[0], "none");
+        assert!(p("openai").efforts_of("gpt-5.4-mini").is_empty());
+        assert_eq!(
+            p("deepseek").efforts_of("deepseek-v4-pro"),
+            ["none", "high", "max"]
+        );
+        assert_eq!(p("glm").efforts_of("glm-5.3-flash"), ["low", "high", "max"]);
+        assert!(p("glm").efforts_of("glm-5.1").is_empty());
+        for provider in PROVIDERS {
+            for f in provider.families {
+                assert!(
+                    f.efforts.iter().all(|e| EFFORTS.contains(e)),
+                    "{}",
+                    f.prefix
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_retired_model_has_a_successor_of_its_kind() {
+        let listed: Vec<Listed> = ["claude-haiku-5-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+            .iter()
+            .map(|id| Listed {
+                id: (*id).into(),
+                efforts: None,
+            })
+            .collect();
+        let claude = provider("anthropic").unwrap();
+        let none: &[String] = &[];
+        assert_eq!(
+            claude
+                .successor("claude-opus-4-1", &listed, none)
+                .as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(
+            claude
+                .successor("claude-3-5-haiku-latest", &listed, none)
+                .as_deref(),
+            Some("claude-haiku-5-5")
+        );
+        // Of no kind: the usual one; never one already added.
+        assert_eq!(
+            claude
+                .successor("claude-2", &listed, &["claude-sonnet-5-5".into()])
+                .as_deref(),
+            Some("claude-opus-5-5")
+        );
+        let deepseek = provider("deepseek").unwrap();
+        let listed = vec![
+            Listed {
+                id: "deepseek-flash".into(),
+                efforts: None,
+            },
+            Listed {
+                id: "deepseek-v4-pro".into(),
+                efforts: None,
+            },
+        ];
+        assert_eq!(
+            deepseek
+                .successor("deepseek-v4-flash", &listed, none)
+                .as_deref(),
+            Some("deepseek-flash")
+        );
     }
 
     #[test]

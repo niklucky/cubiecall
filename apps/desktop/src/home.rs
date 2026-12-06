@@ -1546,7 +1546,13 @@ impl Home {
             let effort = summary
                 .effort
                 .as_ref()
-                .map(|e| format!(" · {e} effort"))
+                .map(|e| match e.as_str() {
+                    "none" => " · no thinking".to_owned(),
+                    e => format!(
+                        " · {} effort",
+                        crate::summaries::effort_label(e).to_lowercase()
+                    ),
+                })
                 .unwrap_or_default();
             let meta = format!(
                 "{} · {}{effort} · {} {}",

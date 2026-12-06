@@ -297,6 +297,20 @@ impl Summaries {
     }
 }
 
+/// An effort as people read it.
+pub fn effort_label(effort: &str) -> &str {
+    match effort {
+        "none" => "No thinking",
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra high",
+        "max" => "Max",
+        other => other,
+    }
+}
+
 /// A request to `chosen`, with its provider's key.
 pub fn endpoint_of(chosen: &store::Chosen) -> Endpoint {
     Endpoint {
