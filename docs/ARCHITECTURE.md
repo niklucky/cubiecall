@@ -34,7 +34,7 @@ Desktop (macOS, Windows test builds, then Linux), a web client, and phones (iOS 
 | Backend | Rust: Axum, tokio, sqlx + SQLite |
 | Shared types | `crates/protocol` (serde), with TypeScript types generated for web |
 | Speech-to-text | `crates/stt`: Silero VAD and Parakeet TDT v3 or Qwen3-ASR 0.6B, both run by transcribe.cpp (ggml, Metal) |
-| Summaries | `crates/core/src/summarize.rs`, on the desktop with the user's own key: Anthropic's Messages API, or the OpenAI-compatible chat completions API (OpenAI, DeepSeek, GLM, local servers such as Ollama). A recording without a transcript is transcribed first (`recorded.rs`) |
+| Summaries | `crates/core/src/summarize.rs`, on the desktop with the user's own key: Anthropic's Messages API, or the OpenAI-compatible chat completions API (OpenAI, DeepSeek, GLM, others; local servers such as Ollama are hidden for now), with a model and effort chosen per provider. A recording without a transcript is transcribed first (`recorded.rs`) |
 
 ## Repo layout
 

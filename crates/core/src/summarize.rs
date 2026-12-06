@@ -29,9 +29,14 @@ pub struct Provider {
     pub id: &'static str,
     pub name: &'static str,
     pub api: Api,
+    /// Empty: the user gives one.
     pub base_url: &'static str,
-    /// What to use until the user picks another; empty to ask.
-    pub model: &'static str,
+    /// Models to offer, the usual choice first. Others can be typed in, or
+    /// picked from what [`models`] lists.
+    pub models: &'static [&'static str],
+    /// The efforts the API takes, least first; empty if it takes none.
+    /// Unset, the model's own default applies and nothing is sent.
+    pub efforts: &'static [&'static str],
     /// Runs on this computer (or the user's own network): no key needed.
     pub local: bool,
     /// Where to get an API key.
@@ -44,7 +49,10 @@ pub const PROVIDERS: &[Provider] = &[
         name: "Claude",
         api: Api::Anthropic,
         base_url: "https://api.anthropic.com",
-        model: "claude-opus-5-5",
+        // Sonnet is plenty for notes; Opus for those who want it.
+        models: &["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+        // `output_config.effort`.
+        efforts: &["low", "medium", "high", "xhigh", "max"],
         local: false,
         keys_at: "https://platform.claude.com/settings/keys",
     },
@@ -53,7 +61,9 @@ pub const PROVIDERS: &[Provider] = &[
         name: "OpenAI",
         api: Api::OpenAi,
         base_url: "https://api.openai.com/v1",
-        model: "gpt-5.5",
+        models: &["gpt-5.5"],
+        // `reasoning_effort`, as reasoning models take it.
+        efforts: &["low", "medium", "high"],
         local: false,
         keys_at: "https://platform.openai.com/api-keys",
     },
@@ -62,7 +72,8 @@ pub const PROVIDERS: &[Provider] = &[
         name: "DeepSeek",
         api: Api::OpenAi,
         base_url: "https://api.deepseek.com",
-        model: "deepseek-v4-flash",
+        models: &["deepseek-v4-flash", "deepseek-v4-pro"],
+        efforts: &[],
         local: false,
         keys_at: "https://platform.deepseek.com/api_keys",
     },
@@ -71,25 +82,29 @@ pub const PROVIDERS: &[Provider] = &[
         name: "GLM",
         api: Api::OpenAi,
         base_url: "https://api.z.ai/api/paas/v4",
-        model: "glm-5.3",
+        models: &["glm-5.3"],
+        efforts: &[],
         local: false,
         keys_at: "https://z.ai/manage-apikey/apikey-list",
     },
-    Provider {
-        id: "local",
-        name: "Local model",
-        api: Api::OpenAi,
-        base_url: "http://localhost:11434/v1",
-        model: "",
-        local: true,
-        keys_at: "",
-    },
+    // Not offered yet: to be tuned and tested (context size, speed).
+    // Provider {
+    //     id: "local",
+    //     name: "Local model",
+    //     api: Api::OpenAi,
+    //     base_url: "http://localhost:11434/v1",
+    //     models: &[],
+    //     efforts: &[],
+    //     local: true,
+    //     keys_at: "",
+    // },
     Provider {
         id: "custom",
         name: "Other",
         api: Api::OpenAi,
         base_url: "",
-        model: "",
+        models: &[],
+        efforts: &[],
         local: false,
         keys_at: "",
     },
@@ -107,6 +122,9 @@ pub struct Endpoint {
     pub base_url: String,
     pub key: Option<String>,
     pub model: String,
+    /// One of the provider's [`Provider::efforts`]; `None` for the model's
+    /// default.
+    pub effort: Option<String>,
 }
 
 /// The call being summarized.
@@ -266,6 +284,9 @@ async fn complete(
                 "system": system,
                 "messages": [{"role": "user", "content": user}],
             });
+            if let Some(effort) = &endpoint.effort {
+                body["output_config"] = json!({ "effort": effort });
+            }
             let mut request = http.post(format!("{}/v1/messages", endpoint.base_url));
             // A declined request is retried on another model by the API.
             if FALLBACKS.contains(&endpoint.model.as_str()) {
@@ -287,13 +308,16 @@ async fn complete(
             Ok(text)
         }
         Api::OpenAi => {
-            let body = json!({
+            let mut body = json!({
                 "model": endpoint.model,
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
             });
+            if let Some(effort) = &endpoint.effort {
+                body["reasoning_effort"] = json!(effort);
+            }
             let request = http.post(format!("{}/chat/completions", endpoint.base_url));
             let answer = send(authorized(request, endpoint).json(&body)).await?;
             let choice = &answer["choices"][0];
@@ -446,6 +470,7 @@ mod tests {
                 base_url: format!("{url}/v1"),
                 key: Some("sk-test".into()),
                 model: "deepseek-v4-flash".into(),
+                effort: None,
             },
             call(),
         ))
@@ -459,6 +484,7 @@ mod tests {
         );
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["model"], "deepseek-v4-flash");
+        assert!(body.get("reasoning_effort").is_none());
         assert!(
             body["messages"][0]["content"]
                 .as_str()
@@ -484,7 +510,8 @@ mod tests {
                 api: Api::Anthropic,
                 base_url: url,
                 key: Some("sk-ant".into()),
-                model: "claude-opus-5-5".into(),
+                model: "claude-sonnet-5-5".into(),
+                effort: Some("low".into()),
             },
             call(),
         ))
@@ -498,6 +525,8 @@ mod tests {
         assert!(head.contains("anthropic-beta: server-side-fallback-2026-07-01"));
         let body: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(body["fallbacks"], "default");
+        assert_eq!(body["model"], "claude-sonnet-5-5");
+        assert_eq!(body["output_config"]["effort"], "low");
         assert!(body.get("temperature").is_none());
     }
 
@@ -509,18 +538,23 @@ mod tests {
             base_url: url,
             key: Some("wrong".into()),
             model: "claude-haiku-5-5".into(),
+            effort: None,
         };
         let e = block(check(endpoint)).unwrap_err();
         assert_eq!(e.to_string(), "the API key was refused");
-        let (url, _server) = serve(400, r#"{"error":"model 'nope' not found"}"#);
+        let (url, server) = serve(400, r#"{"error":"model 'nope' not found"}"#);
         let endpoint = Endpoint {
             api: Api::OpenAi,
             base_url: url,
             key: None,
             model: "nope".into(),
+            effort: Some("high".into()),
         };
         let e = block(check(endpoint)).unwrap_err();
         assert_eq!(e.to_string(), "model 'nope' not found");
+        let (_, body) = server.join().unwrap();
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["reasoning_effort"], "high");
     }
 
     #[test]
@@ -531,6 +565,7 @@ mod tests {
             base_url: format!("{url}/v1"),
             key: None,
             model: String::new(),
+            effort: None,
         }))
         .unwrap();
         assert_eq!(ids, ["llama3.2", "qwen3:8b"]);

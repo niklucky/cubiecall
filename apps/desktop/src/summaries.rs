@@ -50,7 +50,7 @@ impl Global for GlobalSummaries {}
 pub enum Blocked {
     /// Nothing was transcribed or recorded.
     Nothing,
-    /// No provider (or no key for it) in Settings.
+    /// No model set up for summaries (or no key for its provider).
     NoProvider,
     /// The recording needs this speech model on this computer.
     NoSpeechModel(&'static cubie_core::ModelInfo),
@@ -96,12 +96,14 @@ impl Summaries {
     pub fn blocked(&mut self, item: &HistoryItem, cx: &App) -> Option<Blocked> {
         let store = &Shell::global(cx).read(cx).store;
         let settings = &store.summaries;
-        let provider = match settings.provider() {
-            Some(p) if p.local || p.id == "custom" || self.has_key(p.id) => p,
+        match settings.summarizer() {
+            Some(c)
+                if !c.setup.model.trim().is_empty()
+                    && !c.base_url.is_empty()
+                    && (c.provider.local
+                        || c.provider.id == "custom"
+                        || self.has_key(c.provider.id)) => {}
             _ => return Some(Blocked::NoProvider),
-        };
-        if settings.model(provider).is_empty() || settings.base_url(provider).is_empty() {
-            return Some(Blocked::NoProvider);
         }
         if !item.transcript.is_empty() {
             return None;
@@ -141,21 +143,16 @@ impl Summaries {
                 s.args.name.clone(),
             )
         };
-        let Some(provider) = settings.provider() else {
+        let Some(chosen) = settings.summarizer() else {
             self.fail(
                 key,
-                "Choose a model for summaries in Settings first.".into(),
+                "Set up a model for summaries in Settings first.".into(),
                 cx,
             );
             return;
         };
-        let endpoint = Endpoint {
-            api: provider.api,
-            base_url: settings.base_url(provider),
-            key: crate::keys::load(provider.id),
-            model: settings.model(provider),
-        };
-        let by = provider.name;
+        let endpoint = endpoint_of(&chosen);
+        let by = chosen.provider.name;
         let instructions = settings.instructions.clone();
         let needs_transcript = item.transcript.is_empty();
         let stage = if needs_transcript {
@@ -254,7 +251,7 @@ impl Summaries {
                     return;
                 }
             }
-            let model = endpoint.model.clone();
+            let (model, effort) = (endpoint.model.clone(), endpoint.effort.clone());
             let call = call_info(&item, &transcript, &me, instructions);
             let result = summarize::summarize(endpoint, call).await;
             let _ = this.update(cx, |this, cx| {
@@ -273,6 +270,7 @@ impl Summaries {
                                     text,
                                     by: by.into(),
                                     model,
+                                    effort,
                                     made,
                                 });
                                 shell.store.save();
@@ -296,6 +294,17 @@ impl Summaries {
         self.jobs.remove(&key);
         self.failed.insert(key, why);
         cx.notify();
+    }
+}
+
+/// A request to `chosen`, with its provider's key.
+pub fn endpoint_of(chosen: &store::Chosen) -> Endpoint {
+    Endpoint {
+        api: chosen.provider.api,
+        base_url: chosen.base_url.clone(),
+        key: crate::keys::load(chosen.provider.id),
+        model: chosen.setup.model.trim().to_owned(),
+        effort: chosen.setup.effort.clone(),
     }
 }
 

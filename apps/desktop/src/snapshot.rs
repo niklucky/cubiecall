@@ -22,7 +22,8 @@
 //!   capsule's recording row, or its choice of what to record), `recordings`
 //!   (home's Recordings tab), `summary` / `summarize` (home's Summary tab,
 //!   or that and Summarize on the selected call), `settings-summaries`
-//!   (Settings on its Summaries tab), `transcribe` (starts or stops your transcript;
+//!   (Settings on its Summaries tab), `add-model` (there, Add model under
+//!   the first provider), `transcribe` (starts or stops your transcript;
 //!   with `CUBIE_MODELS_DIR` pointing at models already downloaded),
 //!   `transcript-window` (opens or closes it), `transcribe-choice` /
 //!   `hover-transcript` (the capsule's rows), `settings`, `ask` (asks the
@@ -332,11 +333,17 @@ fn act(action: &str, cx: &mut App) {
         }
         return;
     }
-    if action == "settings-summaries" {
+    if action == "settings-summaries" || action == "add-model" {
         crate::settings::open_summaries(cx);
         for handle in cx.windows() {
             if let Some(settings) = handle.downcast::<crate::settings::Settings>() {
-                let _ = settings.update(cx, |s, _, cx| s.show_summaries(cx));
+                let _ = settings.update(cx, |s, _, cx| {
+                    if action == "add-model" {
+                        s.show_adding(cx)
+                    } else {
+                        s.show_summaries(cx)
+                    }
+                });
             }
         }
         return;

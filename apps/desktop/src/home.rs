@@ -1543,8 +1543,13 @@ impl Home {
         }
         if let Some(summary) = &item.summary {
             let text = summary.text.clone();
+            let effort = summary
+                .effort
+                .as_ref()
+                .map(|e| format!(" · {e} effort"))
+                .unwrap_or_default();
             let meta = format!(
-                "{} · {} · {} {}",
+                "{} · {}{effort} · {} {}",
                 summary.by,
                 summary.model,
                 store::day(summary.made),
@@ -1605,8 +1610,8 @@ impl Home {
             .read(cx)
             .store
             .summaries
-            .provider()
-            .map(|p| Shell::global(cx).read(cx).store.summaries.model(p));
+            .summarizer()
+            .map(|c| c.setup.model);
         match blocked {
             Some(Blocked::Nothing) => empty_state(
                 Icon::Zap,
@@ -1618,7 +1623,7 @@ impl Home {
                 .child(ui::note(
                     Icon::Zap,
                     "A language model of your choice writes the summary: Claude, OpenAI, \
-                     DeepSeek, GLM, or one running on your own computer. Choose it in Settings.",
+                     DeepSeek, GLM or another. Set one up in Settings.",
                 ))
                 .child(
                     div().flex().child(

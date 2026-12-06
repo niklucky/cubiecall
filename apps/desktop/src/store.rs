@@ -85,65 +85,103 @@ pub struct Summary {
     /// The provider's name, as Settings shows it.
     pub by: String,
     pub model: String,
+    #[serde(default)]
+    pub effort: Option<String>,
     /// Unix seconds.
     pub made: u64,
 }
 
-/// Summaries, as set in Settings. The API keys are in the Keychain.
+/// Language models, as set in Settings: a tree of the providers connected
+/// (their API keys are in the Keychain) and the models set up under each,
+/// one of which writes summaries.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SummarySettings {
-    /// A provider id (`cubie_core::summarize::PROVIDERS`); `None` until
-    /// one is picked.
+    /// By provider id (`cubie_core::summarize::PROVIDERS`), in the order
+    /// they were connected.
     #[serde(default)]
-    pub provider: Option<String>,
-    /// The model and address chosen for each provider, by id.
+    pub providers: Vec<ConnectedProvider>,
+    /// The [`ModelSetup::id`] that writes summaries; `None` for the first.
     #[serde(default)]
-    pub choices: std::collections::BTreeMap<String, ProviderChoice>,
+    pub summarizer: Option<u64>,
     /// Added to the instructions the model gets.
     #[serde(default)]
     pub instructions: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderChoice {
-    /// Empty for the provider's default.
+pub struct ConnectedProvider {
+    pub id: String,
+    /// Empty for the provider's own.
     #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub models: Vec<ModelSetup>,
+}
+
+/// A model under its provider.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSetup {
+    /// Stable while models come and go: when it was added, in ms.
+    pub id: u64,
     pub model: String,
-    /// Empty for the provider's default.
+    /// One of the provider's efforts; `None` for the model's own default.
     #[serde(default)]
+    pub effort: Option<String>,
+}
+
+/// A model ready to be asked: what it takes to make a request.
+pub struct Chosen {
+    pub provider: &'static cubie_core::summarize::Provider,
+    pub setup: ModelSetup,
     pub base_url: String,
 }
 
 impl SummarySettings {
-    pub fn provider(&self) -> Option<&'static cubie_core::summarize::Provider> {
-        self.provider
-            .as_deref()
-            .and_then(cubie_core::summarize::provider)
+    pub fn connected(&self, id: &str) -> Option<&ConnectedProvider> {
+        self.providers.iter().find(|p| p.id == id)
     }
 
-    pub fn choice(&self, id: &str) -> ProviderChoice {
-        self.choices.get(id).cloned().unwrap_or_default()
+    pub fn connected_mut(&mut self, id: &str) -> Option<&mut ConnectedProvider> {
+        self.providers.iter_mut().find(|p| p.id == id)
     }
 
-    /// The model to use with `provider`.
-    pub fn model(&self, provider: &cubie_core::summarize::Provider) -> String {
-        let chosen = self.choice(provider.id).model;
-        if chosen.trim().is_empty() {
-            provider.model.to_owned()
-        } else {
-            chosen.trim().to_owned()
-        }
+    /// The model `id`, wherever it is in the tree.
+    pub fn model_mut(&mut self, id: u64) -> Option<&mut ModelSetup> {
+        self.providers
+            .iter_mut()
+            .flat_map(|p| p.models.iter_mut())
+            .find(|m| m.id == id)
     }
 
-    /// Where to send requests for `provider`.
-    pub fn base_url(&self, provider: &cubie_core::summarize::Provider) -> String {
-        let chosen = self.choice(provider.id).base_url;
-        let url = if chosen.trim().is_empty() {
-            provider.base_url
-        } else {
-            chosen.trim()
-        };
-        url.trim_end_matches('/').to_owned()
+    /// The model `id`, ready to be asked; `None` if it's gone or its
+    /// provider isn't offered any more.
+    pub fn chosen(&self, id: u64) -> Option<Chosen> {
+        self.providers.iter().find_map(|p| {
+            let provider = cubie_core::summarize::provider(&p.id)?;
+            let setup = p.models.iter().find(|m| m.id == id)?.clone();
+            let url = if p.base_url.trim().is_empty() {
+                provider.base_url
+            } else {
+                p.base_url.trim()
+            };
+            Some(Chosen {
+                provider,
+                setup,
+                base_url: url.trim_end_matches('/').to_owned(),
+            })
+        })
+    }
+
+    /// The model that writes summaries: the one picked, else the first.
+    pub fn summarizer_id(&self) -> Option<u64> {
+        let all = || self.providers.iter().flat_map(|p| p.models.iter());
+        self.summarizer
+            .filter(|id| all().any(|m| m.id == *id))
+            .or_else(|| all().next().map(|m| m.id))
+    }
+
+    pub fn summarizer(&self) -> Option<Chosen> {
+        self.chosen(self.summarizer_id()?)
     }
 }
 
