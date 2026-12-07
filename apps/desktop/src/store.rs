@@ -61,6 +61,12 @@ pub struct HistoryItem {
     pub started: u64,
     pub duration_secs: u64,
     pub people: Vec<String>,
+    /// Account that was in the call on this device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traffic_principal: Option<String>,
+    /// This device's WebRTC traffic, one record per connection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traffic: Vec<Traffic>,
     /// Who joined, left, shared and recorded, in order. Empty for calls
     /// recorded before this existed.
     #[serde(default)]
@@ -75,6 +81,31 @@ pub struct HistoryItem {
     /// What a language model made of the transcript.
     #[serde(default)]
     pub summary: Option<Summary>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Traffic {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room_sid: Option<String>,
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+}
+
+impl From<cubie_core::Traffic> for Traffic {
+    fn from(record: cubie_core::Traffic) -> Self {
+        Self {
+            room_sid: record.room_sid,
+            sent_bytes: record.sent_bytes,
+            received_bytes: record.received_bytes,
+        }
+    }
+}
+
+fn traffic_total<'a>(records: impl Iterator<Item = &'a Traffic>) -> Option<String> {
+    records
+        .map(|record| record.sent_bytes.saturating_add(record.received_bytes))
+        .reduce(u64::saturating_add)
+        .map(file_size)
 }
 
 /// A call's summary.
@@ -642,6 +673,46 @@ impl Store {
             .find(|h| h.room_id == room_id && h.started == started)
     }
 
+    pub fn live_data_used(
+        &self,
+        room_id: &str,
+        principal: Option<&str>,
+        traffic: &[Traffic],
+    ) -> Option<String> {
+        traffic_total(
+            traffic
+                .iter()
+                .chain(self.traffic_in_history(room_id, principal, traffic)),
+        )
+    }
+
+    pub fn history_data_used(&self, item: &HistoryItem) -> Option<String> {
+        let principal = item.traffic_principal.as_deref();
+        // Matching records already include this visit. Older records without
+        // a room instance ID only contribute to the visit that recorded them.
+        let local = item
+            .traffic
+            .iter()
+            .filter(|r| principal.is_none() || r.room_sid.is_none());
+        traffic_total(local.chain(self.traffic_in_history(&item.room_id, principal, &item.traffic)))
+    }
+
+    fn traffic_in_history<'a>(
+        &'a self,
+        room_id: &'a str,
+        principal: Option<&'a str>,
+        traffic: &'a [Traffic],
+    ) -> impl Iterator<Item = &'a Traffic> {
+        self.calls_in(room_id)
+            .filter(move |item| {
+                principal.is_some() && item.traffic_principal.as_deref() == principal
+            })
+            .flat_map(|item| &item.traffic)
+            .filter(move |record| {
+                record.room_sid.is_some() && traffic.iter().any(|r| r.room_sid == record.room_sid)
+            })
+    }
+
     pub fn record(&mut self, ended: &Ended) {
         let started = ended
             .started
@@ -656,6 +727,8 @@ impl Store {
                 started,
                 duration_secs: ended.duration.as_secs(),
                 people: ended.people.clone(),
+                traffic_principal: ended.traffic_principal.clone(),
+                traffic: ended.traffic.clone(),
                 events: ended.events.clone(),
                 recordings: ended.recordings.clone(),
                 transcript: ended.transcript.clone(),
@@ -835,7 +908,7 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{SavedRoom, Store, civil_from_days, file_size};
+    use super::{HistoryItem, SavedRoom, Store, Traffic, civil_from_days, file_size};
 
     #[test]
     #[cfg(not(windows))]
@@ -1068,6 +1141,94 @@ mod tests {
         assert_eq!(file_size(840_000), "840 KB");
         assert_eq!(file_size(11_400_000), "11 MB");
         assert_eq!(file_size(1_240_000_000), "1.2 GB");
+    }
+
+    #[test]
+    fn call_history_sums_visits_to_the_same_running_call() {
+        let older: HistoryItem = serde_json::from_value(serde_json::json!({
+            "room_id": "test-room",
+            "room_name": "Test room",
+            "one_time": false,
+            "started": 1,
+            "duration_secs": 30,
+            "people": [],
+        }))
+        .unwrap();
+        let mut store = Store::default();
+        store.history.push(older);
+        assert_eq!(store.history_data_used(&store.history[0]), None);
+
+        let mut visit = crate::call::Ended {
+            room: crate::call::RoomRef {
+                id: "test-room".into(),
+                name: "Test room".into(),
+                one_time: false,
+            },
+            started: Some(super::UNIX_EPOCH + std::time::Duration::from_secs(60)),
+            duration: std::time::Duration::from_secs(30),
+            people: vec![],
+            traffic_principal: Some("first-account".into()),
+            traffic: vec![
+                Traffic {
+                    room_sid: Some("RM_active".into()),
+                    sent_bytes: 3_000_000,
+                    received_bytes: 7_000_000,
+                },
+                Traffic {
+                    room_sid: Some("RM_active".into()),
+                    sent_bytes: 4_000_000,
+                    received_bytes: 6_000_000,
+                },
+            ],
+            events: vec![],
+            recordings: vec![],
+            transcript: vec![],
+        };
+        store.record(&visit);
+
+        visit.traffic.truncate(1);
+        assert_eq!(
+            store
+                .live_data_used(
+                    &visit.room.id,
+                    visit.traffic_principal.as_deref(),
+                    &visit.traffic
+                )
+                .as_deref(),
+            Some("30 MB")
+        );
+        store.record(&visit);
+
+        // A later call can have the same room link and a different instance.
+        visit.traffic[0].room_sid = Some("RM_new".into());
+        store.record(&visit);
+
+        // Traffic from another account or a visit saved before IDs stays separate.
+        visit.traffic[0].room_sid = Some("RM_active".into());
+        visit.traffic_principal = Some("other-account".into());
+        store.record(&visit);
+        visit.traffic[0].room_sid = None;
+        visit.traffic_principal = Some("first-account".into());
+        store.record(&visit);
+
+        let loaded: Store = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert_eq!(loaded.history[4].traffic.len(), 2);
+        let totals: Vec<_> = loaded
+            .history
+            .iter()
+            .map(|item| loaded.history_data_used(item))
+            .collect();
+        assert_eq!(
+            totals.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                Some("10 MB"),
+                Some("10 MB"),
+                Some("10 MB"),
+                Some("30 MB"),
+                Some("30 MB"),
+                None,
+            ]
+        );
     }
 
     #[test]

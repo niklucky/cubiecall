@@ -76,6 +76,7 @@ const CARD_RADIUS: f32 = 16.0;
 /// The ⋯ menu: its width, its line with the room's name, a line of it.
 const MENU_W: f32 = 216.0;
 const MENU_HEAD: f32 = 30.0;
+const MENU_DATA: f32 = 20.0;
 const MENU_ITEM: f32 = 34.0;
 /// A card of one line: a name, a notice.
 const LINE_H: f32 = 28.0;
@@ -2010,7 +2011,11 @@ fn card_height(drawer: &Drawer, plan: &Plan) -> f32 {
             } else {
                 0.0
             };
-            12.0 + MENU_HEAD + (4 + plan.menu_extras) as f32 * MENU_ITEM + rule + waiting
+            12.0 + MENU_HEAD
+                + MENU_DATA
+                + (4 + plan.menu_extras) as f32 * MENU_ITEM
+                + rule
+                + waiting
         }
         Drawer::Recording | Drawer::Transcript => BUTTON_LINE_H,
         Drawer::RecordChoice | Drawer::TranscribeChoice | Drawer::Prompt | Drawer::Poke => CHOICE_H,
@@ -2993,6 +2998,7 @@ impl Capsule {
             c.room.name.clone()
         };
         let time = c.elapsed().map(clock).unwrap_or_default();
+        let data = c.data_used(cx);
         let waiting = c.waiting.clone();
         let item = |id: &'static str,
                     glyph: Icon,
@@ -3056,6 +3062,18 @@ impl Capsule {
                             .child(room),
                     )
                     .child(div().flex_none().child(time)),
+            )
+            .child(
+                div()
+                    .h(px(MENU_DATA))
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(12.0))
+                    .text_color(rgb(TEXT_DIM))
+                    .child("Your data usage")
+                    .child(data),
             )
             .child(item(
                 "camera",
