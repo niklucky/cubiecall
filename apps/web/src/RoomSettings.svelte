@@ -84,12 +84,12 @@
 </dialog>
 
 <style>
-  dialog { width: min(400px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 24px; border: 1px solid var(--line); border-radius: 20px; background: var(--bg); color: var(--text); box-shadow: 0 24px 80px #0005; }
+  dialog { width: min(400px, calc(100% - 32px)); max-height: calc(100% - 32px); padding: 24px; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--field); color: var(--text); box-shadow: 0 24px 80px #0005; }
   dialog::backdrop { background: rgb(0 0 0 / 50%); }
   header, footer, .image-actions, .zoom { display: flex; align-items: center; gap: 12px; }
   header { justify-content: space-between; margin-bottom: 22px; }
   h2 { margin: 0; font-size: 19px; }
-  .dismiss { font-size: 26px; line-height: 1; padding: 4px; }
+  .dismiss { font-size: 26px; line-height: 1; padding: 4px; border-radius: 8px; }
   .name, .icon-label { display: block; font-size: 13px; font-weight: 550; color: var(--dim); }
   .in { margin: 7px 0 20px; height: 44px; text-align: left; font-size: 16px; }
   .icon-label { margin-bottom: 14px; }

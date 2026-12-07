@@ -11,7 +11,7 @@ The invite-only alpha uses https://cubiecall.com. The domains `cubycall.com` and
 | `apps/desktop` | Mac and Windows app (GPUI). Home, a floating capsule of faces, a call window and a share picker |
 | `apps/ios` | iPhone app (Swift, UIKit): sign-in, rooms, calls. Early: see the mobile stages in PLAN.md |
 | `apps/server` | Axum + SQLite: accounts, invitations, room access and LiveKit tokens |
-| `apps/web` | Svelte 5 web client |
+| `apps/web` | Svelte 5 web client, and the public website: the home page, `site/docs` (the user guide) and the release notes page |
 | `crates/core` | Media and call logic, no UI code (LiveKit SDK, capture, video, recording) |
 | `crates/mobile` | The engine for phones: accounts, rooms and calls behind UniFFI (Swift now, Kotlin later) |
 | `crates/stt` | Speech to text on this Mac: Silero VAD and Parakeet or Qwen3-ASR through transcribe.cpp |

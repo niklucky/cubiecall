@@ -154,7 +154,8 @@ server {
             add_header Referrer-Policy no-referrer always;
             return 307 https://@PRIMARY_HOST@$request_uri;
         }
-        try_files $uri /index.html;
+        # /docs/ and /releases/ are written pages, each a folder's index.html.
+        try_files $uri $uri/index.html /index.html;
         expires -1;
     }
 }

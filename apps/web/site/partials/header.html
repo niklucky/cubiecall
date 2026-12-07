@@ -1,0 +1,36 @@
+<header class="nav" id="nav">
+  <div class="wrap">
+    <a class="brand" href="/"><img src="/favicon.svg" width="30" height="30" alt="">Cubie</a>
+    <nav class="links" aria-label="Site">
+      <a href="/#features" data-nav="features">Features</a>
+      <a href="/download/" data-nav="download">Download</a>
+      <a href="/docs/" data-nav="docs">Docs</a>
+      <a href="/releases/" data-nav="releases">What’s new</a>
+    </nav>
+    <div class="end">
+      <a class="signin" href="/signin" data-signin>Sign in</a>
+      <a class="b pri sm" href="/download/">Download</a>
+      <details class="more">
+        <summary aria-label="Menu"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg></summary>
+        <div>
+          <a href="/#features">Features</a>
+          <a href="/download/">Download</a>
+          <a href="/docs/">Docs</a>
+          <a href="/releases/">What’s new</a>
+          <a href="/signin" data-signin>Sign in</a>
+        </div>
+      </details>
+    </div>
+  </div>
+</header>
+<script>
+  // A line under the bar once the page has moved; "Open Cubie" for someone signed in.
+  (function () {
+    var nav = document.getElementById('nav');
+    var stick = function () { nav.classList.toggle('stuck', window.scrollY > 8); };
+    addEventListener('scroll', stick, { passive: true }); stick();
+    try {
+      if (localStorage.getItem('cubie.signedin') === '1') nav.querySelectorAll('[data-signin]').forEach(function (a) { a.textContent = 'Open Cubie'; a.href = '/'; });
+    } catch (e) { /* No storage: the link stays "Sign in". */ }
+  })();
+</script>

@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Web account · calls, people and a call’s page (design)</title>
+<!-- The real stylesheets: this prototype is drawn in the design system the
+     site and the web app use. Open the file from the repository. -->
+<link rel="stylesheet" href="../../apps/web/public/site.css">
+<link rel="stylesheet" href="../../apps/web/src/app.css">
+<style>
+/* What these screens add to app.css when they are built. */
+.tabs2 { display: flex; gap: 2px; margin-left: 14px; padding: 3px; border-radius: 12px; background: var(--raised); }
+.tabs2 button { height: 34px; padding: 0 14px; border: 0; border-radius: 9px; background: none; font: inherit; font-size: 14.5px; font-weight: 550; color: var(--dim); cursor: pointer; }
+.tabs2 button[aria-current] { background: var(--field); color: var(--text); font-weight: 620; box-shadow: 0 1px 2px rgb(0 0 0 / 14%); }
+.day { margin: 26px 0 8px; font-size: 12.5px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; color: var(--faint); }
+.day:first-child { margin-top: 0; }
+.list { border-radius: var(--r-lg); background: var(--field); box-shadow: 0 0 0 1px var(--line); overflow: hidden; }
+.call { display: grid; grid-template-columns: auto minmax(0, 1.2fr) minmax(0, 1.4fr) auto auto; align-items: center; gap: 14px; width: 100%; padding: 12px 16px; border: 0; border-bottom: 1px solid var(--line); background: none; font: inherit; color: var(--text); text-align: left; cursor: pointer; }
+.call:last-child { border-bottom: 0; }
+.call:hover { background: color-mix(in srgb, var(--raised) 55%, transparent); }
+.call b { display: block; font-size: 15.5px; font-weight: 620; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.call small { display: block; font-size: 13px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.call.missed b { color: var(--bad); }
+.with { display: flex; align-items: center; gap: 10px; min-width: 0; font-size: 13.5px; color: var(--dim); }
+.with > span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.faces { display: flex; flex: none; }
+.faces .face { margin-left: -7px; box-shadow: 0 0 0 2px var(--field); }
+.faces .face:first-child { margin-left: 0; }
+.has { display: flex; justify-content: flex-end; gap: 6px; width: 60px; color: var(--faint); }
+.has svg { width: 16px; height: 16px; }
+.when { font-size: 13.5px; color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; width: 44px; }
+.person { display: flex; align-items: center; gap: 14px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.person:last-child { border-bottom: 0; }
+.person > div { flex: 1; min-width: 0; }
+.person b { display: block; font-size: 15.5px; font-weight: 620; }
+.person small { display: block; font-size: 13px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.search { height: 44px; margin: 0 0 14px !important; background: var(--field); }
+.callhead { display: flex; flex-wrap: wrap; align-items: center; gap: 16px 20px; }
+.callhead > div { flex: 1 1 260px; min-width: 0; }
+.callhead h1 { font-size: clamp(26px, 3.6vw, 36px); font-weight: 730; letter-spacing: -0.035em; }
+.callhead p { margin: 4px 0 0; color: var(--dim); font-size: 15.5px; }
+.callhead .acts { flex: 0 1 auto; margin: 0; }
+.callhead .acts .btn { flex: 0 0 auto; width: auto; min-height: 46px; padding: 0 22px; font-size: 15.5px; }
+.sumcard h4 { margin: 22px 0 8px; font-size: 12.5px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; color: var(--faint); }
+.sumcard h4:first-of-type { margin-top: 14px; }
+.sumcard ul { margin: 0; padding: 0; list-style: none; display: grid; gap: 8px; }
+.sumcard li { display: flex; align-items: flex-start; gap: 10px; font-size: 15.5px; line-height: 1.45; }
+.sumcard li svg { flex: none; width: 18px; height: 18px; margin-top: 2px; color: var(--good); }
+.sumcard li .face { margin-top: 1px; }
+.sumcard li i { flex: none; width: 6px; height: 6px; margin: 9px 6px 0; border-radius: 50%; background: var(--line2); }
+.chat2 { display: grid; gap: 4px; }
+.chat2 small { margin-top: 10px; font-size: 12.5px; color: var(--faint); }
+.chat2 small.r { text-align: right; }
+.chat2 p { justify-self: start; max-width: 82%; margin: 0; padding: 9px 13px; border-radius: 17px; background: var(--raised); font-size: 15px; line-height: 1.4; }
+.chat2 p.me { justify-self: end; background: var(--accent); color: var(--on-accent); }
+.chat2 .ev { justify-self: center; margin: 14px 0 4px; font-size: 12.5px; color: var(--faint); }
+.tl { margin: 0; padding: 0; list-style: none; }
+.tl li { display: grid; grid-template-columns: 52px 1fr; gap: 10px; padding: 7px 0; font-size: 14.5px; }
+.tl time { color: var(--faint); font-variant-numeric: tabular-nums; }
+.kept { display: flex; gap: 12px; align-items: flex-start; margin-top: 14px; padding: 14px 16px; border-radius: var(--r); background: var(--raised); font-size: 14px; color: var(--dim); }
+.kept svg { flex: none; width: 18px; height: 18px; margin-top: 1px; }
+@media (max-width: 760px) {
+  .call { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .call .with, .call .has { display: none; }
+  .tabs2 { order: 3; flex: 1 1 100%; margin: 6px 0 0; }
+  .tabs2 button { flex: 1; }
+  .top { flex-wrap: wrap; height: auto; }
+}
+
+/* The prototype's own frame: not part of the design. */
+.proto { position: sticky; top: 0; z-index: 9; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; padding: 8px 16px; background: #17181d; color: #c9ccd4; font: 13px/1.4 system-ui, sans-serif; }
+.proto b { color: #fff; }
+.proto button { all: unset; cursor: pointer; padding: 4px 10px; border-radius: 7px; color: #c9ccd4; }
+.proto button[aria-pressed='true'] { background: #2f6feb; color: #fff; }
+.proto span { margin-left: auto; color: #8a909c; }
+.notes { max-width: var(--wide); margin: 0 auto; padding: 8px 24px 56px; font-size: 14.5px; color: var(--dim); }
+.notes h2 { margin: 0 0 8px; font-size: 16px; color: var(--text); }
+.notes li { margin: 6px 0; }
+#app { height: auto; }
+.cw { min-height: calc(100vh - 44px); overflow: visible; }
+[hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="proto">
+  <b>Design</b>
+  <button data-go="rooms">Home · Rooms</button>
+  <button data-go="calls">Home · Calls</button>
+  <button data-go="people">Home · People</button>
+  <button data-go="call">A call’s page</button>
+  <span>Sample data. Sign-in, the invitation and Rooms are built; Calls, People and a call’s page wait for call records on the server.</span>
+</div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="p-cc" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect width="18" height="14" x="3" y="5" rx="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/></symbol>
+  <symbol id="p-rec" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3.5" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="p-sum" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M15 12h-5M15 8h-5M19 17V5a2 2 0 0 0-2-2H4"/><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v2a1 1 0 0 0 1 1h3"/></symbol>
+  <symbol id="p-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></symbol>
+  <symbol id="p-left" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></symbol>
+  <symbol id="p-laptop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M18 5a2 2 0 0 1 2 2v8.526a2 2 0 0 0 .212.897l1.068 2.127a1 1 0 0 1-.9 1.45H3.62a1 1 0 0 1-.9-1.45l1.068-2.127A2 2 0 0 0 4 15.526V7a2 2 0 0 1 2-2z"/><path d="M20.054 15.987H3.946"/></symbol>
+</defs></svg>
+
+<div id="app"><div class="cw">
+  <header class="top">
+    <button class="brand" data-go="rooms"><img src="../../apps/web/public/favicon.svg" width="28" height="28" alt="">Cubie</button>
+    <nav class="tabs2" aria-label="Home">
+      <button data-go="rooms">Rooms</button><button data-go="calls">Calls</button><button data-go="people">People</button>
+    </nav>
+    <div class="who"><button class="chip"><span>Nikita</span><span data-face="Nikita" data-size="32"></span></button></div>
+  </header>
+
+  <!-- Rooms: as built in apps/web/src/Home.svelte. -->
+  <main class="home" data-screen="rooms">
+    <section class="hello">
+      <div><h1>Hi, Nikita</h1><p class="sub">Start a call and you get a link to send. Anyone can join it with just their name.</p></div>
+      <button class="btn">Start a call</button>
+    </section>
+    <div class="cols">
+      <section>
+        <h3>Your rooms<button class="lk">+ New room</button></h3>
+        <div class="rooms">
+          <div class="li"><span data-face="Team standup" data-size="44"></span><button class="rowlink" data-go="call"><b>Team standup</b><small>Private · today, 32 min</small></button><button class="sm">Join</button></div>
+          <div class="li"><span data-face="Family" data-size="44"></span><button class="rowlink"><b>Family</b><small>Private · Sunday, 1 h 12 min</small></button><button class="sm">Join</button></div>
+          <div class="li"><span data-face="Design review" data-size="44"></span><button class="rowlink"><b>Design review</b><small>Anyone with the link · 2 December</small></button><button class="sm">Join</button></div>
+          <div class="li"><span data-face="Office hours" data-size="44"></span><button class="rowlink"><b>Office hours</b><small>Anyone with the link · no calls yet</small></button><button class="sm">Join</button></div>
+        </div>
+      </section>
+      <aside>
+        <section class="card"><h2>Cubie on your computer</h2><p class="foot">In the app a call is one small pill over your work, and it can transcribe, record and summarize your calls.</p><p class="apps"><a class="sm" href="#">Get the app</a><a class="lk" href="#">Read the docs</a></p></section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- Calls: every call you were in, by day. -->
+  <main class="home" data-screen="calls" hidden>
+    <p class="day">Today</p>
+    <div class="list">
+      <button class="call" data-go="call"><span data-face="Team standup" data-size="40"></span><span><b>Team standup</b><small>32 min</small></span>
+        <span class="with"><span class="faces"><span data-face="Anna" data-size="26"></span><span data-face="Max" data-size="26"></span><span data-face="Lena" data-size="26"></span></span><span>Anna, Max and Lena</span></span>
+        <span class="has"><svg aria-label="Transcript"><use href="#p-cc"/></svg><svg aria-label="Recording"><use href="#p-rec"/></svg><svg aria-label="Summary"><use href="#p-sum"/></svg></span><span class="when">10:02</span></button>
+      <button class="call"><span data-face="Olga" data-size="40"></span><span><b>Call with Olga</b><small>6 min</small></span>
+        <span class="with"><span class="faces"><span data-face="Olga" data-size="26"></span></span><span>Olga</span></span><span class="has"></span><span class="when">09:15</span></button>
+    </div>
+    <p class="day">Yesterday</p>
+    <div class="list">
+      <button class="call"><span data-face="Family" data-size="40"></span><span><b>Family</b><small>1 h 12 min</small></span>
+        <span class="with"><span class="faces"><span data-face="Mia" data-size="26"></span><span data-face="Noah" data-size="26"></span></span><span>Mia and Noah</span></span><span class="has"></span><span class="when">19:40</span></button>
+      <button class="call missed"><span data-face="Design review" data-size="40"></span><span><b>Design review</b><small>Nobody joined</small></span>
+        <span class="with"></span><span class="has"></span><span class="when">15:00</span></button>
+    </div>
+    <p class="day">Wednesday, 2 December</p>
+    <div class="list">
+      <button class="call"><span data-face="Design review" data-size="40"></span><span><b>Design review</b><small>48 min</small></span>
+        <span class="with"><span class="faces"><span data-face="Lena" data-size="26"></span><span data-face="Anna" data-size="26"></span><span data-face="Olga" data-size="26"></span><span data-face="Max" data-size="26"></span></span><span>Lena, Anna and 2 more</span></span>
+        <span class="has"><svg aria-label="Transcript"><use href="#p-cc"/></svg></span><span class="when">15:00</span></button>
+    </div>
+  </main>
+
+  <!-- People: everyone you have been in a call with. -->
+  <main class="home" data-screen="people" hidden>
+    <div class="cols">
+      <section>
+        <input class="in search" placeholder="Search people" aria-label="Search people">
+        <div class="list">
+          <div class="person"><span data-face="Anna" data-size="44"></span><div><b>Anna Petrova</b><small>14 calls · last today · Team standup, Design review</small></div><button class="sm">Start a call</button></div>
+          <div class="person"><span data-face="Max" data-size="44"></span><div><b>Max Weber</b><small>11 calls · last today · Team standup, Design review</small></div><button class="sm">Start a call</button></div>
+          <div class="person"><span data-face="Lena" data-size="44"></span><div><b>Lena Ortiz</b><small>9 calls · last today · Team standup, Design review</small></div><button class="sm">Start a call</button></div>
+          <div class="person"><span data-face="Olga" data-size="44"></span><div><b>Olga</b><small>3 calls · last today · joined without an account</small></div><button class="sm">Start a call</button></div>
+          <div class="person"><span data-face="Mia" data-size="44"></span><div><b>Mia</b><small>6 calls · last yesterday · Family</small></div><button class="sm">Start a call</button></div>
+          <div class="person"><span data-face="Noah" data-size="44"></span><div><b>Noah</b><small>6 calls · last yesterday · Family</small></div><button class="sm">Start a call</button></div>
+        </div>
+      </section>
+      <aside>
+        <section class="card"><h2>Where this list comes from</h2><p class="foot">Everyone you’ve been in a call with, most calls first. Nothing is read from your address book.</p><p class="foot">Start a call makes a call for two and copies its link for you to send.</p></section>
+      </aside>
+    </div>
+  </main>
+
+  <!-- One call, afterwards. -->
+  <main class="home" data-screen="call" hidden>
+    <button class="lk crumb" data-go="calls"><svg width="16" height="16"><use href="#p-left"/></svg>Calls</button>
+    <div class="callhead" style="margin-top:14px">
+      <span data-face="Team standup" data-size="64"></span>
+      <div><h1>Team standup</h1><p>Monday, 7 December · 10:02–10:34 · 32 min</p></div>
+      <div class="acts"><button class="btn">Call again</button><button class="btn quiet">Copy link</button></div>
+    </div>
+    <div class="cols">
+      <div style="display:grid;gap:14px">
+        <section class="card sumcard">
+          <h2>Summary</h2>
+          <h4>Decisions</h4>
+          <ul><li><svg><use href="#p-check"/></svg>Ship the importer on Thursday if the build is green.</li><li><svg><use href="#p-check"/></svg>Keep the old export for one more release.</li></ul>
+          <h4>Action items</h4>
+          <ul><li><span data-face="Anna" data-size="22"></span>Anna writes the release notes.</li><li><span data-face="Lena" data-size="22"></span>Lena tests the Windows build.</li><li><span data-face="Nikita" data-size="22"></span>You ask support who is on call on launch day.</li></ul>
+          <h4>Open questions</h4>
+          <ul><li><i></i>Who answers support on launch day?</li></ul>
+          <p class="foot">Written by Claude Sonnet on Anna’s Mac, and shared with the room by Anna.</p>
+        </section>
+        <section class="card">
+          <h2>Transcript</h2>
+          <div class="chat2">
+            <span class="ev">Call started · 10:02</span>
+            <small>Anna · 10:03</small><p>The importer is done, I’m on the tests now.</p>
+            <small class="r">10:04</small><p class="me">Good. Can we ship it this week?</p>
+            <small>Max · 10:04</small><p>If the build is green tomorrow, yes.</p>
+            <span class="ev">Max started sharing his screen · 10:06</span>
+            <small>Anna · 10:21</small><p>Then let’s say Thursday, and I’ll write the release notes.</p>
+            <small class="r">10:22</small><p class="me">I’ll ask Lena to test the Windows build.</p>
+            <small>Lena · 10:22</small><p>Sure, send me the link when it’s up.</p>
+            <span class="ev">Call ended · 10:34 · 32 min</span>
+          </div>
+        </section>
+      </div>
+      <aside>
+        <section class="card people">
+          <h3>Who was there</h3>
+          <div class="li"><span data-face="Anna" data-size="36"></span><div><b>Anna Petrova</b><small>32 min · recorded and transcribed</small></div></div>
+          <div class="li"><span data-face="Max" data-size="36"></span><div><b>Max Weber</b><small>32 min · shared a screen for 12 min</small></div></div>
+          <div class="li"><span data-face="Lena" data-size="36"></span><div><b>Lena Ortiz</b><small>Joined at 10:09 · 25 min</small></div></div>
+          <div class="li"><span data-face="Nikita" data-size="36"></span><div><b>You</b><small>32 min · in a browser</small></div></div>
+        </section>
+        <section class="card">
+          <h3>What happened</h3>
+          <ul class="tl">
+            <li><time>10:02</time><span>Call started</span></li>
+            <li><time>10:02</time><span>Anna started the transcript on her Mac</span></li>
+            <li><time>10:03</time><span>Anna started recording</span></li>
+            <li><time>10:06</time><span>Max shared his screen</span></li>
+            <li><time>10:09</time><span>Lena joined</span></li>
+            <li><time>10:18</time><span>Max stopped sharing</span></li>
+            <li><time>10:34</time><span>Call ended</span></li>
+          </ul>
+          <div class="kept"><svg><use href="#p-laptop"/></svg><span>The recording stays on Anna’s Mac. Ask Anna for the file.</span></div>
+        </section>
+      </aside>
+    </div>
+  </main>
+</div></div>
+
+<div class="notes">
+  <h2>What these screens need before they can be built</h2>
+  <ul>
+    <li><b>Calls and People</b> need the server to keep call records: who was in which room’s call, from when to when (LiveKit’s webhooks, Stage 3 in PLAN.md). Today the history is on the Mac and the phone only. People is then a query over those records.</li>
+    <li><b>A call’s page</b> can show the people and “What happened” from the same records. The <b>transcript and summary are a decision to make</b>: today they never leave the Macs in the call. The page above assumes whoever transcribed can share them with the room; without that it shows who has them (“The transcript is on Anna’s Mac”) and nothing else.</li>
+    <li><b>Start a call</b> beside a person makes a call for two and copies its link, as ringing someone isn’t built yet (Stage 5).</li>
+  </ul>
+</div>
+
+<script>
+// Faces as the apps draw them: initials on the name's colour.
+function hue(seed) { let h = 2166136261; for (const b of new TextEncoder().encode(seed.toLowerCase())) h = Math.imul(h ^ b, 16777619) >>> 0; return h % 360; }
+for (const el of document.querySelectorAll('[data-face]')) {
+  const name = el.dataset.face, size = Number(el.dataset.size), h = hue(name);
+  el.className = 'face';
+  el.textContent = name.split(/\s+/).slice(0, 2).map(w => w[0].toUpperCase()).join('');
+  el.style.cssText = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.38)}px;background:linear-gradient(135deg,hsl(${h} 55% 52%),hsl(${(h + 29) % 360} 60% 38%))`;
+}
+function go(screen) {
+  for (const el of document.querySelectorAll('[data-screen]')) el.hidden = el.dataset.screen !== screen;
+  for (const el of document.querySelectorAll('.proto [data-go]')) el.setAttribute('aria-pressed', el.dataset.go === screen);
+  const tab = screen === 'call' ? 'calls' : screen;
+  for (const el of document.querySelectorAll('.tabs2 [data-go]')) { if (el.dataset.go === tab) el.setAttribute('aria-current', 'page'); else el.removeAttribute('aria-current'); }
+  history.replaceState(null, '', '#' + screen);
+  scrollTo(0, 0);
+}
+document.addEventListener('click', e => { const el = e.target.closest('[data-go]'); if (el) go(el.dataset.go); });
+go(['rooms', 'calls', 'people', 'call'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'calls');
+</script>
+</body>
+</html>

@@ -12,6 +12,7 @@
   import { api, ApiError, type Principal, type CallRoom } from './api';
   import { takePending } from './pending';
   import { problem } from './ui';
+  import { rememberSignedIn, showSite } from './site';
 
   // Everything before and after a call: which screen this address, this
   // browser's sign-in and the call that just ended add up to.
@@ -44,6 +45,16 @@
   function cancelJoin() { joinFlow.cancel(); ++entryVersion; }
   const account = $derived(me?.kind === 'user' ? me : null);
   const atHome = $derived(ready && !magic && !after && !desktop && !roomInvite && !linkedRoom && !!account?.name);
+  // Nothing to sign in for: a visitor at "/" gets the public page, not a form.
+  const asked = $derived(!!(magic || after || desktop || roomInvite || linkedRoom || accountInvite || manage));
+  const visitor = $derived(ready && !offline && !account && !asked && location.pathname === '/');
+  // Storage that can't forget the sign-in would only bring the app back.
+  let noSite = $state(false);
+  $effect(() => {
+    if (!ready || offline) return;
+    if (visitor && !noSite) { if (showSite()) return; noSite = true; }
+    rememberSignedIn(!!account);
+  });
 
   function remember() {
     const state = { ...history.state, cubie: { magic, accountInvite, roomInvite } };
@@ -55,7 +66,8 @@
   function address() {
     const url = new URL(location.href);
     url.hash = '';
-    if (!magic) url.pathname = '/';
+    // Signed out with nothing asked for, "/" is the public page: the form is at /signin.
+    if (!magic) url.pathname = account || roomInvite || linkedRoom || desktop || accountInvite || manage ? '/' : '/signin';
     for (const [key, value] of [['room', linkedRoom], ['desktop', desktop], ['device', desktop && phone ? 'phone' : ''], ['manage', manage]]) {
       if (value) url.searchParams.set(key, value); else url.searchParams.delete(key);
     }
@@ -89,7 +101,8 @@
     if (current()) { me = principal; localStorage.setItem('cubie.name', principal.name); }
     return principal;
   }
-  function signedIn(principal: Principal) { me = principal; accountInvite = ''; remember(); }
+  // Signing in at /signin ends at "/", where the next visit finds Home.
+  function signedIn(principal: Principal) { me = principal; accountInvite = ''; address(); }
   async function signOut() { await api('/auth/logout', {}); cancelJoin(); me = null; }
   /** The email's link, in whichever tab it opened: sign in, then go on to
    * wherever the tab that asked for it was going. */
@@ -125,8 +138,11 @@
 </script>
 
 <div class="cw">
-  {#if !atHome}<header class="brand"><img src="/favicon.svg" width="26" height="26" alt="" />Cubie</header>{/if}
-  {#if !ready}
+  {#if !atHome}
+    {#if asked || account}<header class="brand"><img src="/favicon.svg" width="28" height="28" alt="" />Cubie</header>
+    {:else}<a class="brand" href="/#top"><img src="/favicon.svg" width="28" height="28" alt="" />Cubie</a>{/if}
+  {/if}
+  {#if !ready || (visitor && !noSite)}
     <section class="col notice" aria-live="polite"><div class="mark spin"></div><h1>One moment…</h1></section>
   {:else if offline && !me}
     <Notice icon="offline" title="Can’t reach Cubie"><p class="sub">Check your internet connection and try again.</p>

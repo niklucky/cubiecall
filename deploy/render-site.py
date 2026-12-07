@@ -39,16 +39,21 @@ def render_downloads(output, public, reserve, team):
         raise ValueError("CUBIE_MAC_TEAM_ID must be an Apple team ID")
     terminal = ""
     if team:
+        command = "<pre class=\"cmd\"><code>curl -fsSL --proto-redir '=https' {}/download/install.sh | sh{}</code></pre>"
         terminal = (
-            '  <h2>Install on a Mac using Terminal</h2>\n'
-            f"  <pre>curl -fsSL --proto-redir '=https' {public}/download/install.sh | sh</pre>"
+            '          <section id="terminal">\n'
+            '            <h2>Install using Terminal</h2>\n'
+            f"            {command.format(public, '')}"
         )
         if reserve:
             terminal += (
-                '\n  <p class="dim">If the primary is unavailable, use the reserve domain.</p>\n'
-                f"  <pre>curl -fsSL --proto-redir '=https' {reserve}/download/install.sh | sh -s -- --reserve</pre>"
+                '\n            <p>If the primary is unavailable, use the reserve domain.</p>\n'
+                f"            {command.format(reserve, ' -s -- --reserve')}"
             )
-        terminal += '\n  <p class="dim">Puts Cubie in Applications and opens it. Cubie checks for updates automatically.</p>'
+        terminal += (
+            '\n            <p>Puts Cubie in Applications and opens it. Cubie checks for updates automatically.</p>'
+            '\n          </section>'
+        )
 
     values = {
         "PUBLIC_URL": public,

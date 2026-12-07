@@ -59,7 +59,7 @@ Browser handoffs use `quipcall://` to open installed apps from either release. T
 
 | | |
 |---|---|
-| `https://cubiecall.com/` | web client (`/opt/cubie/web`, static) |
+| `https://cubiecall.com/` | the public site and the web client, one build (`/opt/cubie/web`, static): `/`, `/signin`, `/docs/`, `/releases/` |
 | `/api/` | `cubie-server` on `127.0.0.1:4601` |
 | `/rtc` | LiveKit signalling (WebSocket) on `127.0.0.1:7880` |
 | `/download/` | Mac and Windows apps, install script, instructions page (`/opt/cubie/download`) |
@@ -103,6 +103,8 @@ The **Deploy server and web** workflow (`.github/workflows/deploy.yml`) runs on 
 2. The deploy job sends one bundle over SSH: `cubie-server`, `web/` and `revision` (the commit).
 3. On the box `deploy/app.sh receive` checks the bundle (those three, plain files only), keeps what it replaces in `/opt/cubie/previous`, swaps the server and the web client, restarts the server and waits for `/api/health`. If it doesn't answer in half a minute, the previous server, web client and database go back and the run fails. The same build sent again changes nothing.
 4. The job checks `/api/health` and the public page at the configured `CUBIE_PUBLIC_URL`.
+
+The web build is the public site too: the home page and the web app are one `index.html` (a visitor gets the site and no app code; a link to a room, an invitation, `/signin` or a signed-in browser gets the app), and `apps/web/site/build.ts` writes `/docs/` from `apps/web/site/docs/*.md` and `/releases/` from `releases/X.Y.Z.md`, which is why a new release's notes file starts this workflow. nginx serves those folders' `index.html` (`try_files $uri $uri/index.html /index.html`); a box whose nginx predates that rule answers `/docs/` with the home document, whose first script then asks for `/docs/index.html` itself, so the pages work either way and get their clean addresses with the next `make deploy`. The download page is not part of the web build: `deploy/download/index.html` is rendered and published by the Mac and Windows release jobs and by `make deploy`. It links the site's `/site.css` and carries its own copy of the header and footer in `apps/web/site/partials` (`pnpm test` fails when they differ), so after changing either, the page on the site is the old one until the next release or `make deploy`.
 
 It deploys the application only. nginx, the systemd units, LiveKit, certificates, `secrets.env`, the download page and the installer itself change with `make deploy`, which uses the same `deploy/app.sh` steps and the same lock, so the two can't run into each other.
 

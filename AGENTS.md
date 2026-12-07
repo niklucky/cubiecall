@@ -34,6 +34,11 @@ becomes the next release's GitHub release notes, so write it for users:
   `![Alt text](next/<name>.png)`.
 - `make check-releases` checks the file.
 
+The user guide on the site (`/docs/`) is `apps/web/site/docs/*.md`, one page
+per topic with `title:`, `section:`, `order:` and `summary:` in its front
+matter. When a change makes a page there wrong, fix the page in the same pull
+request; a new page needs only the file.
+
 Format and the shipping steps: `releases/README.md`. Cutting a release:
 the `release-cubie` skill (`.claude/skills/release-cubie/SKILL.md`).
 

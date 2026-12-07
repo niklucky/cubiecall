@@ -1,0 +1,141 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { curl, day, docPage, docsIndex, downloadTemplate, fill, frontMatter, loadDocs, loadReleases, markdown, pages, partials, releasesPage, slug } from '../site/build.ts';
+import { rememberSignedIn, showSite } from '../src/site.ts';
+
+const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
+const boot = index.match(/<script>([\s\S]*?)<\/script>/)![1];
+
+/** What index.html's first script makes of an address. */
+function mode(address: string, { signedIn = false, kept = undefined as object | undefined, storage = true } = {}) {
+  const url = new URL(address, 'https://cubie.example');
+  const written: string[] = [];
+  const attributes: Record<string, string> = {};
+  let went = '';
+  const document = { title: 'Site', write: (html: string) => written.push(html), documentElement: { setAttribute: (name: string, value: string) => { attributes[name] = value; } } };
+  const localStorage = { getItem: (key: string) => { if (!storage) throw new Error('no storage'); return signedIn && key === 'cubie.signedin' ? '1' : null; } };
+  runInNewContext(boot, { document, location: { pathname: url.pathname, search: url.search, hash: url.hash, replace: (to: string) => { went = to; } }, history: { state: kept ? { cubie: kept } : null }, localStorage });
+  return { mode: attributes['data-mode'], title: document.title, styles: written.join(''), went };
+}
+
+test('a visitor gets the public page and nothing of the app', () => {
+  const visit = mode('/');
+  assert.equal(visit.mode, 'site');
+  assert.match(visit.styles, /home\.css/);
+  assert.equal(mode('/#features').mode, 'site');
+  assert.equal(mode('/', { storage: false }).mode, 'site');
+});
+
+test('links into Cubie open the app, whoever opens them', () => {
+  for (const address of ['/?room=abc', '/?desktop=challenge&device=phone', '/?manage=abc', '/signin', '/signin#magic=token',
+    '/#roomInvite=token', '/#accountInvite=token', '/#magic=old']) {
+    const opened = mode(address);
+    assert.equal(opened.mode, 'app', address);
+    assert.equal(opened.title, 'Cubie');
+    assert.equal(opened.styles, '');
+  }
+  // A reload after the token has moved out of the address.
+  assert.equal(mode('/', { kept: { magic: '', accountInvite: '', roomInvite: 'token' } }).mode, 'app');
+  assert.equal(mode('/', { kept: { magic: '', accountInvite: '', roomInvite: '' } }).mode, 'site');
+});
+
+test('a written page answered with the home document asks for its file', () => {
+  // nginx without the folder rule: "/docs/" falls back to this document.
+  for (const [address, file] of [['/docs/', '/docs/index.html'], ['/docs', '/docs/index.html'], ['/docs/install/', '/docs/install/index.html'],
+    ['/docs/install', '/docs/install/index.html'], ['/docs/install/#windows', '/docs/install/index.html#windows'], ['/releases/#v0.6.0', '/releases/index.html#v0.6.0'],
+    ['/docs/no-such-page/index.html', '/docs/index.html'], ['/download', '/download/index.html']]) {
+    const opened = mode(address, { signedIn: true });
+    assert.equal(opened.went, file, address);
+    assert.equal(opened.mode, 'go', address);
+    assert.equal(opened.styles, '');
+  }
+  // Nothing else is sent anywhere, and a missing first page can't loop.
+  assert.equal(mode('/docs/index.html').went, '');
+  assert.equal(mode('/documents').went, '');
+  assert.equal(mode('/').went, '');
+});
+
+test('a signed-in browser opens Home at "/", and the site by its sections', () => {
+  assert.equal(mode('/', { signedIn: true }).mode, 'app');
+  assert.equal(mode('/#features', { signedIn: true }).mode, 'site');
+  assert.equal(mode('/#top', { signedIn: true }).mode, 'site');
+});
+
+test('signing in is remembered, and forgetting it leads back to the site', () => {
+  const kept = new Map<string, string>();
+  const storage = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) };
+  rememberSignedIn(true, storage);
+  assert.equal(kept.get('cubie.signedin'), '1');
+  let went = '';
+  assert.equal(showSite(storage, url => { went = url; }), true);
+  assert.equal(went, '/');
+  assert.equal(kept.size, 0);
+  // Storage that keeps the mark would bring the app straight back: stay.
+  went = '';
+  assert.equal(showSite({ getItem: () => '1', removeItem: () => {} }, url => { went = url; }), false);
+  assert.equal(showSite({ getItem: () => { throw new Error('blocked'); }, removeItem: () => {} }, url => { went = url; }), false);
+  assert.equal(went, '');
+  rememberSignedIn(true, { setItem: () => { throw new Error('full'); }, removeItem: () => {} });
+});
+
+test('markdown pages: front matter, headings to link to, typographic quotes', () => {
+  // A release's screenshots are linked from the site's root: the page is served at more than one address.
+  assert.match(markdown('![The menu](0.6.0/menu.png)', { images: '/releases/' }), /<img src="\/releases\/0\.6\.0\/menu\.png" alt="The menu"/);
+  assert.match(markdown('![Far](https://example.com/a.png)', { images: '/releases/' }), /src="https:\/\/example\.com\/a\.png"/);
+  assert.deepEqual(frontMatter('---\ntitle: "The pill"\norder: 3\n---\n\nText'), { meta: { title: 'The pill', order: '3' }, body: '\nText' });
+  assert.deepEqual(frontMatter('No front matter'), { meta: {}, body: 'No front matter' });
+  assert.equal(slug('Rooms & invitations'), 'rooms-invitations');
+  assert.equal(curl('it\'s "Join call", the others\' turn'), 'it’s “Join call”, the others’ turn');
+  const html = markdown('## What\'s new\n\nUse `it\'s` here.\n\n## What\'s new', { shift: 1, prefix: 'v1.0.0-' });
+  assert.match(html, /<h3 id="v1\.0\.0-what-s-new">What’s new<\/h3>/);
+  assert.match(html, /<h3 id="v1\.0\.0-what-s-new-2">/);
+  assert.match(html, /<code>it&#39;s<\/code>/);
+  assert.equal(day('2026-12-06'), '6 December 2026');
+  assert.equal(day('soon'), 'soon');
+});
+
+test('every doc and release becomes a page with the site around it', () => {
+  const docs = loadDocs();
+  assert.ok(docs.length > 0);
+  assert.deepEqual(docs.map(doc => doc.order), docs.map(doc => doc.order).sort((a, b) => a - b));
+  const built = pages();
+  assert.ok(built.has('docs/index.html') && built.has('releases/index.html'));
+  for (const doc of docs) {
+    assert.ok(doc.summary, `${doc.slug} needs a summary`);
+    const page = built.get(`docs/${doc.slug}/index.html`)!;
+    assert.match(page, /<link rel="stylesheet" href="\/site\.css" \/>/);
+    assert.match(page, new RegExp(`<a href="/docs/${doc.slug}/" aria-current="page">`));
+    // Links between the docs lead to pages that exist.
+    for (const [, target] of page.matchAll(/href="\/docs\/([a-z0-9-]+)\/"/g)) assert.ok(built.has(`docs/${target}/index.html`), `${doc.slug} links to /docs/${target}/`);
+  }
+  assert.match(docsIndex(docs), /Documentation/);
+  assert.match(docPage(docs[0], docs), /<nav class="doc-pager"/);
+});
+
+test('release notes: newest first, each with an address of its own', () => {
+  const releases = loadReleases();
+  const numbers = releases.map(release => release.version.split('.').map(Number));
+  for (let i = 1; i < numbers.length; i++) {
+    const [a, b] = [numbers[i - 1], numbers[i]];
+    assert.ok(a[0] - b[0] || a[1] - b[1] || a[2] - b[2] > 0, `${releases[i - 1].version} comes before ${releases[i].version}`);
+  }
+  const page = releasesPage([{ version: '1.2.10', date: '2027-01-02', title: 'Tenth <b>', html: '<p>Body</p>' }, { version: '1.2.9', date: '2027-01-01', title: 'Ninth', html: '' }]);
+  assert.match(page, /id="v1\.2\.10"[\s\S]*Latest[\s\S]*id="v1\.2\.9"/);
+  assert.match(page, /Tenth &lt;b&gt;/);
+  assert.equal(page.match(/Latest/g)!.length, 1);
+  assert.match(fill('<!--site:latest-->', [{ version: '1.2.10', date: '', title: 'Tenth', html: '' }]), /href="\/releases\/#v1\.2\.10"/);
+  assert.match(fill('<!--site:latest-->', []), /Invite-only alpha/);
+});
+
+test('the home page is filled in, and the download page carries the same header and footer', () => {
+  const home = fill(index);
+  assert.doesNotMatch(home, /<!--site:/);
+  const { header, footer } = partials();
+  const squeeze = (html: string) => html.replace(/\s+/g, ' ').trim();
+  const download = squeeze(downloadTemplate());
+  assert.ok(download.includes(squeeze(header)), 'deploy/download/index.html: copy site/partials/header.html into it again');
+  assert.ok(download.includes(squeeze(footer)), 'deploy/download/index.html: copy site/partials/footer.html into it again');
+  assert.match(download, /@TERMINAL_INSTALL@/);
+});

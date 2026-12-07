@@ -2,6 +2,7 @@
 import { defineConfig } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { fileURLToPath } from 'node:url';
+import { sitePages } from './site/build.ts';
 
 for (const key of ['VITE_CUBIE_PUBLIC_URL', 'VITE_CUBIE_LEGACY_URL']) {
   const value = (process.env[key] ?? '').replace(/\/$/, '');
@@ -15,7 +16,7 @@ for (const key of ['VITE_CUBIE_PUBLIC_URL', 'VITE_CUBIE_LEGACY_URL']) {
 }
 
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [svelte(), sitePages()],
   build: {
     rolldownOptions: {
       input: ['index.html', 'legacy-entry.html'].map(page => fileURLToPath(new URL(page, import.meta.url))),

@@ -6,11 +6,361 @@
     <link rel="icon" href="/favicon.ico" sizes="16x16 24x24 32x32 48x48 64x64 128x128 256x256" />
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="description" content="Small, fast video calls. Open the link, say your name, and you are in." />
-    <title>Cubie</title>
+    <meta name="description" content="Cubie is a small, fast app for video and audio calls. In a call there is no window to manage: one pill floats over whatever you’re working on." />
+    <meta property="og:title" content="Cubie: calls that stay out of your way" />
+    <meta property="og:description" content="A small, fast app for video and audio calls, with screen sharing, transcripts made on your Mac, and summaries." />
+    <meta property="og:type" content="website" />
+    <title>Cubie: calls that stay out of your way</title>
+    <link rel="stylesheet" href="/site.css" />
+    <style>[data-mode='app'] #site, [data-mode='site'] #app, [data-mode='go'] body { display: none; }</style>
+    <script>
+      // This one page is both the public home page and the web app. A link
+      // into a call, an invitation, a sign-in or a signed-in browser gets the
+      // app; everyone else gets the page below, with no app code loaded.
+      (function () {
+        // A written page (/docs/…, /releases/, /download) answered with this
+        // document: the server gives folders no index.html (nginx before the
+        // rule in deploy/nginx was installed). Ask for the file itself.
+        var page = /^\/(docs|releases|download)(\/.*)?$/.exec(location.pathname);
+        if (page && page[2] !== '/index.html') {
+          document.documentElement.setAttribute('data-mode', 'go');
+          // "/docs/install/" is "/docs/install/index.html"; a page that isn't
+          // there either leads to the first page of its part of the site.
+          var rest = page[2] || '/';
+          var missing = /\/index\.html$/.test(rest);
+          location.replace('/' + page[1] + (missing ? '/index.html' : rest.replace(/\/?$/, '/index.html') + location.hash));
+          return;
+        }
+        var app = false;
+        try {
+          var kept = (history.state && (history.state.cubie || history.state.quipcall)) || {};
+          app = location.pathname !== '/'
+            || /[?&](room|desktop|manage)=/.test(location.search)
+            || /[#&](magic|accountInvite|roomInvite)=/.test(location.hash)
+            || !!(kept.magic || kept.accountInvite || kept.roomInvite)
+            // "/#features" is the site's, whoever asks.
+            || (location.hash.length < 2 && localStorage.getItem('cubie.signedin') === '1');
+        } catch (e) { /* No storage or history: the public page. */ }
+        document.documentElement.setAttribute('data-mode', app ? 'app' : 'site');
+        if (app) document.title = 'Cubie';
+        else document.write('<link rel="stylesheet" href="/home.css" />');
+      })();
+    </script>
+    <noscript><link rel="stylesheet" href="/home.css" /></noscript>
   </head>
   <body>
+    <div class="site" id="site" data-page="home">
+      <svg width="0" height="0" style="position:absolute" aria-hidden="true">
+        <defs>
+          <!-- Lucide (ISC), as in the apps. -->
+          <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+          <symbol id="i-mic-off" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><path d="M12 19v3"/></symbol>
+          <symbol id="i-video" viewBox="0 0 24 24"><path d="m16 13 5.223 3.482a.5.5 0 0 0 .777-.416V7.87a.5.5 0 0 0-.752-.432L16 10.5"/><rect x="2" y="6" width="14" height="12" rx="2"/></symbol>
+          <symbol id="i-share" viewBox="0 0 24 24"><path d="M13 3H4a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-3"/><path d="M8 21h8"/><path d="M12 17v4"/><path d="m17 8 5-5"/><path d="M17 3h5v5"/></symbol>
+          <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+          <symbol id="i-leave" viewBox="0 0 24 24"><path d="M10.1 13.9a14 14 0 0 0 3.732 2.668 1 1 0 0 0 1.213-.303l.355-.465A2 2 0 0 1 17 15h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2A18 18 0 0 1 2 4a2 2 0 0 1 2-2h3a2 2 0 0 1 2 2v3a2 2 0 0 1-.8 1.6l-.468.351a1 1 0 0 0-.292 1.233 14 14 0 0 0 2.66 3.716"/></symbol>
+          <symbol id="i-captions" viewBox="0 0 24 24"><rect width="18" height="14" x="3" y="5" rx="2" ry="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/></symbol>
+          <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+          <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+          <symbol id="i-lock" viewBox="0 0 24 24"><rect width="18" height="11" x="3" y="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></symbol>
+          <symbol id="i-wave" viewBox="0 0 24 24"><path d="M18 11V6a2 2 0 0 0-4 0"/><path d="M14 10V4a2 2 0 0 0-4 0v2"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.86-5.99-2.34l-3.6-3.6a2 2 0 0 1 2.83-2.82L7 15"/></symbol>
+          <symbol id="i-lines" viewBox="0 0 24 24"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></symbol>
+          <symbol id="i-clock" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+          <symbol id="i-key" viewBox="0 0 24 24"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="M6 8h.01M10 8h.01M14 8h.01M18 8h.01M8 12h.01M12 12h.01M16 12h.01M7 16h10"/></symbol>
+          <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+          <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></symbol>
+          <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></symbol>
+          <symbol id="i-person" viewBox="0 0 100 100"><circle cx="50" cy="41" r="17"/><path d="M12 106c0-27 17-41 38-41s38 14 38 41z"/></symbol>
+        </defs>
+      </svg>
+      <!--site:header-->
+      <main>
+        <section class="hero wrap">
+          <!--site:latest-->
+          <h1>Calls that stay<br />out of your way.</h1>
+          <p class="lede">Cubie is a small, fast app for video and audio calls. While you talk there’s no window to manage: the call is one pill, floating over whatever you’re working on.</p>
+          <div class="cta">
+            <a class="b pri lg" href="/download/" id="get"><svg class="i" width="20" height="20"><use href="#i-down" /></svg><span>Download Cubie</span></a>
+            <a class="b line lg" href="#features">See what it does</a>
+          </div>
+          <p class="fine">For Mac and Windows. Got a link to a call? It opens in your browser, no app needed.</p>
+
+          <figure class="scene" role="img" aria-label="A desktop with a code editor and a document open. Over them floats Cubie’s call pill: three faces, a stack of three more people, and buttons for captions, more, sharing, the microphone and leaving. Two camera bubbles and a line of live captions ride on it.">
+            <div class="desk" aria-hidden="true">
+              <div class="win editor">
+                <div class="bar"><i></i><i></i><i></i><span>checkout.tsx</span></div>
+                <div class="code">
+                  <p><i class="k" style="width:4em"></i><i style="width:9em"></i><i class="s" style="width:6em"></i></p>
+                  <p><i class="k" style="width:4em"></i><i style="width:6em"></i><i class="s" style="width:11em"></i></p>
+                  <p></p>
+                  <p><i class="k" style="width:5em"></i><i class="f" style="width:8em"></i><i style="width:3em"></i></p>
+                  <p class="in1"><i class="k" style="width:3em"></i><i style="width:7em"></i><i class="f" style="width:6em"></i><i style="width:4em"></i></p>
+                  <p class="in1"><i class="k" style="width:3em"></i><i style="width:5em"></i><i class="s" style="width:9em"></i></p>
+                  <p class="in1 hl"><i class="k" style="width:2em"></i><i style="width:8em"></i><i class="f" style="width:5em"></i></p>
+                  <p class="in2"><i class="k" style="width:4em"></i><i class="s" style="width:12em"></i></p>
+                  <p class="in2"><i style="width:6em"></i><i class="f" style="width:7em"></i><i style="width:3em"></i></p>
+                  <p class="in1"><i style="width:1em"></i></p>
+                  <p class="in1"><i class="k" style="width:4em"></i><i style="width:10em"></i></p>
+                  <p class="in2"><i class="f" style="width:5em"></i><i class="s" style="width:8em"></i><i style="width:5em"></i></p>
+                  <p class="in2"><i style="width:9em"></i><i class="k" style="width:3em"></i></p>
+                  <p class="in1"><i style="width:1em"></i></p>
+                  <p><i style="width:1em"></i></p>
+                </div>
+              </div>
+              <div class="win doc">
+                <div class="bar"><i></i><i></i><i></i><span>Launch plan</span></div>
+                <div class="page">
+                  <b style="width:11em"></b>
+                  <i style="width:100%"></i><i style="width:92%"></i><i style="width:64%"></i>
+                  <div class="chart"><s style="height:34%"></s><s style="height:52%"></s><s style="height:46%"></s><s style="height:71%"></s><s class="on" style="height:88%"></s></div>
+                  <i style="width:96%"></i><i style="width:80%"></i>
+                </div>
+              </div>
+              <div class="widget">
+                <div class="riders">
+                  <div class="cap"><b style="color:hsl(19 80% 72%)">Anna</b><span>so if the build is green, we ship on Thursday</span></div>
+                  <div class="bubs">
+                    <span class="bub speaking" style="--h:19"><svg><use href="#i-person" /></svg></span>
+                    <span class="bub" style="--h:127"><svg><use href="#i-person" /></svg></span>
+                  </div>
+                </div>
+                <div class="pill">
+                  <span class="face speaking"><span class="av" style="--h:19">A</span></span>
+                  <span class="face"><span class="av" style="--h:127">L</span></span>
+                  <span class="face"><span class="av" style="--h:247">N</span><span class="badge mute"><svg class="i"><use href="#i-mic-off" /></svg></span></span>
+                  <span class="stack"><span class="pile"><span class="g2"><span class="av" style="--h:283"></span></span><span class="g1"><span class="av" style="--h:190"></span></span><span class="front"><span class="av" style="--h:329">M</span></span></span><span class="cnt">+3</span></span>
+                  <span class="vsep"></span>
+                  <span class="btns">
+                    <span class="tb"><svg class="i"><use href="#i-captions" /></svg><span class="rec-dot"></span></span>
+                    <span class="tb"><svg class="i"><use href="#i-more" /></svg></span>
+                    <span class="tb"><svg class="i"><use href="#i-share" /></svg></span>
+                    <span class="tb off"><svg class="i"><use href="#i-mic-off" /></svg></span>
+                    <span class="tb leave"><svg class="i lay"><use href="#i-leave" /></svg></span>
+                  </span>
+                </div>
+              </div>
+            </div>
+          </figure>
+        </section>
+
+        <section class="why wrap" aria-labelledby="why-h">
+          <h2 id="why-h">Made for talking while you work.</h2>
+          <div class="three">
+            <article>
+              <h3>Out of the way</h3>
+              <p>Pairing, reviews, a quick question, a standup. The call sits in a small pill above your editor or your document and never takes the keyboard from you.</p>
+            </article>
+            <article>
+              <h3>Small on purpose</h3>
+              <p>A native app with its own media engine and no browser inside. A video call for two takes about 190 MB of memory and a tenth of one processor core.</p>
+            </article>
+            <article>
+              <h3>What’s said stays with you</h3>
+              <p>Transcripts are written by a Mac in the call, not by a cloud service. Transcripts and recordings are kept on your own devices, and summaries use the model and the key you choose.</p>
+            </article>
+          </div>
+        </section>
+
+        <section class="features wrap" id="features" aria-label="Features">
+          <article class="feature">
+            <div class="say">
+              <p class="eyebrow">The pill</p>
+              <h2>The whole call in one small pill.</h2>
+              <p>It floats above every app and every Space. Whoever spoke last is in it, with a green ring around the person talking now, and its four buttons never move: more, share, microphone, leave.</p>
+              <ul>
+                <li>Drop it at a side of the screen and it stands as a column. Push it into the edge and it tucks away as a tab.</li>
+                <li>Cameras are bubbles of their own: drag one anywhere, zoom it, or put it out of sight.</li>
+                <li>Muted? Hold the microphone button, or the right Option key, and talk.</li>
+              </ul>
+            </div>
+            <figure class="shot" role="img" aria-label="A screen with the pill standing as a column at its right edge, two camera bubbles beside it, and the same call tucked into a small tab at the left edge.">
+              <div class="mock screen" aria-hidden="true">
+                <div class="tabbed"><i class="on"></i><i></i><i class="me"></i></div>
+                <div class="ghost"></div>
+                <div class="bubs col">
+                  <span class="bub speaking" style="--h:329"><svg><use href="#i-person" /></svg></span>
+                  <span class="bub" style="--h:190"><svg><use href="#i-person" /></svg></span>
+                </div>
+                <div class="pill v">
+                  <span class="face speaking"><span class="av" style="--h:329">M</span></span>
+                  <span class="face"><span class="av" style="--h:190">O</span></span>
+                  <span class="face"><span class="av" style="--h:247">N</span></span>
+                  <span class="vsep"></span>
+                  <span class="btns">
+                    <span class="tb"><svg class="i"><use href="#i-more" /></svg></span>
+                    <span class="tb"><svg class="i"><use href="#i-share" /></svg></span>
+                    <span class="tb"><svg class="i"><use href="#i-mic" /></svg></span>
+                    <span class="tb leave"><svg class="i lay"><use href="#i-leave" /></svg></span>
+                  </span>
+                </div>
+              </div>
+            </figure>
+          </article>
+
+          <article class="feature flip">
+            <div class="say">
+              <p class="eyebrow">The call window</p>
+              <h2>A full window when you want one.</h2>
+              <p>Double-click the pill and the call opens in a window. The layout picks itself: a grid for a few people, whoever is speaking big when there are more, a shared screen big with faces beside it.</p>
+              <ul>
+                <li>People and the live transcript open in a side panel.</li>
+                <li>Close the window and the call goes back to the pill. Leaving is always the red button.</li>
+              </ul>
+            </div>
+            <figure class="shot" role="img" aria-label="The call window: four people in a grid, one of them speaking, a transcript in the side panel and round buttons under the video.">
+              <div class="mock cw" aria-hidden="true">
+                <div class="cw-top"><b>Team standup</b><span>12:48</span><em class="rec"><i></i>REC 4:12</em><em><svg class="i"><use href="#i-captions" /></svg>Transcribing</em></div>
+                <div class="cw-body">
+                  <div class="tiles">
+                    <div class="tile speaking" style="--h:19"><span class="av">A</span><u>Anna</u></div>
+                    <div class="tile" style="--h:329"><span class="av">M</span><u>Max</u></div>
+                    <div class="tile" style="--h:127"><span class="av">L</span><u><svg class="i"><use href="#i-mic-off" /></svg>Lena</u></div>
+                    <div class="tile" style="--h:247"><span class="av">N</span><u>You</u></div>
+                  </div>
+                  <div class="side">
+                    <div class="tabs"><span>People <small>4</small></span><span class="on">Transcript</span></div>
+                    <div class="chat">
+                      <small>Anna · 12:46</small><p>The importer is done, I’m on the tests now.</p>
+                      <small class="r">12:47</small><p class="me">Good. Can we ship it this week?</p>
+                      <small>Max · 12:47</small><p>If the build is green tomorrow, yes.</p>
+                      <small>Anna · 12:48</small><p class="draft">Then let’s say Thursday, and I’ll</p>
+                    </div>
+                  </div>
+                </div>
+                <div class="cw-bar">
+                  <span class="tb"><svg class="i"><use href="#i-mic" /></svg></span><span class="tb"><svg class="i"><use href="#i-video" /></svg></span><span class="tb"><svg class="i"><use href="#i-share" /></svg></span>
+                  <span class="gap"></span>
+                  <span class="tb"><svg class="i"><use href="#i-users" /></svg></span><span class="tb sel"><svg class="i"><use href="#i-captions" /></svg></span>
+                  <span class="gap"></span>
+                  <span class="tb leave wide"><svg class="i lay"><use href="#i-leave" /></svg></span>
+                </div>
+              </div>
+            </figure>
+          </article>
+
+          <article class="feature">
+            <div class="say">
+              <p class="eyebrow">Screen sharing</p>
+              <h2>Share at the frame rate the work needs.</h2>
+              <p>Pick 5 or 15 frames a second for text, kept sharp up to 2560 pixels wide, or 30 or 60 for anything that moves. When the network gets worse, text keeps its sharpness and motion keeps its smoothness.</p>
+              <ul>
+                <li>Everyone can share at the same time. Each share floats in its own window; double-click it for full screen.</li>
+                <li>Cubie’s own windows never show up in what you share.</li>
+              </ul>
+            </div>
+            <figure class="shot" role="img" aria-label="The share picker: three windows to choose from, and four frame-rate presets, 5 and 15 frames a second for text, 30 and 60 for motion.">
+              <div class="mock picker" aria-hidden="true">
+                <b class="t">Share your screen</b>
+                <div class="thumbs">
+                  <div class="th on"><div class="pv code"><i style="width:60%"></i><i style="width:82%"></i><i style="width:44%"></i><i style="width:70%"></i><i style="width:52%"></i></div><span>checkout.tsx</span></div>
+                  <div class="th"><div class="pv page"><b></b><i></i><i></i><i style="width:60%"></i></div><span>Launch plan</span></div>
+                  <div class="th"><div class="pv wall"></div><span>Entire screen</span></div>
+                </div>
+                <div class="presets">
+                  <div><small>Text</small><span>5 fps</span><span class="on">15 fps</span></div>
+                  <div><small>Motion</small><span>30 fps</span><span>60 fps</span></div>
+                </div>
+                <div class="acts"><span class="btn">Cancel</span><span class="btn pri">Share</span></div>
+              </div>
+            </figure>
+          </article>
+
+          <article class="feature flip">
+            <div class="say">
+              <p class="eyebrow">After the call</p>
+              <h2>Remember what was said, without sending it anywhere.</h2>
+              <p>Turn on <b>Transcribe</b> and one Mac in the call writes down everything said, with a speech model running on that Mac. Each voice arrives on its own, so the transcript always knows who said what, and everyone reads it live.</p>
+              <ul>
+                <li><b>Record</b> everyone’s voice, or the voices and a screen, to a file on your Mac. Everyone sees that a recording is on.</li>
+                <li><b>Summarize</b> a past call: decisions, action items and open questions, written by Claude, OpenAI, Gemini or another model, with your own key.</li>
+              </ul>
+            </div>
+            <figure class="shot" role="img" aria-label="A summary of a call with its decisions and action items, over the call’s transcript.">
+              <div class="mock notes" aria-hidden="true">
+                <div class="tr">
+                  <div class="tr-h"><i></i>On Anna’s Mac · Parakeet v3</div>
+                  <small>Max · 12:47</small><p>If the build is green tomorrow, yes.</p>
+                  <small>Anna · 12:48</small><p>Then let’s say Thursday, and I’ll write the release notes.</p>
+                  <small class="r">12:48</small><p class="me">I’ll ask Lena to test the Windows build.</p>
+                  <small>Lena · 12:49</small><p class="draft">Sure, send me the</p>
+                </div>
+                <div class="sum">
+                  <div class="sum-h"><b>Summary</b><span>Team standup · 32 min</span></div>
+                  <h4>Decisions</h4>
+                  <p><svg class="i"><use href="#i-check" /></svg>Ship the importer on Thursday if the build is green.</p>
+                  <h4>Action items</h4>
+                  <p><span class="av" style="--h:19">A</span>Anna writes the release notes.</p>
+                  <p><span class="av" style="--h:127">L</span>Lena tests the Windows build.</p>
+                  <h4>Open questions</h4>
+                  <p><i class="q"></i>Who answers support on launch day?</p>
+                  <small>Written by Claude Sonnet, with your key</small>
+                </div>
+              </div>
+            </figure>
+          </article>
+        </section>
+
+        <section class="rest wrap" aria-labelledby="more-h">
+          <h2 id="more-h">And the rest of a good call.</h2>
+          <div class="grid">
+            <article><svg class="i"><use href="#i-link" /></svg><h3>A link is enough</h3><p>Send a link. Whoever opens it types a name and is in the call, in their browser, on a computer or a phone. No app and no account.</p></article>
+            <article><svg class="i"><use href="#i-lock" /></svg><h3>Rooms that stay</h3><p>A room is a link that keeps working, for the people you call often. Private rooms let in only the people you invite; public ones, anyone with the link.</p></article>
+            <article><svg class="i"><use href="#i-wave" /></svg><h3>Poke someone over</h3><p>Need a person who’s in another call? Poke them. Their Cubie chimes, and one click brings them over while their own call waits on hold.</p></article>
+            <article><svg class="i"><use href="#i-lines" /></svg><h3>Your voice, not your room</h3><p>A neural noise filter takes the keyboard, the fan and the street out of your microphone, on top of echo cancellation, without making your voice dip.</p></article>
+            <article><svg class="i"><use href="#i-clock" /></svg><h3>Every call, afterwards</h3><p>Home keeps your rooms and their calls: who was there, for how long, what was shared, the transcript, the recording and the summary.</p></article>
+            <article><svg class="i"><use href="#i-key" /></svg><h3>No passwords</h3><p>You sign in with your email and a six-digit code. An invitation link is how a new person gets an account.</p></article>
+          </div>
+        </section>
+
+        <section class="numbers wrap" aria-labelledby="num-h">
+          <div class="panel">
+            <div class="say">
+              <p class="eyebrow">Footprint first</p>
+              <h2 id="num-h">We measure it, so you don’t feel it.</h2>
+              <p>Every release is checked against a budget for size, memory and processor time. These are our own measurements of the Mac app on an Apple silicon MacBook Pro.</p>
+            </div>
+            <dl>
+              <div><dt>54<small>MB</small></dt><dd>The whole Mac app, speech-to-text engine included</dd></div>
+              <div><dt>9<small>%</small></dt><dd>Of one processor core in a 720p video call for two</dd></div>
+              <div><dt>189<small>MB</small></dt><dd>Memory in that call, video memory included</dd></div>
+              <div><dt>15<small>%</small></dt><dd>Of one core with ten people on screen</dd></div>
+            </dl>
+          </div>
+        </section>
+
+        <section class="final wrap" aria-labelledby="get-h">
+          <div class="panel">
+            <img src="/favicon.svg" width="96" height="96" alt="" loading="lazy" />
+            <h2 id="get-h">Get Cubie.</h2>
+            <p>Cubie is invite-only while it’s in alpha: the app asks for the email you were invited with. Joining someone’s call never needs an invitation.</p>
+            <div class="cta">
+              <a class="b pri lg" href="/download/"><svg class="i" width="20" height="20"><use href="#i-down" /></svg>Download</a>
+              <a class="b lg" href="/docs/">Read the docs</a>
+            </div>
+            <ul class="systems-line">
+              <li><b>Mac</b> macOS 12.3 or later</li>
+              <li><b>Windows</b> test build, 10 and 11</li>
+              <li><b>Browser</b> join any call</li>
+              <li><b>iPhone</b> in the works</li>
+              <li><b>Linux</b> later</li>
+            </ul>
+          </div>
+        </section>
+      </main>
+      <!--site:footer-->
+      <script>
+        // The button names the visitor's system; the page it leads to is the same.
+        (function () {
+          var ua = navigator.userAgent, label = document.querySelector('#get span');
+          if (/iPhone|iPad|Android/.test(ua)) return;
+          if (/Mac/.test(ua)) label.textContent = 'Download for Mac';
+          else if (/Windows/.test(ua)) { label.textContent = 'Download for Windows'; label.parentNode.href = '/download/#windows'; }
+        })();
+      </script>
+    </div>
     <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <script type="module">
+      if (document.documentElement.getAttribute('data-mode') === 'app') import('/src/main.ts');
+    </script>
   </body>
 </html>
