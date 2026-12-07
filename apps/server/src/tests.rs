@@ -3430,3 +3430,80 @@ async fn room_icon_is_shared_persistent_and_only_editable_by_its_owner() {
     );
     assert!(t.req("GET", &path, &owner, json!({})).await.1["room"]["icon"].is_null());
 }
+#[tokio::test]
+async fn email_invitations_are_sent_and_rooms_count_their_people() {
+    let t = Test::new().await;
+    let admin = t.admin().await;
+    let room = t.room(&admin, "private").await;
+    // An invitation for an email goes to it, with the same link the owner
+    // gets to send some other way.
+    let (status, v, _) = t
+        .req(
+            "POST",
+            &format!("/api/rooms/{room}/invites"),
+            &admin,
+            json!({"kind":"member","email":"Friend@Example.com"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["emailed"], true);
+    let url = v["url"].as_str().unwrap();
+    let mail = std::fs::read_to_string(
+        t.dir
+            .path()
+            .join("mail")
+            .join(format!("{}.invite.txt", auth::hash("friend@example.com"))),
+    )
+    .unwrap();
+    assert!(mail.contains("invited you to Project"), "{mail}");
+    assert!(mail.trim_end().ends_with(url), "{mail}");
+    let token = url.split('=').nth(1).unwrap();
+    assert_eq!(v["hash"], auth::hash(token));
+    // A link for anyone is only handed back.
+    let (_, v, _) = t
+        .req(
+            "POST",
+            &format!("/api/rooms/{room}/invites"),
+            &admin,
+            json!({"kind":"guest"}),
+        )
+        .await;
+    assert_eq!(v["emailed"], false);
+    let (_, list, _) = t.req("GET", "/api/rooms", &admin, json!({})).await;
+    let listed = &list.as_array().unwrap()[0];
+    assert_eq!(listed["id"], room);
+    assert_eq!(listed["people"], 1);
+    assert_eq!(listed["invited"], 2);
+    assert_eq!(listed["live"], json!([]));
+    // Someone takes the link for anyone, and there's a call.
+    let (g, _) = t.user(&admin, "max@example.com").await;
+    let guest_token = v["url"].as_str().unwrap().split('=').nth(1).unwrap();
+    assert_eq!(
+        t.req(
+            "POST",
+            "/api/invites/redeem",
+            &g,
+            json!({"token":guest_token})
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    t.calls.lock().unwrap().insert(
+        room.clone(),
+        vec![
+            json!({"identity":"x:1","name":"Anna"}),
+            json!({"identity":"y:1"}),
+        ],
+    );
+    let (_, list, _) = t.req("GET", "/api/rooms", &admin, json!({})).await;
+    let listed = &list.as_array().unwrap()[0];
+    assert_eq!(listed["people"], 2);
+    assert_eq!(listed["invited"], 1);
+    assert_eq!(listed["live"], json!(["Anna", "Guest"]));
+    // A member sees how many people, not the owner's invitations.
+    let (_, list, _) = t.req("GET", "/api/rooms", &g, json!({})).await;
+    let listed = &list.as_array().unwrap()[0];
+    assert_eq!(listed["people"], 2);
+    assert_eq!(listed["invited"], 0);
+}

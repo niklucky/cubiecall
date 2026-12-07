@@ -526,6 +526,34 @@ impl Shell {
         })
         .detach();
     }
+    /// Ask for the rooms again, for who's in their calls now, while Home is
+    /// open. Quiet: a failure waits for the next time, and an expired
+    /// session for the next full refresh.
+    pub fn refresh_rooms(&mut self, cx: &mut Context<Self>) {
+        let args = self.args.clone();
+        if args.session.is_none() || self.principal.is_none() {
+            return;
+        }
+        let expected = args.session.clone();
+        cx.spawn(async move |this, cx| {
+            let rooms = request(&args.server, args.session.as_deref(), "/rooms", None, "GET")
+                .await
+                .and_then(|v| Ok(serde_json::from_value::<Vec<SavedRoom>>(v)?));
+            let _ = this.update(cx, |s, cx| {
+                if s.args.session != expected {
+                    return;
+                }
+                match rooms {
+                    Ok(rooms) => {
+                        s.store.refresh_rooms(rooms);
+                        cx.notify();
+                    }
+                    Err(e) => tracing::debug!("rooms: {e:#}"),
+                }
+            });
+        })
+        .detach();
+    }
     /// The sign-in window was closed before it was done.
     pub fn cancel_sign_in(&mut self, cx: &mut Context<Self>) {
         if !self.auth_attempt.pending() {

@@ -50,6 +50,19 @@ pub struct SavedRoom {
     pub owner: String,
     #[serde(default)]
     pub expires: Option<i64>,
+    /// Everyone who can join, you included, as the server last said.
+    #[serde(default)]
+    pub people: Option<u32>,
+    /// Invitations nobody has used yet (the owner's to see).
+    #[serde(default)]
+    pub invited: Option<u32>,
+    /// Who is in its call now, by name; `None` until the server says.
+    /// Never saved: a call that was going on isn't one now.
+    #[serde(default, skip_serializing)]
+    pub live: Option<Vec<String>>,
+    /// When that call began, unix seconds.
+    #[serde(default, skip_serializing)]
+    pub live_since: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -546,6 +559,16 @@ impl Store {
             room.name.clone_from(name);
         }
         if let Some(existing) = self.rooms.iter_mut().find(|r| r.id == room.id) {
+            // A room's own page (Room access) says nothing of its people
+            // or its call: what the list said holds.
+            if room.people.is_none() {
+                room.people = existing.people;
+                room.invited = existing.invited;
+            }
+            if room.live.is_none() {
+                room.live = existing.live.take();
+                room.live_since = existing.live_since;
+            }
             *existing = room;
         } else {
             self.rooms.insert(0, room);
@@ -1083,6 +1106,7 @@ mod tests {
             kind: super::RoomKind::Direct,
             expires: Some(i64::MAX),
             owner: "owner".into(),
+            ..Default::default()
         };
         store.cache_room(direct.clone());
         assert!(store.rooms.is_empty());
@@ -1237,5 +1261,36 @@ mod tests {
         // 2026-11-07
         assert_eq!(civil_from_days(20_764), (2026, 11, 7));
         assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    }
+
+    #[test]
+    fn a_rooms_own_page_keeps_what_the_list_said_of_its_people_and_call() {
+        let mut store = Store::default();
+        store.bind_rooms(Some("owner"));
+        store.refresh_rooms(vec![SavedRoom {
+            id: "r".into(),
+            name: "Family".into(),
+            owner: "owner".into(),
+            people: Some(3),
+            invited: Some(2),
+            live: Some(vec!["Anna".into()]),
+            live_since: Some(10),
+            ..Default::default()
+        }]);
+        // Room access answers with the room alone.
+        store.cache_room(SavedRoom {
+            id: "r".into(),
+            name: "Family and friends".into(),
+            owner: "owner".into(),
+            ..Default::default()
+        });
+        let room = &store.rooms[0];
+        assert_eq!(room.name, "Family and friends");
+        assert_eq!((room.people, room.invited), (Some(3), Some(2)));
+        assert_eq!(room.live.as_deref(), Some(&["Anna".to_owned()][..]));
+        // Who's in a call is never saved.
+        let saved = serde_json::to_value(room).unwrap();
+        assert!(saved.get("live").is_none() && saved.get("live_since").is_none());
+        assert_eq!(saved["people"], 3);
     }
 }

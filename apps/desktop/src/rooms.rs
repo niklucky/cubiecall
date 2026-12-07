@@ -27,7 +27,6 @@ struct Member {
 #[derive(Clone, Deserialize)]
 struct Invitation {
     hash: String,
-    kind: String,
     email: Option<String>,
     expires: i64,
 }
@@ -77,16 +76,24 @@ enum Action {
     Load,
     Create,
     Keep,
-    Rename,
     InviteGuest,
     InviteMember,
     Revoke(String),
     Remove(String),
     Close,
 }
+/// An invitation just made: its link (which works once), the pending
+/// invitation it is, and for an email, whether the email went out.
+#[derive(Clone, Debug, PartialEq)]
+struct Issued {
+    url: String,
+    hash: Option<String>,
+    email: Option<String>,
+    emailed: bool,
+}
 struct Reply {
     detail: Option<Detail>,
-    link: Option<String>,
+    issued: Option<Issued>,
     mutation_error: Option<String>,
 }
 
@@ -112,7 +119,18 @@ pub fn open(id: Option<String>, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(540.0), px(650.0)),
+            // Snapshots can see a whole room's access at once.
+            size(
+                px(540.0),
+                px(if cfg!(feature = "snapshot") {
+                    std::env::var("CUBIE_ACCESS_HEIGHT")
+                        .ok()
+                        .and_then(|h| h.parse().ok())
+                        .unwrap_or(650.0)
+                } else {
+                    650.0
+                }),
+            ),
             cx,
         ))),
         window_min_size: Some(size(px(460.0), px(420.0))),
@@ -150,7 +168,11 @@ pub struct RoomAccess {
     closed: bool,
     error: Option<String>,
     notice: Option<String>,
-    link: Option<String>,
+    /// The invitation made last, shown until another is made.
+    issued: Option<Issued>,
+    /// The links of invitations made in this window, by invitation: a
+    /// link is only ever shown once, so it's kept here to copy again.
+    links: std::collections::HashMap<String, String>,
     copied: Option<String>,
     confirm: Option<Confirm>,
     /// The call you're in, if it's in this room: who's in it, and what
@@ -166,20 +188,13 @@ impl RoomAccess {
         let shell = Shell::global(cx);
         let args = shell.read(cx).args.clone();
         let name = cx.new(|cx| TextInput::new("", "Room name", cx));
-        let email = cx.new(|cx| TextInput::new("", "Member’s account email", cx).with_max_len(254));
+        let email = cx.new(|cx| TextInput::new("", "Their email", cx).with_max_len(254));
         if id.is_none() {
             name.update(cx, |v, cx| v.focus(w, cx));
         }
         let subscriptions = vec![
             cx.subscribe_in(&name, w, |this, _, event, w, cx| match event {
-                InputEvent::Submit => this.run(
-                    if this.id.is_none() {
-                        Action::Create
-                    } else {
-                        Action::Rename
-                    },
-                    cx,
-                ),
+                InputEvent::Submit => this.run(Action::Create, cx),
                 InputEvent::Cancel => w.remove_window(),
                 InputEvent::Changed => cx.notify(),
             }),
@@ -192,7 +207,8 @@ impl RoomAccess {
                 if shell.read(cx).args.session != this.args.session {
                     this.invalid_session = true;
                     this.detail = None;
-                    this.link = None;
+                    this.issued = None;
+                    this.links.clear();
                     this.confirm = None;
                     this.error = Some("Your account changed. Close and reopen this window.".into());
                 }
@@ -213,7 +229,8 @@ impl RoomAccess {
             closed: false,
             error: None,
             notice: None,
-            link: None,
+            issued: None,
+            links: Default::default(),
             copied: None,
             confirm: None,
             call: None,
@@ -374,13 +391,13 @@ impl RoomAccess {
         }
         let name = self.name.read(cx).text().trim().to_owned();
         let email = self.email.read(cx).text().trim().to_owned();
-        if matches!(action, Action::Create | Action::Rename) && name.is_empty() {
+        if matches!(action, Action::Create) && name.is_empty() {
             self.error = Some("Enter a room name.".into());
             cx.notify();
             return;
         }
         if matches!(action, Action::InviteMember) && email.is_empty() {
-            self.error = Some("Enter the member’s account email.".into());
+            self.error = Some("Enter the email to send the invitation to.".into());
             cx.notify();
             return;
         }
@@ -408,7 +425,7 @@ impl RoomAccess {
                             let created = v.id.is_none();
                             v.id = Some(detail.room.id.clone());
                             v.kind = detail.room.kind;
-                            if matches!(performed, Action::Load | Action::Create | Action::Rename) {
+                            if matches!(performed, Action::Load | Action::Create) {
                                 v.name.update(cx, |input, cx| {
                                     input.set_text(detail.room.name.clone(), cx)
                                 });
@@ -451,7 +468,7 @@ impl RoomAccess {
                         } else if matches!(performed, Action::Close) && !mutation_failed {
                             v.closed = true;
                             v.detail = None;
-                            v.link = None;
+                            v.issued = None;
                             if let Some(id) = &v.id {
                                 Shell::global(cx).update(cx, |s, cx| {
                                     s.store.close_room(id);
@@ -464,29 +481,34 @@ impl RoomAccess {
                                 });
                             }
                         }
-                        if let Some(link) = reply.link {
-                            v.link = Some(link);
+                        let issued = reply.issued;
+                        if let Some(issued) = &issued {
+                            if let Some(hash) = &issued.hash {
+                                v.links.insert(hash.clone(), issued.url.clone());
+                            }
+                            if issued.email.is_some() {
+                                v.email.update(cx, |input, cx| input.set_text("", cx));
+                            }
+                            v.issued = Some(issued.clone());
                             v.copied = None;
                         }
                         if !mutation_failed {
-                            v.notice = Some(
-                                match performed {
-                                    Action::Load => "Room access refreshed.",
-                                    Action::Create => "Room created.",
-                                    Action::Keep => "Room kept. Its link no longer expires.",
-                                    Action::Rename => "Room name saved.",
-                                    Action::InviteGuest | Action::InviteMember => {
-                                        "Invitation ready. Copy the link and share it."
-                                    }
-                                    Action::Revoke(_) => "Invitation revoked.",
-                                    Action::Remove(_) => "Access removed.",
-                                    Action::Close => "Room closed.",
+                            // An invitation's card says what became of it.
+                            v.notice = match performed {
+                                Action::Load => Some("Room access refreshed."),
+                                Action::Create => Some("Room created."),
+                                Action::Keep => Some("Room kept. Its link no longer expires."),
+                                Action::InviteGuest | Action::InviteMember => None,
+                                Action::Revoke(_) => Some("Invitation revoked."),
+                                Action::Remove(_) => Some("Access removed."),
+                                Action::Close => Some("Room closed."),
+                            }
+                            .map(Into::into);
+                            if let Action::Revoke(hash) = &performed {
+                                v.links.remove(hash);
+                                if v.issued.as_ref().and_then(|i| i.hash.as_ref()) == Some(hash) {
+                                    v.issued = None;
                                 }
-                                .into(),
-                            );
-                            if matches!(performed, Action::Revoke(_) | Action::Remove(_)) {
-                                v.link = None;
-                                v.copied = None;
                             }
                         }
                     }
@@ -517,9 +539,13 @@ impl RoomAccess {
                 self.run(Action::Create, cx);
             }
             "room-guest" => self.run(Action::InviteGuest, cx),
-            "room-member" => {
-                self.email
-                    .update(cx, |v, cx| v.set_text("member@example.test", cx));
+            // "room-member", or "room-member=<email>".
+            member if member.starts_with("room-member") => {
+                let email = member
+                    .strip_prefix("room-member=")
+                    .unwrap_or("member@example.test")
+                    .to_owned();
+                self.email.update(cx, |v, cx| v.set_text(email, cx));
                 self.run(Action::InviteMember, cx);
             }
             "room-refresh" => self.run(Action::Load, cx),
@@ -577,10 +603,76 @@ impl RoomAccess {
         let Ok(path) = std::env::var("CUBIE_ROOM_TEST_STATE") else {
             return;
         };
-        let value = json!({"room":self.id,"kind":self.kind,"closed":self.closed,"link":self.link,"error":self.error,"notice":self.notice,
+        let value = json!({"room":self.id,"kind":self.kind,"closed":self.closed,"link":self.issued.as_ref().map(|i| &i.url),"emailed":self.issued.as_ref().map(|i| i.emailed),"error":self.error,"notice":self.notice,
             "members":self.detail.as_ref().map(|d|d.members.iter().map(|m|json!({"id":m.id,"revoked":m.revoked})).collect::<Vec<_>>()),
             "invites":self.detail.as_ref().map(|d|d.invites.len())});
         let _ = std::fs::write(path, serde_json::to_vec(&value).unwrap());
+    }
+
+    /// The invitation just made: sent, or its link to send yourself.
+    fn issued_card(&self, issued: &Issued, cx: &mut Context<Self>) -> Div {
+        let copied = self.copied.as_ref() == Some(&issued.url);
+        let link = issued.url.clone();
+        let (title, text, kind) = match (&issued.email, issued.emailed) {
+            (Some(email), true) => (
+                format!("Invitation sent to {email}"),
+                "If it doesn't arrive, copy the link and send it another way. It works once, and only for that email.",
+                Kind::Secondary,
+            ),
+            (Some(email), false) => (
+                format!("Invitation ready for {email}"),
+                "The email didn't go out. Copy the link and send it yourself; it works once, and only for that email.",
+                Kind::Primary,
+            ),
+            (None, _) => (
+                "One-time link ready".to_owned(),
+                "It lets in the first person who opens it. They sign in or make an account, then they're in until you remove them.",
+                Kind::Primary,
+            ),
+        };
+        div()
+            .p(px(12.0))
+            .rounded(px(9.0))
+            .bg(rgb(FIELD))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(issued.emailed, |el| {
+                        el.child(crate::ui::icon(
+                            Icon::Check,
+                            14.0,
+                            rgb(crate::theme::SPEAKING),
+                        ))
+                    })
+                    .child(heading(title)),
+            )
+            .child(note(text))
+            .when(issued.email.is_none(), |el| {
+                el.child(
+                    div()
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_DIM))
+                        .child(issued.url.clone()),
+                )
+            })
+            .child(
+                div().flex().child(
+                    button(
+                        "copy-invitation",
+                        if copied { "Copied" } else { "Copy link" },
+                        Some(if copied { Icon::Check } else { Icon::Copy }),
+                        kind,
+                        issued.emailed,
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| v.copy(link.clone(), cx))),
+                ),
+            )
     }
 
     fn copy(&mut self, text: String, cx: &mut Context<Self>) {
@@ -615,18 +707,17 @@ async fn execute(
                 members: vec![],
                 invites: vec![],
             }),
-            link: None,
+            issued: None,
             mutation_error: None,
         });
     }
     let room_id = id.unwrap_or_default();
     let path = format!("/rooms/{room_id}");
-    let mut link = None;
+    let mut issued = None;
     let mutation = match action {
         Action::Load => Ok(json!({})),
         Action::Create => unreachable!("handled above"),
         Action::Keep => request(&format!("{path}/keep"), Some(json!({})), "POST").await,
-        Action::Rename => request(&path, Some(json!({"name":name})), "PATCH").await,
         Action::InviteGuest | Action::InviteMember => {
             let kind = if matches!(action, Action::InviteGuest) {
                 "guest"
@@ -640,12 +731,15 @@ async fn execute(
             )
             .await
             .and_then(|value| {
-                link = Some(
-                    value["url"]
+                issued = Some(Issued {
+                    url: value["url"]
                         .as_str()
                         .ok_or_else(|| anyhow::anyhow!("Missing invitation link"))?
                         .into(),
-                );
+                    hash: value["hash"].as_str().map(str::to_owned),
+                    email: matches!(action, Action::InviteMember).then(|| email.to_owned()),
+                    emailed: value["emailed"].as_bool().unwrap_or(false),
+                });
                 Ok(value)
             })
         }
@@ -666,7 +760,7 @@ async fn execute(
     if matches!(action, Action::Close) {
         return Ok(Reply {
             detail: None,
-            link: None,
+            issued: None,
             mutation_error: error,
         });
     }
@@ -682,14 +776,14 @@ async fn execute(
     match detail {
         Ok(detail) => Ok(Reply {
             detail: Some(detail),
-            link,
+            issued,
             mutation_error: error,
         }),
         Err(e) if auth::unauthorized(&e) => Err(e),
         // Don't lose a freshly issued single-use link if the follow-up read fails.
-        Err(e) if link.is_some() => Ok(Reply {
+        Err(e) if issued.is_some() => Ok(Reply {
             detail: None,
-            link,
+            issued,
             mutation_error: Some(format!(
                 "Invitation created, but refreshing the list failed: {e}"
             )),
@@ -797,20 +891,12 @@ impl Render for RoomAccess {
                 .on_click(cx.listener(|v, _, _, cx| v.run(Action::Create, cx))),
             );
         } else if let Some(d) = self.detail.clone() {
-            body = body
-                .child(heading(d.room.kind.label()))
-                .child(note(d.room.kind.description()));
-            if owner {
-                body = body.child(
-                    div().flex().gap(px(8.0)).child(field(&self.name)).child(
-                        button("rename", "Save name", None, Kind::Secondary, false)
-                            .when(!ready, |v| v.opacity(0.45))
-                            .on_click(cx.listener(|v, _, _, cx| v.run(Action::Rename, cx))),
-                    ),
-                );
-            } else {
-                body = body.child(heading(d.room.name.clone()));
-            }
+            // Its name first; renaming is in Room settings, with the icon.
+            body = body.child(heading(d.room.name.clone())).child(note(format!(
+                "{}. {}",
+                d.room.kind.label(),
+                d.room.kind.description()
+            )));
             let url = crate::call::link(self.args.web_origin(), &d.room.id);
             body = body.child(
                 div()
@@ -929,52 +1015,58 @@ impl Render for RoomAccess {
                 );
             }
             if owner && d.room.kind == RoomKind::Private {
-                body=body.child(heading("Invite someone"))
-                    .child(button("guest-link","Create invitation link",Some(Icon::UserPlus),Kind::Primary,false).when(!ready,|v|v.opacity(0.45)).on_click(cx.listener(|v,_,_,cx|v.run(Action::InviteGuest,cx))))
-                    .child(note("It works for one person. They sign up with their email, then they're in until you remove them. Unused links expire in 7 days."))
-                    .child(div().flex().gap(px(8.0)).child(field(&self.email)).child(button("member-invite","Invite this email",None,Kind::Secondary,false).when(!ready,|v|v.opacity(0.45)).on_click(cx.listener(|v,_,_,cx|v.run(Action::InviteMember,cx)))))
-                    .child(note("Only that email can use the invitation. Someone new makes their account with it."));
+                // By email first: Cubie sends the link. A link to send
+                // yourself is the other way, asked for on purpose.
+                body = body
+                    .child(heading("Invite someone"))
+                    .child(
+                        div().flex().gap(px(8.0)).child(field(&self.email)).child(
+                            button(
+                                "member-invite",
+                                "Send invitation",
+                                Some(Icon::Mail),
+                                Kind::Primary,
+                                false,
+                            )
+                            .when(!ready, |v| v.opacity(0.45))
+                            .on_click(cx.listener(|v, _, _, cx| v.run(Action::InviteMember, cx))),
+                        ),
+                    )
+                    .child(note(
+                        "Cubie emails them a link that works for that address only. Someone new makes their account with it.",
+                    ));
+                if let Some(issued) = self.issued.clone().filter(|i| i.email.is_some()) {
+                    body = body.child(self.issued_card(&issued, cx));
+                }
+                body = body.child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            button(
+                                "guest-link",
+                                "Create a one-time link",
+                                Some(Icon::Link),
+                                Kind::Secondary,
+                                true,
+                            )
+                            .when(!ready, |v| v.opacity(0.45))
+                            .on_click(cx.listener(|v, _, _, cx| v.run(Action::InviteGuest, cx))),
+                        )
+                        .child(note(
+                            "Or send a link yourself, in any messenger: it lets in the first person who opens it.",
+                        )),
+                );
+                if let Some(issued) = self.issued.clone().filter(|i| i.email.is_none()) {
+                    body = body.child(self.issued_card(&issued, cx));
+                }
             } else if !owner && d.room.kind == RoomKind::Private {
                 body = body.child(note(
                     "Ask the room owner to invite someone or change access.",
                 ));
-            }
-            if let Some(link) = self.link.clone() {
-                body = body.child(
-                    div()
-                        .p(px(12.0))
-                        .rounded(px(9.0))
-                        .bg(rgb(FIELD))
-                        .flex()
-                        .flex_col()
-                        .gap(px(8.0))
-                        .child(heading("Invitation ready"))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(12.0))
-                                .text_color(rgb(TEXT_DIM))
-                                .child(link.clone()),
-                        )
-                        .child(
-                            button(
-                                "copy-invitation",
-                                if self.copied.as_ref() == Some(&link) {
-                                    "Copied"
-                                } else {
-                                    "Copy invitation link"
-                                },
-                                Some(if self.copied.as_ref() == Some(&link) {
-                                    Icon::Check
-                                } else {
-                                    Icon::Copy
-                                }),
-                                Kind::Primary,
-                                false,
-                            )
-                            .on_click(cx.listener(move |v, _, _, cx| v.copy(link.clone(), cx))),
-                        ),
-                );
             }
             if owner {
                 if !d.members.is_empty() {
@@ -1045,7 +1137,7 @@ impl Render for RoomAccess {
                     );
                 }
                 if !d.invites.is_empty() {
-                    body = body.child(heading("Pending invitations"));
+                    body = body.child(heading("Not accepted yet"));
                 }
                 for (index, i) in d.invites.iter().enumerate() {
                     let hash = i.hash.clone();
@@ -1058,19 +1150,30 @@ impl Render for RoomAccess {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(div().truncate().child(i.email.clone().unwrap_or_else(
-                                        || {
-                                            format!(
-                                                "{} link",
-                                                if i.kind == "guest" { "Guest" } else { "Member" }
-                                            )
-                                        },
-                                    )))
+                                    .child(div().truncate().child(
+                                        i.email.clone().unwrap_or_else(|| "One-time link".into()),
+                                    ))
                                     .child(note(format!(
-                                        "Expires {}",
+                                        "{} · expires {}",
+                                        if i.email.is_some() {
+                                            "Invited by email"
+                                        } else {
+                                            "For whoever opens it first"
+                                        },
                                         crate::store::day(i.expires.max(0) as u64)
                                     ))),
                             )
+                            .children(self.links.get(&i.hash).cloned().map(|link| {
+                                let copied = self.copied.as_ref() == Some(&link);
+                                button(
+                                    ("copy-invite", index),
+                                    if copied { "Copied" } else { "Copy link" },
+                                    Some(if copied { Icon::Check } else { Icon::Copy }),
+                                    Kind::Secondary,
+                                    true,
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| v.copy(link.clone(), cx)))
+                            }))
                             .child(
                                 button(
                                     ("revoke-invite", index),
@@ -1239,7 +1342,6 @@ mod tests {
         for (action, method, path) in [
             (Action::Load, "GET", "/api/rooms/r"),
             (Action::Keep, "POST", "/api/rooms/r/keep"),
-            (Action::Rename, "PATCH", "/api/rooms/r"),
             (Action::Close, "DELETE", "/api/rooms/r"),
             (
                 Action::Remove("guest".into()),
@@ -1259,8 +1361,9 @@ mod tests {
             assert!(auth::unauthorized(&result.err().unwrap()));
             task.join().unwrap();
         }
+        // A mutation that worked, then an expired session reading back.
         let (args, task) = server(vec![
-            ("PATCH", "/api/rooms/r", 200, json!({})),
+            ("POST", "/api/rooms/r/keep", 200, json!({})),
             ("GET", "/api/rooms/r", 401, json!({"error":"expired"})),
         ]);
         let result = crate::test_support::block_on(execute(
@@ -1269,7 +1372,7 @@ mod tests {
             RoomKind::Private,
             "Name",
             "",
-            &Action::Rename,
+            &Action::Keep,
         ));
         assert!(auth::unauthorized(&result.err().unwrap()));
         task.join().unwrap();
@@ -1319,7 +1422,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(
-            reply.link.as_deref(),
+            reply.issued.map(|i| i.url).as_deref(),
             Some("https://example.test/#roomInvite=test")
         );
         assert!(reply.mutation_error.unwrap().contains("Invitation created"));
