@@ -15,6 +15,12 @@ export interface Arranged {
 }
 export interface Placeable { id: string; isScreen: boolean; isLocal: boolean; identity: string }
 
+/** What a pin holds on to: a share by its track, a face by its person, as a
+ *  face tile's id changes when a camera turns on or off. */
+export const pinKey = (t: Placeable) => (t.isScreen ? t.id : `face:${t.identity}`);
+/** Smaller than this, a tile isn't worth showing. */
+const SMALLEST = 24;
+
 export const GAP = 8;
 /** Up to this many people share the stage evenly; more, and the one
  *  speaking gets it, with the others in a strip. */
@@ -40,6 +46,7 @@ export function grid(ids: string[], x0: number, y0: number, w: number, h: number
     if (tw * th > best.tw * best.th) best = { cols, rows, tw, th };
   }
   const { cols, rows, tw, th } = best;
+  if (tw < SMALLEST || th < SMALLEST) return boxes;
   const top = y0 + (h - (rows * th + GAP * (rows - 1))) / 2;
   ids.forEach((id, i) => {
     const row = Math.floor(i / cols);
@@ -55,10 +62,13 @@ export function grid(ids: string[], x0: number, y0: number, w: number, h: number
 function focus(main: string, rest: string[], w: number, h: number): Omit<Arranged, 'mode'> {
   const boxes = new Map<string, Box>();
   let more: Arranged['more'] = null;
-  if (rest.length === 0) {
+  // With no room for the others, the big tile alone (People lists everyone).
+  const alone = () => {
+    boxes.clear();
     boxes.set(main, { x: 0, y: 0, w, h });
-    return { boxes, more };
-  }
+    return { boxes, more: null };
+  };
+  if (rest.length === 0) return alone();
   const side = w >= 640 && w > h;
   if (!side && h > w * 1.2) {
     // A phone held upright: the big tile as wide as the stage and no taller
@@ -72,6 +82,7 @@ function focus(main: string, rest: string[], w: number, h: number): Omit<Arrange
       const box = placed.get(id);
       if (box) boxes.set(id, box);
     }
+    if (placed.size === 0) return alone();
     const plus = placed.get('+');
     if (plus) more = { ...plus, n: rest.length - shown.length };
     return { boxes, more };
@@ -81,6 +92,7 @@ function focus(main: string, rest: string[], w: number, h: number): Omit<Arrange
   let tw = side ? clamp(w * 0.17, 128, 232) : clamp(h * 0.2, 76, 124) * (4 / 3);
   tw = Math.max(0, Math.min(tw, side ? Math.min(w * 0.4, (h * 4) / 3) : Math.min(w, (h * 0.4 * 4) / 3)));
   const th = tw * 0.75;
+  if (th < SMALLEST || (side ? w - tw - GAP : h - th - GAP) < SMALLEST * 2) return alone();
   const room = side ? h : w;
   const step = side ? th + GAP : tw + GAP;
   const fits = Math.max(1, Math.floor((room + GAP) / step));
@@ -93,9 +105,7 @@ function focus(main: string, rest: string[], w: number, h: number): Omit<Arrange
     : { x: start + i * step, y: h - th, w: tw, h: th };
   rest.slice(0, shown).forEach((id, i) => boxes.set(id, at(i)));
   if (shown < rest.length) more = { ...at(shown), n: rest.length - shown };
-  boxes.set(main, side
-    ? { x: 0, y: 0, w: Math.max(0, w - tw - GAP), h }
-    : { x: 0, y: 0, w, h: Math.max(0, h - th - GAP) });
+  boxes.set(main, side ? { x: 0, y: 0, w: w - tw - GAP, h } : { x: 0, y: 0, w, h: h - th - GAP });
   return { boxes, more };
 }
 
@@ -103,10 +113,10 @@ function focus(main: string, rest: string[], w: number, h: number): Omit<Arrange
  *  stage up to GRID_MAX. A screen, or past that whoever spoke last, big;
  *  `pinned` (a tile clicked in the strip) goes before both. */
 export function arrange(tiles: Placeable[], lastSpeaker: string, w: number, h: number, footer = 0, pinned = ''): Arranged {
-  // Not measured yet: nothing on the stage, not even the invitation.
-  if (!(w > 0 && h > 0)) return { mode: 'grid', boxes: new Map(), more: null };
+  // Not measured yet, or too small for a tile: nothing on the stage.
+  if (!(w >= SMALLEST && h >= SMALLEST)) return { mode: 'grid', boxes: new Map(), more: null };
   const screens = tiles.filter((t) => t.isScreen);
-  const pin = tiles.length > 1 ? tiles.find((t) => t.id === pinned) : undefined;
+  const pin = tiles.length > 1 && pinned ? tiles.find((t) => pinKey(t) === pinned) : undefined;
   if (pin || screens.length > 0 || tiles.length > GRID_MAX) {
     // Someone else's share before your own: you know what's on your screen.
     const main = pin
@@ -117,10 +127,12 @@ export function arrange(tiles: Placeable[], lastSpeaker: string, w: number, h: n
     return { mode: 'focus', main: main.id, ...focus(main.id, rest.map((t) => t.id), w, h) };
   }
   if (tiles.length === 1) {
-    // 4:3, up to 560 wide, centred over the invitation.
-    const space = Math.max(0, h - footer);
+    // 4:3, up to 560 wide, centred over the invitation (on a stage too
+    // short for both, the tile alone).
+    const space = h - footer >= SMALLEST * 2 ? h - footer : h;
     const tw = Math.min(w, 560, (space * 4) / 3);
     const th = (tw * 3) / 4;
+    if (th < SMALLEST) return { mode: 'grid', boxes: new Map(), more: null };
     const box = { x: (w - tw) / 2, y: (space - th) / 2, w: tw, h: th };
     return { mode: 'alone', boxes: new Map([[tiles[0].id, box]]), more: null };
   }

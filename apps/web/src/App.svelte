@@ -2,7 +2,8 @@
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import Lobby from './Lobby.svelte';
-  import { arrange } from './layout';
+  import { arrange, pinKey } from './layout';
+  import { tick } from 'svelte';
   import { copy, firstName, hue, roomLink } from './ui';
   import type { JoinOptions } from './media';
   import { videoTrack } from './video';
@@ -77,6 +78,7 @@
   let narrow = $state(false);
   let panelEl = $state<HTMLElement | undefined>();
   let shareBtn = $state<HTMLButtonElement | undefined>();
+  let peopleBtn = $state<HTMLButtonElement | undefined>();
   let stageW = $state(0);
   let stageH = $state(0);
   let joinedAt = $state(0);
@@ -197,6 +199,7 @@
           shareMenu = false;
           lastSpeaker = '';
           clearTimeout(speakerTimer);
+          speakerAt = 0;
           pinned = '';
           screenIds = [];
           clearTimeout(copiedTimer);
@@ -383,23 +386,31 @@
     refresh();
   }
 
+  // Both ask the browser and wait: what they say afterwards is for the call
+  // they were pressed in, not one left or switched to meanwhile.
   async function share(preset: ScreenSharePreset) {
     closeShareMenu();
-    if (!room) return;
+    const call = room;
+    if (!call) return;
     try {
-      if (sharing) await room.localParticipant.setScreenShareEnabled(false);
+      if (sharing) await call.localParticipant.setScreenShareEnabled(false);
+      if (room !== call) return;
       const [capture, publish] = screenShareOptions(preset);
-      await room.localParticipant.setScreenShareEnabled(true, capture, publish);
+      await call.localParticipant.setScreenShareEnabled(true, capture, publish);
+      if (room !== call) return;
       sharing = preset;
     } catch (e) {
-      error = `screen share: ${(e as Error).message}`;
+      if (room === call) error = `screen share: ${(e as Error).message}`;
     }
-    refresh();
+    if (room === call) refresh();
   }
 
   async function stopShare() {
     closeShareMenu();
-    await room?.localParticipant.setScreenShareEnabled(false);
+    const call = room;
+    if (!call) return;
+    await call.localParticipant.setScreenShareEnabled(false);
+    if (room !== call) return;
     sharing = null;
     refresh();
   }
@@ -424,6 +435,31 @@
   const layout = $derived(arrange(tiles, lastSpeaker, stageW, stageH, ALONE_FOOTER, pinned));
   const aloneBox = $derived(layout.mode === 'alone' ? layout.boxes.values().next().value : undefined);
   const inCall = $derived(tiles.filter((t) => !t.isScreen));
+  const screensNow = $derived(tiles.filter((t) => t.isScreen));
+
+  /** Show a tile big, or (pressed on the one shown) go back to choosing by
+   *  itself. Focus stays on the button, which moves with its tile. */
+  async function pin(tile: (typeof tiles)[number]) {
+    const key = pinKey(tile);
+    if (pinned !== key) {
+      pinned = key;
+      return;
+    }
+    pinned = '';
+    await tick();
+    const own = document.querySelector<HTMLElement>(`[data-pin="${CSS.escape(key)}"] .pick`);
+    (own ?? document.querySelector<HTMLElement>('.stage .pick') ?? peopleBtn)?.focus();
+  }
+
+  /** The share menu opens over the toolbar: a sheet over the stage closes first. */
+  async function toggleShareMenu() {
+    if (shareMenu) return closeShareMenu();
+    if (sheetOpen) {
+      panel = '';
+      await tick();
+    }
+    shareMenu = true;
+  }
   // Stays while it's open, so it can say the transcript stopped.
   const hasTranscript = $derived(!!transcribedBy || lines.length > 0 || panel === 'transcript');
 
@@ -505,7 +541,8 @@
     if (!sheetOpen || !panelEl) return;
     const opener = document.activeElement as HTMLElement | null;
     panelEl.querySelector<HTMLElement>('[role=tab][aria-selected=true]')?.focus();
-    return () => { if (opener?.isConnected) opener.focus(); };
+    // The opener may be gone by then (the Live pill when the transcript stops).
+    return () => (opener?.isConnected ? opener : peopleBtn)?.focus();
   });
 
   const px = (box: { x: number; y: number; w: number; h: number }) =>
@@ -538,7 +575,7 @@
           </button>
         {/if}
         {#if sharing}
-          <span class="pill acc"><Icon name="share" size={13} />You're sharing</span>
+          <span class="pill acc"><Icon name="share" size={13} /><span class="long">You're sharing</span><span class="short">Sharing</span></span>
         {/if}
       </div>
       <button class="ghost invite" onclick={invite} title="Copy the call's link"
@@ -568,6 +605,7 @@
             style={box ? px(box) : undefined}
             role="figure"
             aria-label={tile.isScreen ? `${tile.name}'s screen` : tile.name}
+            data-pin={pinKey(tile)}
             ondblclick={tile.isScreen ? (e) => fullscreen(e.currentTarget) : undefined}
           >
             {#if tile.track}
@@ -589,9 +627,13 @@
               <span class="who">{tile.isLocal ? (tile.isScreen ? 'Your screen' : 'You') : tile.isScreen ? `${firstName(tile.name)}'s screen` : tile.name}</span>
               {#if tile.away}<span class="dim">away</span>{/if}
             </span>
-            {#if layout.mode === 'focus' && box && layout.main !== tile.id}
-              <button class="pick" aria-label="Show {tile.isScreen ? `${tile.name}'s screen` : tile.name} big"
-                onclick={() => (pinned = tile.id)}></button>
+            {#if layout.mode === 'focus' && box && (layout.main !== tile.id || pinned === pinKey(tile))}
+              {@const what = tile.isScreen ? `${tile.name}'s screen` : tile.name}
+              {@const big = layout.main === tile.id}
+              <!-- One button that changes with its tile, so the focus stays on it. -->
+              <button class="pick" class:unpin={big} class:icon-btn={big} title={big ? 'Stop showing it big' : undefined}
+                aria-label={big ? `Stop showing ${what} big` : `Show ${what} big`}
+                onclick={() => pin(tile)}>{#if big}<Icon name="x" size={15} />{/if}</button>
             {/if}
             {#if tile.isScreen && !tile.isLocal}
               <button class="expand icon-btn" title="Fullscreen" aria-label="Fullscreen"
@@ -612,17 +654,19 @@
             </button>
           </div>
         {/if}
-        {#if poke}
-          <div class="poke" role="alert">
-            <Face name={poke.from} size={32} />
-            <span><b>{firstName(poke.from)}</b> wants you in “{poke.roomName}”</span>
-            <div class="row">
-              <button class="ghost" onclick={() => showPoke(null)}>Not now</button>
-              <button class="primary" onclick={joinPoked}>Leave and join</button>
-            </div>
-          </div>
-        {/if}
       </section>
+
+      <!-- Outside the stage, which is inert under a sheet: a poke can always be answered. -->
+      {#if poke}
+        <div class="poke" role="alert">
+          <Face name={poke.from} size={32} />
+          <span><b>{firstName(poke.from)}</b> wants you in “{poke.roomName}”</span>
+          <div class="row">
+            <button class="ghost" onclick={() => showPoke(null)}>Not now</button>
+            <button class="primary" onclick={joinPoked}>Leave and join</button>
+          </div>
+        </div>
+      {/if}
 
       {#if panel}
         <button class="scrim" aria-label="Close" tabindex="-1" onclick={() => (panel = '')}></button>
@@ -645,6 +689,17 @@
                   <Face name={person.name} size={28} />
                   <span class="name">{person.name}{person.isLocal ? ' (you)' : ''}{person.away ? ' · away' : ''}</span>
                   <span class="mic" class:off={person.muted} role="img" aria-label={person.muted ? 'Muted' : 'Microphone on'}><Icon name={person.muted ? 'mic-off' : 'mic'} size={15} /></span>
+                </div>
+              {/each}
+              {#each screensNow as screen (screen.id)}
+                <div class="person">
+                  <span class="glyph"><Icon name="share" size={16} /></span>
+                  <span class="name">{screen.isLocal ? 'Your screen' : `${screen.name}'s screen`}</span>
+                  {#if layout.main === screen.id}
+                    <span class="status">On the stage</span>
+                  {:else}
+                    <button class="small-btn" onclick={() => pin(screen)}>Show</button>
+                  {/if}
                 </div>
               {/each}
               {#if absent.length > 0}
@@ -710,7 +765,7 @@
         </button>
         {#if canShare}
           <div class="share">
-            <button class="tb" class:acc={!!sharing} bind:this={shareBtn} onclick={() => (shareMenu ? closeShareMenu() : (shareMenu = true))}
+            <button class="tb" class:acc={!!sharing} bind:this={shareBtn} onclick={toggleShareMenu}
               aria-label="Share screen" title={sharing ? 'Sharing your screen' : 'Share screen'} aria-haspopup="menu" aria-expanded={shareMenu}>
               <Icon name="share" size={20} />
             </button>
@@ -735,7 +790,7 @@
         {/if}
       </div>
       <div class="group">
-        <button class="tb" class:sel={panel === 'people'} onclick={() => togglePanel('people')}
+        <button class="tb" class:sel={panel === 'people'} bind:this={peopleBtn} onclick={() => togglePanel('people')}
           aria-label="People" title="People" aria-pressed={panel === 'people'}>
           <Icon name="users" size={20} />
         </button>
@@ -776,6 +831,7 @@
   /* The pills never shrink: a long room name gives way first. */
   .pills { flex: none; display: flex; gap: 6px; }
   .pill .short { display: none; }
+  .pill.rec .long { max-width: 28ch; overflow: hidden; text-overflow: ellipsis; }
   .pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--raised); color: var(--dim); }
   .pill.rec { color: var(--rec); background: color-mix(in srgb, var(--rec) 14%, transparent); }
   .pill.rec i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
@@ -815,6 +871,7 @@
   .tile:fullscreen { border-radius: 0; background: #000; }
   .tile:fullscreen video { object-fit: contain; }
   .pick { position: absolute; inset: 0; z-index: 1; border-radius: inherit; cursor: pointer; }
+  .pick.unpin { inset: 8px auto auto 8px; z-index: 2; background: rgb(10 11 14 / 70%); color: #fff; }
   .pick:focus-visible { outline-offset: -3px; }
   .expand { z-index: 2; }
   .more { display: grid; place-items: center; font-size: 20px; font-weight: 650; color: var(--dim); background: var(--raised); }
@@ -842,6 +899,7 @@
   .person .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .person .mic { display: grid; color: var(--faint); }
   .person .mic.off { color: #ff8a80; }
+  .glyph { width: 28px; display: grid; place-items: center; color: var(--dim); }
   .person .status { max-width: 50%; font-size: 12px; color: var(--dim); text-align: right; }
   h4 { margin: 18px 0 2px; font-size: 12px; font-weight: 600; color: var(--faint); letter-spacing: 0.02em; }
   .hint { margin: 0 0 4px; color: var(--faint); font-size: 12.5px; line-height: 1.4; }
@@ -886,10 +944,14 @@
   .popup-sep { height: 1px; margin: 5px 4px; background: var(--line); }
   .popup .stop { color: #ff8a80; }
 
+  /* Narrower, the pills say it in a word, so the room name keeps some room. */
+  @media (max-width: 1000px) {
+    .pill .long { display: none; }
+    .pill .short { display: inline; }
+  }
   @media (max-width: 720px) {
     .titlebar { height: 48px; padding: 0 8px 0 14px; gap: 8px; }
-    .invite span, .pill .long, .pill.acc { display: none; }
-    .pill .short { display: inline; }
+    .invite span, .pill.acc { display: none; }
     .invite { width: 36px; padding: 0; justify-content: center; }
     .stage { margin: 0 8px; }
     .bar { gap: 8px; padding: 10px 8px; }
