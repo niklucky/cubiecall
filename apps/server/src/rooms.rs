@@ -83,8 +83,9 @@ async fn owned_by(s: &AppState, h: &HeaderMap, id: &str) -> Result<(Principal, R
     }
     Ok((p, r))
 }
-/// A room in someone's list: the room, how many people it has, and its
-/// call if one is going on.
+/// A room in someone's list: the room and how many people it has. Who's
+/// in its call is asked apart ([`live`]), so the list never waits on the
+/// call service.
 #[derive(Serialize, FromRow)]
 pub struct Listed {
     #[sqlx(flatten)]
@@ -95,77 +96,122 @@ pub struct Listed {
     people: i64,
     /// Invitations nobody has used yet; the owner's alone to see.
     invited: i64,
-    /// Who is in its call now, by name. Absent when the call service
-    /// couldn't be asked, so a client keeps what it knew.
-    #[sqlx(skip)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    live: Option<Vec<String>>,
-    /// When that call began, unix seconds.
-    #[sqlx(skip)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    live_since: Option<i64>,
 }
-/// How long a room list waits on the call service before it goes without
-/// who's in the calls.
-const LIVE_BUDGET: Duration = Duration::from_secs(2);
+/// The rooms in `principal`'s list, as SQL after `FROM rooms r`.
+const LISTED: &str = "r.closed=0 AND r.expires IS NULL AND (r.owner=?1 OR EXISTS(SELECT 1 FROM memberships m WHERE m.room=r.id AND m.principal=?1 AND m.revoked=0))";
 pub async fn list(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Vec<Listed>>> {
     let p = auth::current(&s, &h).await?;
-    let mut rooms: Vec<Listed> = sqlx::query_as("SELECT r.*, 1+(SELECT COUNT(*) FROM memberships m WHERE m.room=r.id AND m.revoked=0 AND m.principal<>r.owner) AS people, CASE WHEN r.owner=?1 THEN (SELECT COUNT(*) FROM room_invites i WHERE i.room=r.id AND i.used_by IS NULL AND i.expires>?2) ELSE 0 END AS invited FROM rooms r WHERE r.closed=0 AND r.expires IS NULL AND (r.owner=?1 OR EXISTS(SELECT 1 FROM memberships m WHERE m.room=r.id AND m.principal=?1 AND m.revoked=0)) ORDER BY r.rowid DESC")
+    Ok(Json(sqlx::query_as(&format!("SELECT r.*, 1+(SELECT COUNT(*) FROM memberships m WHERE m.room=r.id AND m.revoked=0 AND m.principal<>r.owner) AS people, CASE WHEN r.owner=?1 THEN (SELECT COUNT(*) FROM room_invites i WHERE i.room=r.id AND i.used_by IS NULL AND i.expires>?2) ELSE 0 END AS invited FROM rooms r WHERE {LISTED} ORDER BY r.rowid DESC"))
         .bind(&p.id)
         .bind(now())
         .fetch_all(&s.db)
-        .await?;
-    if !rooms.is_empty() {
-        let ids: Vec<&str> = rooms.iter().map(|r| r.room.id.as_str()).collect();
-        let live = tokio::time::timeout(LIVE_BUDGET, calls(&s, &ids)).await;
-        match live {
-            Ok(Ok(mut live)) => {
-                for r in &mut rooms {
-                    let (names, since) = live.remove(&r.room.id).unwrap_or_default();
-                    r.live = Some(names);
-                    r.live_since = since;
-                }
-            }
-            Ok(Err(e)) => tracing::warn!("room list without calls: {}", e.message),
-            Err(_) => tracing::warn!("room list without calls: the call service is slow"),
-        }
-    }
-    Ok(Json(rooms))
+        .await?))
 }
-/// The calls going on in `rooms`: who's in each, by name, and since when.
-/// A room with nobody in it isn't there.
-async fn calls(
-    s: &AppState,
-    rooms: &[&str],
-) -> Result<HashMap<String, (Vec<String>, Option<i64>)>> {
+/// Who is in a room's call now.
+#[derive(Serialize)]
+pub struct Presence {
+    count: usize,
+    /// Their names, for whoever may see who's in the room: its owner, and
+    /// anyone let into a room that isn't public. In a public room everyone
+    /// who ever joined stays in it, so they see how many, not who.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    names: Option<Vec<String>>,
+    /// When the call began, unix seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    since: Option<i64>,
+}
+/// How long the call service has to list its rooms, and then each room's
+/// people.
+const LIVE_BUDGET: Duration = Duration::from_secs(2);
+const LIVE_ROOM_BUDGET: Duration = Duration::from_millis(1500);
+/// The calls in the rooms of someone's list, by room. A room whose call
+/// couldn't be looked into isn't there: the client keeps what it knew.
+pub async fn live(
+    State(s): State<AppState>,
+    h: HeaderMap,
+) -> Result<Json<HashMap<String, Presence>>> {
+    let p = auth::current(&s, &h).await?;
+    let rooms: Vec<(String, String, String)> = sqlx::query_as(&format!(
+        "SELECT r.id,r.kind,r.owner FROM rooms r WHERE {LISTED}"
+    ))
+    .bind(&p.id)
+    .fetch_all(&s.db)
+    .await?;
+    let mut out = HashMap::new();
+    if rooms.is_empty() {
+        return Ok(Json(out));
+    }
+    let ids: Vec<&str> = rooms.iter().map(|(id, ..)| id.as_str()).collect();
     let grants = VideoGrants {
         room_list: true,
         ..Default::default()
     };
-    let listed = room_service(s, "ListRooms", grants, json!({"names":rooms})).await?;
-    let mut calls = HashMap::new();
-    for room in listed
+    let listed = tokio::time::timeout(
+        LIVE_BUDGET,
+        room_service(&s, "ListRooms", grants, json!({"names":ids})),
+    )
+    .await
+    .map_err(|_| {
+        AppError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Call service is slow. Try again.",
+        )
+    })??;
+    let listed: HashMap<&str, &Value> = listed
         .as_ref()
         .and_then(|listed| listed["rooms"].as_array())
         .into_iter()
         .flatten()
-    {
-        let Some(name) = room["name"].as_str().filter(|n| rooms.contains(n)) else {
+        .filter_map(|room| Some((room["name"].as_str()?, room)))
+        .collect();
+    // Protobuf's JSON leaves out zeros and writes 64-bit numbers as strings.
+    let number = |v: &Value| v.as_i64().or_else(|| v.as_str()?.parse().ok());
+    let mut lookups = tokio::task::JoinSet::new();
+    for (id, kind, owner) in rooms {
+        let names = owner == p.id || kind != "public";
+        let call = listed
+            .get(id.as_str())
+            .filter(|room| number(&room["num_participants"]) != Some(0));
+        let Some(call) = call else {
+            out.insert(
+                id,
+                Presence {
+                    count: 0,
+                    names: names.then(Vec::new),
+                    since: None,
+                },
+            );
             continue;
         };
-        // Protobuf's JSON leaves out zeros and writes 64-bit numbers as
-        // strings.
-        let number = |v: &Value| v.as_i64().or_else(|| v.as_str()?.parse().ok());
-        if number(&room["num_participants"]) == Some(0) {
+        let since = number(&call["creation_time"]).filter(|t| *t > 0);
+        let s = s.clone();
+        lookups.spawn(async move {
+            let grants = VideoGrants {
+                room_admin: true,
+                room: id.clone(),
+                ..Default::default()
+            };
+            let asked = room_service(&s, "ListParticipants", grants, json!({"room":id}));
+            let here = tokio::time::timeout(LIVE_ROOM_BUDGET, asked).await;
+            (id, names, since, here)
+        });
+    }
+    while let Some(done) = lookups.join_next().await {
+        let Ok((id, names, since, here)) = done else {
             continue;
-        }
-        let grants = VideoGrants {
-            room_admin: true,
-            room: name.to_owned(),
-            ..Default::default()
         };
-        let here = room_service(s, "ListParticipants", grants, json!({"room":name})).await?;
-        let names: Vec<String> = here
+        let here = match here {
+            Ok(Ok(here)) => here,
+            Ok(Err(e)) => {
+                tracing::warn!(room = %id, "who's in the call: {}", e.message);
+                continue;
+            }
+            Err(_) => {
+                tracing::warn!(room = %id, "who's in the call: the call service is slow");
+                continue;
+            }
+        };
+        let people: Vec<String> = here
             .as_ref()
             .and_then(|here| here["participants"].as_array())
             .into_iter()
@@ -178,14 +224,16 @@ async fn calls(
                     .to_owned()
             })
             .collect();
-        if !names.is_empty() {
-            calls.insert(
-                name.to_owned(),
-                (names, number(&room["creation_time"]).filter(|t| *t > 0)),
-            );
-        }
+        out.insert(
+            id,
+            Presence {
+                count: people.len(),
+                since: since.filter(|_| !people.is_empty()),
+                names: names.then_some(people),
+            },
+        );
     }
-    Ok(calls)
+    Ok(Json(out))
 }
 #[derive(Deserialize)]
 pub struct Create {
@@ -349,10 +397,17 @@ pub async fn settings(
 pub struct Invite {
     pub kind: String,
     pub email: Option<String>,
+    /// Email it. Older apps don't ask and show the link themselves, so
+    /// their invitations aren't emailed too.
+    #[serde(default)]
+    pub send: bool,
 }
-/// Invitation emails one owner may send a day, and one address may get.
+/// Invitation emails one owner may send a day, one owner may send to one
+/// address, and one address may get from everyone, so nobody uses up
+/// another inviter's allowance for an address.
 const INVITE_MAILS_A_DAY: i64 = 50;
-const INVITE_MAILS_TO_ONE_A_DAY: i64 = 5;
+const INVITE_MAILS_TO_ONE_FROM_ONE_A_DAY: i64 = 3;
+const INVITE_MAILS_TO_ONE_A_DAY: i64 = 10;
 /// How long the owner's request waits for the email to go out before
 /// leaving it to the retries.
 const INVITE_MAIL_WAIT: Duration = Duration::from_secs(8);
@@ -379,14 +434,14 @@ pub async fn invite(
     sqlx::query("INSERT INTO room_invites(hash,room,kind,email,expires) VALUES (?,?,?,?,?)")
         .bind(&invite_hash)
         .bind(&id)
-        .bind(req.kind)
+        .bind(&req.kind)
         .bind(&email)
         .bind(now() + 7 * 86400)
         .execute(&s.db)
         .await?;
     let url = format!("{}/#roomInvite={token}", s.config.link_origin(&h));
-    let emailed = match email {
-        Some(email) => mail_invite(&s, &p, &r, email, url.clone()).await,
+    let emailed = match email.filter(|_| req.send) {
+        Some(email) => mail_invite(&s, &p, &r, &invite_hash, email, url.clone()).await,
         None => false,
     };
     Ok(Json(
@@ -396,31 +451,34 @@ pub async fn invite(
 /// Email an invitation: whether it went out. One that didn't is tried
 /// again for a few minutes in the background; one over the day's limits
 /// isn't, and the owner sends the link themselves.
-async fn mail_invite(s: &AppState, p: &Principal, r: &Room, email: String, url: String) -> bool {
-    let limited = auth::rate(
-        s,
-        &format!("invite-mail:{}", p.id),
-        INVITE_MAILS_A_DAY,
-        86400,
-    )
-    .await
-    .is_err()
-        || auth::rate(
-            s,
-            &format!("invite-mail-to:{}", hash(&email)),
-            INVITE_MAILS_TO_ONE_A_DAY,
-            86400,
-        )
-        .await
-        .is_err();
-    if limited {
-        return false;
+async fn mail_invite(
+    s: &AppState,
+    p: &Principal,
+    r: &Room,
+    invite: &str,
+    email: String,
+    url: String,
+) -> bool {
+    let to = hash(&email);
+    let limits = [
+        (format!("invite-mail:{}", p.id), INVITE_MAILS_A_DAY),
+        (
+            format!("invite-mail-pair:{}:{to}", p.id),
+            INVITE_MAILS_TO_ONE_FROM_ONE_A_DAY,
+        ),
+        (format!("invite-mail-to:{to}"), INVITE_MAILS_TO_ONE_A_DAY),
+    ];
+    for (key, limit) in limits {
+        if auth::rate(s, &key, limit, 86400).await.is_err() {
+            return false;
+        }
     }
     let inviter = auth::shown_name(&p.name, p.email.as_deref());
     let room = r.name.clone();
+    let invite = invite.to_owned();
     let first = tokio::time::timeout(
         INVITE_MAIL_WAIT,
-        auth::send_room_invite(s, &email, &inviter, &room, &url),
+        auth::send_room_invite(s, &invite, &email, &inviter, &room, &url),
     )
     .await;
     match first {
@@ -432,7 +490,18 @@ async fn mail_invite(s: &AppState, p: &Principal, r: &Room, email: String, url: 
     tokio::spawn(async move {
         for attempt in 0..3u32 {
             tokio::time::sleep(Duration::from_secs(30 << attempt)).await;
-            match auth::send_room_invite(&s, &email, &inviter, &room, &url).await {
+            // Revoked, used, expired or its room closed meanwhile: no email.
+            let open: std::result::Result<Option<i64>, _> = sqlx::query_scalar(
+                "SELECT 1 FROM room_invites i JOIN rooms r ON r.id=i.room WHERE i.hash=? AND i.used_by IS NULL AND i.expires>? AND r.closed=0",
+            )
+            .bind(&invite)
+            .bind(now())
+            .fetch_optional(&s.db)
+            .await;
+            if !matches!(open, Ok(Some(_))) {
+                return;
+            }
+            match auth::send_room_invite(&s, &invite, &email, &inviter, &room, &url).await {
                 Ok(()) => return,
                 Err(e) => tracing::warn!(attempt, "room invitation email: {e:#}"),
             }

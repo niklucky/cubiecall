@@ -510,6 +510,7 @@ impl Shell {
                         s.store.refresh_rooms(rooms);
                         s.store.save();
                         s.auth_message.clear();
+                        s.refresh_presence(cx);
                     }
                     Err(e) if unauthorized(&e) => {
                         // Home has nothing to show without an account.
@@ -549,6 +550,42 @@ impl Shell {
                         cx.notify();
                     }
                     Err(e) => tracing::debug!("rooms: {e:#}"),
+                }
+            });
+        })
+        .detach();
+    }
+    /// Who's in the calls of your rooms, for Home's badges. Quiet when the
+    /// server can't say: what it said last holds a while.
+    pub fn refresh_presence(&mut self, cx: &mut Context<Self>) {
+        let args = self.args.clone();
+        if args.session.is_none() || self.principal.is_none() {
+            return;
+        }
+        let expected = args.session.clone();
+        cx.spawn(async move |this, cx| {
+            let live = request(
+                &args.server,
+                args.session.as_deref(),
+                "/rooms/live",
+                None,
+                "GET",
+            )
+            .await
+            .and_then(|v| Ok(serde_json::from_value(v)?));
+            let _ = this.update(cx, |s, cx| {
+                if s.args.session != expected {
+                    return;
+                }
+                match live {
+                    Ok(live) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        s.store.set_live(live, now);
+                        cx.notify();
+                    }
+                    Err(e) => tracing::debug!("who's in calls: {e:#}"),
                 }
             });
         })

@@ -4,6 +4,7 @@
 //! on Windows), or `$CUBIE_DATA_DIR/local.json` (tests and parallel dev copies).
 
 #[cfg(not(windows))]
+use std::collections::HashMap;
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -56,13 +57,38 @@ pub struct SavedRoom {
     /// Invitations nobody has used yet (the owner's to see).
     #[serde(default)]
     pub invited: Option<u32>,
-    /// Who is in its call now, by name; `None` until the server says.
+    /// Who is in its call, as the server last said; `None` until it says.
     /// Never saved: a call that was going on isn't one now.
-    #[serde(default, skip_serializing)]
-    pub live: Option<Vec<String>>,
-    /// When that call began, unix seconds.
-    #[serde(default, skip_serializing)]
-    pub live_since: Option<i64>,
+    #[serde(skip)]
+    pub live: Option<Live>,
+}
+
+/// Who is in a room's call (`GET /rooms/live`).
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Live {
+    pub count: usize,
+    /// Their names, if you may see them (not in someone else's public room).
+    #[serde(default)]
+    pub names: Option<Vec<String>>,
+    /// When the call began, unix seconds.
+    #[serde(default)]
+    pub since: Option<i64>,
+    /// When the server said so, unix seconds.
+    #[serde(skip)]
+    pub checked: u64,
+}
+
+/// How long what the server last said of a call holds when it can't say
+/// again: a few missed polls.
+const LIVE_HOLDS_SECS: u64 = 90;
+
+impl SavedRoom {
+    /// Its call, if one is going on as far as anyone knows.
+    pub fn live_now(&self, now: u64) -> Option<&Live> {
+        self.live
+            .as_ref()
+            .filter(|l| l.count > 0 && now.saturating_sub(l.checked) < LIVE_HOLDS_SECS)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -498,9 +524,19 @@ impl Store {
             .and_then(|b| b.get(id))
     }
     pub fn refresh_rooms(&mut self, rooms: Vec<SavedRoom>) {
-        self.rooms.clear();
+        // The list says nothing of calls: what presence said holds.
+        let mut live: HashMap<String, Live> = self
+            .rooms
+            .drain(..)
+            .filter_map(|r| Some((r.id, r.live?)))
+            .collect();
         for room in rooms.into_iter().rev() {
             self.cache_room(room);
+        }
+        for room in &mut self.rooms {
+            if room.live.is_none() {
+                room.live = live.remove(&room.id);
+            }
         }
         // An unavailable saved link can still be kept locally; admission is
         // checked by the server when it is opened, never inferred from this list.
@@ -516,6 +552,19 @@ impl Store {
                     id,
                     name,
                     ..Default::default()
+                });
+            }
+        }
+    }
+    /// Who's in the calls of the rooms in the list. A room the server left
+    /// out keeps what it said before, until that's too old to show; one not
+    /// in the list isn't added.
+    pub fn set_live(&mut self, live: HashMap<String, Live>, now: u64) {
+        for room in &mut self.rooms {
+            if let Some(l) = live.get(&room.id) {
+                room.live = Some(Live {
+                    checked: now,
+                    ..l.clone()
                 });
             }
         }
@@ -567,7 +616,6 @@ impl Store {
             }
             if room.live.is_none() {
                 room.live = existing.live.take();
-                room.live_since = existing.live_since;
             }
             *existing = room;
         } else {
@@ -931,7 +979,9 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{HistoryItem, SavedRoom, Store, Traffic, civil_from_days, file_size};
+    use super::{
+        HistoryItem, LIVE_HOLDS_SECS, Live, SavedRoom, Store, Traffic, civil_from_days, file_size,
+    };
 
     #[test]
     #[cfg(not(windows))]
@@ -1273,10 +1323,15 @@ mod tests {
             owner: "owner".into(),
             people: Some(3),
             invited: Some(2),
-            live: Some(vec!["Anna".into()]),
-            live_since: Some(10),
             ..Default::default()
         }]);
+        let anna = Live {
+            count: 1,
+            names: Some(vec!["Anna".into()]),
+            since: Some(10),
+            checked: 0,
+        };
+        store.set_live([("r".to_owned(), anna.clone())].into(), 1000);
         // Room access answers with the room alone.
         store.cache_room(SavedRoom {
             id: "r".into(),
@@ -1287,10 +1342,28 @@ mod tests {
         let room = &store.rooms[0];
         assert_eq!(room.name, "Family and friends");
         assert_eq!((room.people, room.invited), (Some(3), Some(2)));
-        assert_eq!(room.live.as_deref(), Some(&["Anna".to_owned()][..]));
+        assert_eq!(
+            room.live_now(1000).and_then(|l| l.names.clone()),
+            anna.names
+        );
         // Who's in a call is never saved.
         let saved = serde_json::to_value(room).unwrap();
-        assert!(saved.get("live").is_none() && saved.get("live_since").is_none());
+        assert!(saved.get("live").is_none());
         assert_eq!(saved["people"], 3);
+        // The list again, and presence that couldn't look into the room:
+        // what it said holds for a while.
+        let listed = store.rooms.clone();
+        store.refresh_rooms(listed);
+        store.set_live(Default::default(), 1030);
+        assert!(store.rooms[0].live_now(1030).is_some());
+        assert!(store.rooms[0].live_now(1000 + LIVE_HOLDS_SECS).is_none());
+        // An empty call is over at once.
+        store.set_live([("r".to_owned(), Live::default())].into(), 1040);
+        assert!(store.rooms[0].live_now(1040).is_none());
+        // A poll that comes back after the room left the list doesn't
+        // bring it back.
+        store.refresh_rooms(vec![]);
+        store.set_live([("r".to_owned(), anna)].into(), 1050);
+        assert!(store.rooms.iter().all(|r| r.id != "r"));
     }
 }

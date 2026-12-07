@@ -25,7 +25,11 @@ use crate::ui::{
 
 const SIDEBAR: f32 = 280.0;
 /// How often Home asks who's in the rooms' calls.
-const ROOMS_POLL: std::time::Duration = std::time::Duration::from_secs(20);
+/// How often Home asks who's in its rooms' calls, and how many of those
+/// asks go by before it asks for the rooms again (their people, names and
+/// images change rarely).
+const PRESENCE_POLL: std::time::Duration = std::time::Duration::from_secs(20);
+const ROOMS_EVERY: u32 = 15;
 
 pub fn open(cx: &mut App) -> Option<WindowHandle<Home>> {
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
@@ -85,6 +89,9 @@ enum RoomTab {
 struct Selected {
     room: String,
     call: Option<usize>,
+    /// When that call began: a call ending in the room puts its own in
+    /// front, and this finds the one shown again.
+    started: Option<u64>,
 }
 
 pub struct Home {
@@ -318,7 +325,14 @@ impl Home {
         // Open on the room you're in, else the latest call's room (or
         // the call, if its room isn't in your list), else the first room.
         let (side, selected) = match (call_room, store.history.first()) {
-            (Some(room), _) => (Side::Rooms, Some(Selected { room, call: None })),
+            (Some(room), _) => (
+                Side::Rooms,
+                Some(Selected {
+                    room,
+                    call: None,
+                    started: None,
+                }),
+            ),
             (None, Some(item)) => {
                 let saved = store.rooms.iter().any(|r| r.id == item.room_id);
                 (
@@ -326,6 +340,7 @@ impl Home {
                     Some(Selected {
                         room: item.room_id.clone(),
                         call: (!saved).then_some(0),
+                        started: (!saved).then_some(item.started),
                     }),
                 )
             }
@@ -334,6 +349,7 @@ impl Home {
                 store.rooms.first().map(|r| Selected {
                     room: r.id.clone(),
                     call: None,
+                    started: None,
                 }),
             ),
         };
@@ -344,14 +360,19 @@ impl Home {
             tab: Tab::Transcript,
             room_tab: RoomTab::History,
             _poll: cx.spawn(async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(ROOMS_POLL).await;
+                for tick in 0u32.. {
                     let alive = this.update(cx, |_, cx| {
-                        Shell::global(cx).update(cx, |shell, cx| shell.refresh_rooms(cx))
+                        Shell::global(cx).update(cx, |shell, cx| {
+                            if tick > 0 && tick % ROOMS_EVERY == 0 {
+                                shell.refresh_rooms(cx);
+                            }
+                            shell.refresh_presence(cx);
+                        })
                     });
                     if alive.is_err() {
                         break;
                     }
+                    cx.background_executor().timer(PRESENCE_POLL).await;
                 }
             }),
             room_settings: None,
@@ -386,12 +407,24 @@ impl Home {
                     this.tab = Tab::Transcript;
                     this.room_tab = RoomTab::History;
                 }
+                if let Some(sel) = &mut this.selected
+                    && let (Some(n), Some(started)) = (sel.call, sel.started.filter(|t| *t > 0))
+                    && let Some(at) = shell
+                        .read(cx)
+                        .store
+                        .calls_in(&sel.room)
+                        .position(|i| i.started == started)
+                    && at != n
+                {
+                    sel.call = Some(at);
+                }
                 if this.selected.is_none()
                     && let Some(room) = shell.read(cx).store.rooms.first()
                 {
                     this.selected = Some(Selected {
                         room: room.id.clone(),
                         call: None,
+                        started: None,
                     });
                 }
                 this.watch_call(shell.read(cx).call(), cx);
@@ -484,7 +517,15 @@ impl Home {
 
     /// Show a room's page (`call: None`) or one of its calls.
     fn select(&mut self, room: String, call: Option<usize>, cx: &mut Context<Self>) {
-        let selected = Selected { room, call };
+        let started = call.and_then(|n| {
+            let shell = Shell::global(cx).read(cx);
+            shell.store.calls_in(&room).nth(n).map(|i| i.started)
+        });
+        let selected = Selected {
+            room,
+            call,
+            started,
+        };
         if self.selected.as_ref() != Some(&selected) {
             let other_room = self
                 .selected
@@ -808,7 +849,7 @@ impl Home {
                         // Who's in its call now: in it yourself, you know best.
                         let live = match line {
                             Some(line) if line.room == room.id => line.people.len(),
-                            _ => room.live.as_ref().map_or(0, Vec::len),
+                            _ => room.live_now(now_secs()).map_or(0, |l| l.count),
                         };
                         let counts = div()
                             .flex()
@@ -827,9 +868,10 @@ impl Home {
                                                 Some(line) if line.room == room.id => people_line(
                                                     line.people.get(1..).unwrap_or_default()
                                                 ),
-                                                _ => names_line(
-                                                    room.live.as_deref().unwrap_or_default()
-                                                ),
+                                                _ => room
+                                                    .live_now(now_secs())
+                                                    .map(live_line)
+                                                    .unwrap_or_default(),
                                             }
                                         )),
                                     ),
@@ -1197,10 +1239,13 @@ impl Home {
                 "No calls yet",
                 "Start a quick call, or create a public or private room with +.",
             )),
-            Some(Selected { room, call: None }) => self.room_page(&room, cx),
+            Some(Selected {
+                room, call: None, ..
+            }) => self.room_page(&room, cx),
             Some(Selected {
                 room,
                 call: Some(n),
+                ..
             }) => self.call_page(&room, n, cx),
         }
     }
@@ -1277,14 +1322,17 @@ impl Home {
             .map(|c| &c.line)
             .filter(|l| l.room == room_id);
         // Who's in its call now: in it yourself, you know best.
-        let live: Option<(Vec<String>, Option<u64>)> = match line {
-            Some(line) => Some((line.people.clone(), line.minutes)),
+        let live: Option<(Vec<String>, String, Option<u64>)> = match line {
+            Some(line) => Some((
+                line.people.clone(),
+                people_line(line.people.get(1..).unwrap_or_default()),
+                line.minutes,
+            )),
             None => saved.as_ref().and_then(|r| {
-                let names = r.live.clone().filter(|n| !n.is_empty())?;
-                let minutes = r
-                    .live_since
-                    .map(|t| now_secs().saturating_sub(t.max(0) as u64) / 60);
-                Some((names, minutes))
+                let now = now_secs();
+                let l = r.live_now(now)?;
+                let minutes = l.since.map(|t| now.saturating_sub(t.max(0) as u64) / 60);
+                Some((l.names.clone().unwrap_or_default(), live_line(l), minutes))
             }),
         };
         let mine = saved
@@ -1440,13 +1488,9 @@ impl Home {
             .child(div().flex().items_center().gap(px(4.0)).children(actions));
 
         // The call going on in it.
-        let now = live.map(|(names, minutes)| {
+        let now = live.map(|(names, who, minutes)| {
             let window = line.is_some_and(|l| l.window);
             let call = line.map(|l| l.call.clone());
-            let who = match line {
-                Some(_) => people_line(names.get(1..).unwrap_or_default()),
-                None => names_line(&names),
-            };
             div()
                 .flex_none()
                 .mx(px(28.0))
@@ -2391,6 +2435,16 @@ fn names_line(names: &[String]) -> String {
             names[names.len() - 1]
         ),
         n => format!("{} and {} others", names[..3].join(", "), n - 3),
+    }
+}
+
+/// Who's in a call you're not in: their names, or how many where you may
+/// not see who (someone else's public room).
+fn live_line(live: &store::Live) -> String {
+    match &live.names {
+        Some(names) if !names.is_empty() => names_line(names),
+        _ if live.count == 1 => "1 person".into(),
+        _ => format!("{} people", live.count),
     }
 }
 

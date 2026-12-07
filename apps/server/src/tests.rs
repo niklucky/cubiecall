@@ -3442,30 +3442,41 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
             "POST",
             &format!("/api/rooms/{room}/invites"),
             &admin,
-            json!({"kind":"member","email":"Friend@Example.com"}),
+            json!({"kind":"member","email":"Friend@Example.com","send":true}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["emailed"], true);
     let url = v["url"].as_str().unwrap();
-    let mail = std::fs::read_to_string(
+    let outbox = |email: &str| {
         t.dir
             .path()
             .join("mail")
-            .join(format!("{}.invite.txt", auth::hash("friend@example.com"))),
-    )
-    .unwrap();
+            .join(format!("{}.invite.txt", auth::hash(email)))
+    };
+    let mail = std::fs::read_to_string(outbox("friend@example.com")).unwrap();
     assert!(mail.contains("invited you to Project"), "{mail}");
     assert!(mail.trim_end().ends_with(url), "{mail}");
     let token = url.split('=').nth(1).unwrap();
     assert_eq!(v["hash"], auth::hash(token));
+    // Older apps don't ask for the email: they show the link themselves.
+    let (_, v, _) = t
+        .req(
+            "POST",
+            &format!("/api/rooms/{room}/invites"),
+            &admin,
+            json!({"kind":"member","email":"old@example.com"}),
+        )
+        .await;
+    assert_eq!(v["emailed"], false);
+    assert!(!outbox("old@example.com").exists());
     // A link for anyone is only handed back.
     let (_, v, _) = t
         .req(
             "POST",
             &format!("/api/rooms/{room}/invites"),
             &admin,
-            json!({"kind":"guest"}),
+            json!({"kind":"guest","send":true}),
         )
         .await;
     assert_eq!(v["emailed"], false);
@@ -3473,8 +3484,10 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     let listed = &list.as_array().unwrap()[0];
     assert_eq!(listed["id"], room);
     assert_eq!(listed["people"], 1);
-    assert_eq!(listed["invited"], 2);
-    assert_eq!(listed["live"], json!([]));
+    assert_eq!(listed["invited"], 3);
+    assert!(listed.get("live").is_none(), "{listed}");
+    let (_, live, _) = t.req("GET", "/api/rooms/live", &admin, json!({})).await;
+    assert_eq!(live[&room], json!({"count":0,"names":[]}));
     // Someone takes the link for anyone, and there's a call.
     let (g, _) = t.user(&admin, "max@example.com").await;
     let guest_token = v["url"].as_str().unwrap().split('=').nth(1).unwrap();
@@ -3499,11 +3512,27 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     let (_, list, _) = t.req("GET", "/api/rooms", &admin, json!({})).await;
     let listed = &list.as_array().unwrap()[0];
     assert_eq!(listed["people"], 2);
-    assert_eq!(listed["invited"], 1);
-    assert_eq!(listed["live"], json!(["Anna", "Guest"]));
-    // A member sees how many people, not the owner's invitations.
+    assert_eq!(listed["invited"], 2);
+    let (_, live, _) = t.req("GET", "/api/rooms/live", &admin, json!({})).await;
+    assert_eq!(live[&room], json!({"count":2,"names":["Anna","Guest"]}));
+    // A member sees how many people and who's in the call, not the owner's
+    // invitations.
     let (_, list, _) = t.req("GET", "/api/rooms", &g, json!({})).await;
     let listed = &list.as_array().unwrap()[0];
     assert_eq!(listed["people"], 2);
     assert_eq!(listed["invited"], 0);
+    let (_, live, _) = t.req("GET", "/api/rooms/live", &g, json!({})).await;
+    assert_eq!(live[&room]["names"], json!(["Anna", "Guest"]));
+    // In a public room everyone who ever joined stays: they see how many
+    // are in its call, and only its owner sees who.
+    let public = t.room(&admin, "public").await;
+    assert_eq!(t.join(&g, &public).await.0, StatusCode::OK);
+    t.calls.lock().unwrap().insert(
+        public.clone(),
+        vec![json!({"identity":"x:1","name":"Anna"})],
+    );
+    let (_, live, _) = t.req("GET", "/api/rooms/live", &g, json!({})).await;
+    assert_eq!(live[&public], json!({"count":1}));
+    let (_, live, _) = t.req("GET", "/api/rooms/live", &admin, json!({})).await;
+    assert_eq!(live[&public]["names"], json!(["Anna"]));
 }

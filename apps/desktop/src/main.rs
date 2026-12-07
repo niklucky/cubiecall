@@ -489,7 +489,9 @@ impl Shell {
                 window.activate_window();
             });
         } else {
+            // Its first frame shows the room; this runs once it's open.
             self.open_home(cx);
+            home::with_home(cx, |home, _, cx| home.select_latest(cx));
         }
         #[cfg(target_os = "macos")]
         menus::set(false);

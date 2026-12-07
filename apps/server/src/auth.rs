@@ -692,8 +692,11 @@ fn html_text(text: &str) -> String {
 }
 /// An invitation to a private room, by email: who asks, to which room,
 /// and the link that lets them in (once, within seven days).
+/// `invite` is the invitation's hash: a send tried again after a timeout
+/// that had in fact gone out is the same email to Resend, not a second one.
 pub async fn send_room_invite(
     s: &AppState,
+    invite: &str,
     email: &str,
     inviter: &str,
     room: &str,
@@ -722,6 +725,7 @@ pub async fn send_room_invite(
         "<div style=\"font:16px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#16181d;max-width:420px\"><p style=\"margin:0 0 20px\"><b>{inviter_html}</b> invited you to <b>{room_html}</b>, a private room on Cubie.</p><p style=\"margin:0 0 20px\"><a href=\"{url}\" style=\"display:inline-block;background:#2f6feb;color:#ffffff;text-decoration:none;font-weight:600;padding:11px 20px;border-radius:10px\">Join {room_html}</a></p><p style=\"margin:0;color:#6b7280;font-size:13px\">The link works once, for 7 days, and only for this email address. New to Cubie? It makes your account too.</p></div>"
     );
     s.http.post("https://api.resend.com/emails").bearer_auth(s.config.resend_api_key.as_deref().unwrap_or_default())
+        .header("Idempotency-Key", format!("room-invite/{invite}"))
         .json(&json!({"from":s.config.mail_from,"to":[email],"subject":format!("{inviter} invited you to {room} on Cubie"),"text":text,"html":html}))
         .send().await?.error_for_status()?;
     Ok(())

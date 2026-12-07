@@ -726,7 +726,7 @@ async fn execute(
             };
             request(
                 &format!("{path}/invites"),
-                Some(json!({"kind":kind,"email":email})),
+                Some(json!({"kind":kind,"email":email,"send":true})),
                 "POST",
             )
             .await
