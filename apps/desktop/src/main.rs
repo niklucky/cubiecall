@@ -257,6 +257,12 @@ pub struct Shell {
     pokes_over: std::collections::HashMap<String, u64>,
     home: Option<WindowHandle<Home>>,
     home_pending: bool,
+    /// Asks for who's in calls (`refresh_presence`) sent so far: each room
+    /// keeps which one it heard from last (`store::Live::ask`).
+    presence_asks: u64,
+    /// Room lists asked for (`refresh_rooms`, `refresh_account`), and the
+    /// latest one used: an older list arriving after a newer one isn't.
+    room_lists: (u64, u64),
     /// A save of the store a moment from now (see [`Shell::save_soon`]).
     save_soon: Option<Task<()>>,
     /// Signed in with an account that has no name yet: Home waits for
@@ -489,7 +495,9 @@ impl Shell {
                 window.activate_window();
             });
         } else {
+            // Its first frame shows the room; this runs once it's open.
             self.open_home(cx);
+            home::with_home(cx, |home, _, cx| home.select_latest(cx));
         }
         #[cfg(target_os = "macos")]
         menus::set(false);
@@ -846,6 +854,8 @@ fn main() {
             waiting: None,
             leaving: Vec::new(),
             pokes_over: Default::default(),
+            presence_asks: 0,
+            room_lists: (0, 0),
             home: None,
             home_pending: false,
             naming: false,

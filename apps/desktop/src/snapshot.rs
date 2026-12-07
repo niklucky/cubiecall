@@ -20,7 +20,9 @@
 //!   stops your recording), `record-screen` (records the synthetic screen;
 //!   needs `CUBIE_FAKE_SCREEN`), `hover-rec` / `record-choice` (the
 //!   capsule's recording row, or its choice of what to record), `recordings`
-//!   (home's Recordings tab), `summary` / `summarize` (home's Summary tab,
+//!   (home's Recordings tab), `home-room=<name>` / `home-call` /
+//!   `home-history` (Home on a room's page, its latest call, or the
+//!   History list), `summary` / `summarize` (home's Summary tab,
 //!   or that and Summarize on the selected call), `settings-summaries`
 //!   (Settings on its Summaries tab), `add-model` (there, Add model under
 //!   the first provider), `list-models` / `list-models=<part of a name>`
@@ -176,12 +178,16 @@ fn act(action: &str, cx: &mut App) {
         crate::rooms::open(None, cx);
         return;
     }
-    if action == "room-manage" {
+    // "room-manage", or "room-manage=Family" for the room whose name
+    // starts so.
+    if let Some(name) = action.strip_prefix("room-manage") {
+        let name = name.strip_prefix('=').unwrap_or_default();
         let id = Shell::global(cx)
             .read(cx)
             .store
             .rooms
-            .first()
+            .iter()
+            .find(|r| r.name.starts_with(name))
             .map(|r| r.id.clone());
         if let Some(id) = id {
             crate::rooms::open(Some(id), cx);
@@ -294,6 +300,14 @@ fn act(action: &str, cx: &mut App) {
         for handle in cx.windows() {
             if let Some(home) = handle.downcast::<crate::home::Home>() {
                 let _ = home.update(cx, |h, _, cx| h.play_first_line(cx));
+            }
+        }
+        return;
+    }
+    if action.starts_with("home-") {
+        for handle in cx.windows() {
+            if let Some(home) = handle.downcast::<crate::home::Home>() {
+                let _ = home.update(cx, |h, _, cx| h.scripted(action, cx));
             }
         }
         return;

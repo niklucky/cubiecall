@@ -20,10 +20,16 @@ use crate::theme::{
 };
 use crate::timeline;
 use crate::ui::{
-    self, Kind, avatar, avatar_stack, button, empty_state, icon, icon_button, room_badge, tooltip,
+    self, Kind, avatar, avatar_stack, button, empty_state, icon, icon_button, tooltip,
 };
 
 const SIDEBAR: f32 = 280.0;
+/// How often Home asks who's in the rooms' calls.
+/// How often Home asks who's in its rooms' calls, and how many of those
+/// asks go by before it asks for the rooms again (their people, names and
+/// images change rarely).
+const PRESENCE_POLL: std::time::Duration = std::time::Duration::from_secs(20);
+const ROOMS_EVERY: u32 = 15;
 
 pub fn open(cx: &mut App) -> Option<WindowHandle<Home>> {
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
@@ -62,26 +68,39 @@ enum Side {
     History,
 }
 
+/// A call's page: what it left.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Transcript,
     Summary,
     Recordings,
+}
+
+/// A room's page: its calls, and what was shared in it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoomTab {
+    History,
     Files,
 }
 
-/// What the right pane shows: a room (saved or one-time), and which of its
-/// calls, newest first.
+/// What the right pane shows: a room (saved or one-time), and one of its
+/// calls (newest first), or the room itself.
 #[derive(Clone, PartialEq, Eq)]
 struct Selected {
     room: String,
-    call: usize,
+    call: Option<usize>,
+    /// That call's [`HistoryItem::key`]: a call ending in the room puts
+    /// its own in front, and this finds the one shown again.
+    key: Option<u64>,
 }
 
 pub struct Home {
     side: Side,
     selected: Option<Selected>,
     tab: Tab,
+    room_tab: RoomTab,
+    /// Asking for the rooms now and then, for who's in their calls.
+    _poll: gpui::Task<()>,
     /// The room settings modal, if open.
     room_settings: Option<(
         String,
@@ -93,6 +112,9 @@ pub struct Home {
     account: AccountView,
     account_open: bool,
     _activation: Subscription,
+    /// In front: Home asks the server for news only then, and as it comes
+    /// to the front.
+    active: bool,
     confirm_remove: Option<String>,
     /// The call you're in, if Home was opened during one.
     in_call: Option<InCall>,
@@ -210,9 +232,44 @@ impl Home {
         }
     }
 
+    /// Snapshot tests: on a room's page, go to its latest call.
+    #[cfg(feature = "snapshot")]
+    fn open_a_call(&mut self) {
+        if let Some(selected) = &mut self.selected {
+            selected.call.get_or_insert(0);
+        }
+    }
+
+    /// Snapshot tests: `home-room=<name>` shows the page of the room whose
+    /// name starts so, `home-call` the selected room's latest call, and
+    /// `home-history` the History list beside it.
+    #[cfg(feature = "snapshot")]
+    pub fn scripted(&mut self, action: &str, cx: &mut Context<Self>) {
+        if let Some(name) = action.strip_prefix("home-room=") {
+            let room = Shell::global(cx)
+                .read(cx)
+                .store
+                .rooms
+                .iter()
+                .find(|r| r.name.starts_with(name))
+                .map(|r| r.id.clone());
+            if let Some(room) = room {
+                self.select_room(room, cx);
+            }
+        } else if action == "home-call" {
+            if let Some(room) = self.selected.as_ref().map(|s| s.room.clone()) {
+                self.select(room, Some(0), cx);
+            }
+        } else if action == "home-history" {
+            self.side = Side::History;
+            cx.notify();
+        }
+    }
+
     /// Snapshot tests: show the selected call's recordings.
     #[cfg(feature = "snapshot")]
     pub fn show_recordings(&mut self, cx: &mut Context<Self>) {
+        self.open_a_call();
         self.tab = Tab::Recordings;
         cx.notify();
     }
@@ -220,6 +277,7 @@ impl Home {
     /// Snapshot tests: the Summary tab.
     #[cfg(feature = "snapshot")]
     pub fn show_summary(&mut self, cx: &mut Context<Self>) {
+        self.open_a_call();
         self.tab = Tab::Summary;
         cx.notify();
     }
@@ -230,7 +288,7 @@ impl Home {
         let shell = Shell::global(cx);
         let key = self.selected.as_ref().and_then(|sel| {
             calls(&shell.read(cx).store, &sel.room)
-                .get(sel.call)
+                .get(sel.call?)
                 .map(|i| crate::summaries::key_of(i))
         });
         if let Some(key) = key {
@@ -244,7 +302,7 @@ impl Home {
         let shell = Shell::global(cx);
         let item = self.selected.as_ref().and_then(|sel| {
             calls(&shell.read(cx).store, &sel.room)
-                .get(sel.call)
+                .get(sel.call?)
                 .map(|i| (*i).clone())
         });
         if let Some(item) = item {
@@ -267,26 +325,34 @@ impl Home {
             .as_ref()
             .map(|c| c.read(cx).room.id.clone())
             .filter(|id| store.rooms.iter().any(|r| &r.id == id));
-        // Open on the room you're in, else the latest call (the one you
-        // just left), else the first room.
+        // Open on the room you're in, else the latest call's room (or
+        // the call, if its room isn't in your list), else the first room.
         let (side, selected) = match (call_room, store.history.first()) {
-            (Some(room), _) => (Side::Rooms, Some(Selected { room, call: 0 })),
-            (None, Some(item)) => (
-                if !store.rooms.iter().any(|r| r.id == item.room_id) {
-                    Side::History
-                } else {
-                    Side::Rooms
-                },
+            (Some(room), _) => (
+                Side::Rooms,
                 Some(Selected {
-                    room: item.room_id.clone(),
-                    call: 0,
+                    room,
+                    call: None,
+                    key: None,
                 }),
             ),
+            (None, Some(item)) => {
+                let saved = store.rooms.iter().any(|r| r.id == item.room_id);
+                (
+                    if saved { Side::Rooms } else { Side::History },
+                    Some(Selected {
+                        room: item.room_id.clone(),
+                        call: (!saved).then_some(0),
+                        key: (!saved).then(|| item.key()),
+                    }),
+                )
+            }
             (None, None) => (
                 Side::Rooms,
                 store.rooms.first().map(|r| Selected {
                     room: r.id.clone(),
-                    call: 0,
+                    call: None,
+                    key: None,
                 }),
             ),
         };
@@ -295,6 +361,26 @@ impl Home {
             side,
             selected,
             tab: Tab::Transcript,
+            room_tab: RoomTab::History,
+            _poll: cx.spawn(async move |this, cx| {
+                for tick in 0u32.. {
+                    let alive = this.update(cx, |this, cx| {
+                        if !this.active {
+                            return;
+                        }
+                        Shell::global(cx).update(cx, |shell, cx| {
+                            if tick > 0 && tick % ROOMS_EVERY == 0 {
+                                shell.refresh_rooms(cx);
+                            }
+                            shell.refresh_presence(cx);
+                        })
+                    });
+                    if alive.is_err() {
+                        break;
+                    }
+                    cx.background_executor().timer(PRESENCE_POLL).await;
+                }
+            }),
             room_settings: None,
             icons: Default::default(),
             _icons_release: cx.on_release(|this, cx| {
@@ -304,8 +390,10 @@ impl Home {
             confirm_remove: None,
             in_call: None,
             account_open: false,
-            _activation: cx.observe_window_activation(window, |_, window, cx| {
-                if window.is_window_active() {
+            active: true,
+            _activation: cx.observe_window_activation(window, |this, window, cx| {
+                this.active = window.is_window_active();
+                if this.active {
                     Shell::global(cx).update(cx, |shell, cx| shell.refresh_account(cx));
                 }
             }),
@@ -325,13 +413,38 @@ impl Home {
                     this.playback = None;
                     this.side = Side::Rooms;
                     this.tab = Tab::Transcript;
+                    this.room_tab = RoomTab::History;
+                }
+                if let Some(sel) = &mut this.selected
+                    && let (Some(_), Some(key)) = (sel.call, sel.key.filter(|k| *k > 0))
+                {
+                    let at = shell
+                        .read(cx)
+                        .store
+                        .calls_in(&sel.room)
+                        .position(|i| i.key() == key);
+                    sel.call = at;
+                    // Gone from history (the oldest go): back to its room,
+                    // or, for a room only its calls kept (a quick call)
+                    // with none left, to the first room.
+                    if at.is_none() {
+                        sel.key = None;
+                        this.playback = None;
+                        let store = &shell.read(cx).store;
+                        if !store.rooms.iter().any(|r| r.id == sel.room)
+                            && store.calls_in(&sel.room).next().is_none()
+                        {
+                            this.selected = None;
+                        }
+                    }
                 }
                 if this.selected.is_none()
                     && let Some(room) = shell.read(cx).store.rooms.first()
                 {
                     this.selected = Some(Selected {
                         room: room.id.clone(),
-                        call: 0,
+                        call: None,
+                        key: None,
                     });
                 }
                 this.watch_call(shell.read(cx).call(), cx);
@@ -398,7 +511,7 @@ impl Home {
         // The call just ended took index 0 of its room, which may be where
         // Home already was: start over, or the last call's player stays.
         self.selected = None;
-        self.select(room, 0, cx);
+        self.select(room, Some(0), cx);
     }
 
     pub fn forget_room(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -419,17 +532,29 @@ impl Home {
 
     pub fn select_room(&mut self, room: String, cx: &mut Context<Self>) {
         self.side = Side::Rooms;
-        self.select(room, 0, cx);
+        self.select(room, None, cx);
     }
 
-    fn select(&mut self, room: String, call: usize, cx: &mut Context<Self>) {
-        let selected = Selected { room, call };
+    /// Show a room's page (`call: None`) or one of its calls.
+    fn select(&mut self, room: String, call: Option<usize>, cx: &mut Context<Self>) {
+        let key = call.and_then(|n| {
+            let shell = Shell::global(cx).read(cx);
+            shell.store.calls_in(&room).nth(n).map(HistoryItem::key)
+        });
+        let selected = Selected { room, call, key };
         if self.selected.as_ref() != Some(&selected) {
+            let other_room = self
+                .selected
+                .as_ref()
+                .is_none_or(|s| s.room != selected.room);
             self.confirm_remove = None;
             self.selected = Some(selected);
             self.tab = Tab::Transcript;
+            if other_room {
+                self.room_tab = RoomTab::History;
+                self.room_settings = None;
+            }
             self.playback = None;
-            self.room_settings = None;
             cx.notify();
         }
     }
@@ -725,58 +850,97 @@ impl Home {
                     .iter()
                     .enumerate()
                     .map(|(ix, room)| {
-                        let people = store.people_in(&room.id);
                         let latest = store.calls_in(&room.id).next();
                         let recent =
                             latest.map_or_else(|| "No calls yet".to_owned(), |i| when(i, true));
-                        let meta = format!(
-                            "{} · {recent}",
-                            if room.owner.is_empty() {
-                                "Saved link"
-                            } else {
-                                room.kind.label()
-                            }
-                        );
+                        // The room's type is on its page; here, its last call.
+                        let meta = if room.owner.is_empty() {
+                            format!("Saved link · {recent}")
+                        } else {
+                            recent
+                        };
                         let selected = self.selected.as_ref().is_some_and(|s| s.room == room.id);
                         let id = room.id.clone();
                         let join = room.id.clone();
+                        // Who's in its call now: in it yourself, you know best.
+                        let live = match line {
+                            Some(line) if line.room == room.id => line.people.len(),
+                            _ => room.live_now(now_secs()).map_or(0, |l| l.count),
+                        };
+                        let counts = div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .children(room.people().map(|n| {
+                                count_badge(("people", ix), Icon::Users, n as usize, false)
+                                    .tooltip(tooltip(people_tooltip(n, room.invited)))
+                            }))
+                            .when(live > 0, |el| {
+                                el.child(
+                                    count_badge(("live", ix), Icon::Phone, live, true).tooltip(
+                                        tooltip(format!(
+                                            "In the call now: {}",
+                                            match line {
+                                                Some(line) if line.room == room.id => people_line(
+                                                    line.people.get(1..).unwrap_or_default()
+                                                ),
+                                                _ => room
+                                                    .live_now(now_secs())
+                                                    .map(live_line)
+                                                    .unwrap_or_default(),
+                                            }
+                                        )),
+                                    ),
+                                )
+                            });
                         row(("room", ix), selected)
                             .child(room_face(
                                 self.icons.get(&room.id),
-                                room_badge(
-                                    people.first().map(String::as_str),
-                                    people.len().saturating_sub(1),
-                                    36.0,
-                                    SIDE,
-                                ),
+                                avatar(&room.name, 36.0),
                                 36.0,
                             ))
                             .child(row_text(room.name.clone(), meta))
                             .child(match line {
-                                // In a call: no phones, and a dot on its room.
-                                Some(line) => div()
-                                    .size(px(28.0))
+                                // In a call: no phones.
+                                Some(_) => counts.into_any_element(),
+                                // The phone takes the counts' place on hover.
+                                None => div()
+                                    .relative()
                                     .flex_none()
+                                    .min_w(px(28.0))
+                                    .h(px(28.0))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .when(line.room == room.id, |el| el.child(live_dot()))
-                                    .into_any_element(),
-                                None => icon_button(("call-room", ix), Icon::Phone, 28.0)
-                                    .invisible()
-                                    .group_hover("row", |s| s.visible())
-                                    .tooltip(tooltip("Start a call"))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation()
-                                    })
-                                    .on_click(move |_, _, cx| {
-                                        Shell::global(cx)
-                                            .update(cx, |s, cx| s.join_saved(&join, cx))
-                                    })
+                                    .justify_end()
+                                    .child(counts.group_hover("row", |s| s.invisible()))
+                                    .child(
+                                        icon_button(("call-room", ix), Icon::Phone, 28.0)
+                                            .absolute()
+                                            .right_0()
+                                            .top_0()
+                                            .invisible()
+                                            .group_hover("row", |s| s.visible())
+                                            // It covers the counts: say who's there.
+                                            .tooltip(tooltip(match room.live_now(now_secs()) {
+                                                Some(l) => {
+                                                    format!("Join {}", live_line(l))
+                                                }
+                                                None => "Start a call".to_owned(),
+                                            }))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation()
+                                            })
+                                            .on_click(move |_, _, cx| {
+                                                Shell::global(cx)
+                                                    .update(cx, |s, cx| s.join_saved(&join, cx))
+                                            }),
+                                    )
                                     .into_any_element(),
                             })
                             .on_click(
-                                cx.listener(move |this, _, _, cx| this.select(id.clone(), 0, cx)),
+                                cx.listener(move |this, _, _, cx| {
+                                    this.select(id.clone(), None, cx)
+                                }),
                             )
                             .into_any_element()
                     })
@@ -805,17 +969,7 @@ impl Home {
                         store::day(item.started)
                     };
                     if day != last_day {
-                        rows.push(
-                            div()
-                                .px(px(8.0))
-                                .pt(px(12.0))
-                                .pb(px(4.0))
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT_FAINT))
-                                .child(day.clone())
-                                .into_any_element(),
-                        );
+                        rows.push(day_heading(day.clone()).into_any_element());
                         last_day = day;
                     }
                     // Which of its room's calls this is.
@@ -839,40 +993,37 @@ impl Home {
                         "Didn't connect".to_owned()
                     } else {
                         format!(
-                            "{} · {}",
+                            "{} · {} · {}",
                             store::clock(item.started),
-                            store::duration(item.duration_secs)
+                            store::duration(item.duration_secs),
+                            match item.people.len() {
+                                0 => "just you".to_owned(),
+                                n => format!("{} people", n + 1),
+                            }
                         )
                     };
                     let selected = self
                         .selected
                         .as_ref()
-                        .is_some_and(|s| s.room == item.room_id && s.call == nth);
+                        .is_some_and(|s| s.room == item.room_id && s.call == Some(nth));
                     let room = item.room_id.clone();
                     rows.push(
                         row(("call", ix), selected)
                             .child(room_face(
                                 self.icons.get(&item.room_id),
-                                room_badge(
-                                    item.people.first().map(String::as_str),
-                                    item.people.len().saturating_sub(1),
-                                    36.0,
-                                    SIDE,
-                                ),
+                                avatar(&title, 36.0),
                                 36.0,
                             ))
                             .child(row_text(title, meta))
-                            .when(!item.events.is_empty(), |el| {
+                            .when(!item.transcript.is_empty(), |el| {
                                 el.child(icon(Icon::Captions, 12.0, rgb(TEXT_FAINT)))
                             })
                             .when(!item.recordings.is_empty(), |el| {
                                 el.child(icon(Icon::CircleDot, 12.0, rgb(TEXT_FAINT)))
                             })
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.select(room.clone(), nth, cx)
-                                }),
-                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select(room.clone(), Some(nth), cx)
+                            }))
                             .into_any_element(),
                     );
                 }
@@ -1100,102 +1251,172 @@ impl Home {
     }
 
     fn detail(&self, cx: &mut Context<Self>) -> Div {
-        let pane = div().flex_1().min_w_0().h_full().flex().flex_col();
-        let shell = Shell::global(cx);
-        let s = shell.read(cx);
-        let store = &s.store;
-        let me = s.args.name.clone();
-        let line = self.in_call.as_ref().map(|c| &c.line);
-        // During a call, joining another waits until you leave it.
-        let busy: Option<&'static str> = line.map(|line| {
-            if self.selected.as_ref().is_some_and(|s| s.room == line.room) {
+        match self.selected.clone() {
+            None => pane().child(div().h(px(52.0))).child(empty_state(
+                Icon::Users,
+                "No calls yet",
+                "Start a quick call, or create a public or private room with +.",
+            )),
+            Some(Selected {
+                room, call: None, ..
+            }) => self.room_page(&room, cx),
+            Some(Selected {
+                room,
+                call: Some(n),
+                ..
+            }) => self.call_page(&room, n, cx),
+        }
+    }
+
+    /// Why Call waits, during a call: joining another waits until you
+    /// leave it.
+    fn busy(&self, room: &str) -> Option<&'static str> {
+        self.in_call.as_ref().map(|c| {
+            if c.line.room == room {
                 "You're in this call"
             } else {
                 "You're in a call; leave it first"
             }
-        });
+        })
+    }
 
-        let Some(selected) = self.selected.clone() else {
-            return pane.child(div().h(px(52.0))).child(empty_state(
-                Icon::Users,
-                "No calls yet",
-                "Start a quick call, or create a public or private room with +.",
-            ));
-        };
-        let saved = store.rooms.iter().find(|r| r.id == selected.room).cloned();
-        let room_calls = calls(store, &selected.room);
-        let data_used = room_calls
-            .get(selected.call)
-            .and_then(|item| store.history_data_used(item))
-            .map(|data| div().flex_none().child(format!("Your data · {data}")));
-        let item = room_calls.get(selected.call).copied().cloned();
-        let older = selected.call + 1 < room_calls.len();
-        let newer = selected.call > 0;
-        let title = match (&saved, &item) {
-            (Some(room), _) => room.name.clone(),
-            (None, Some(item)) if !item.one_time => item.room_name.clone(),
-            (None, _) => quick_title(item.as_ref()),
-        };
-        let link = s.link_for(&selected.room);
-
-        // Title and actions.
-        let room_id = selected.room.clone();
-        let title_view: AnyElement = div()
-            .id("title")
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(px(19.0))
-                    .font_weight(FontWeight::BOLD)
-                    .truncate()
-                    .child(title.clone()),
+    /// Keep as room and Call again, for a call in a room that isn't in
+    /// your list (a quick call, a link you joined).
+    fn unsaved_actions(&self, room: &str, title: &str, one_time: bool) -> Vec<AnyElement> {
+        let (keep, keep_name) = (room.to_owned(), title.to_owned());
+        let (again, again_name) = (room.to_owned(), title.to_owned());
+        vec![
+            button(
+                "keep",
+                "Keep as room",
+                Some(Icon::Plus),
+                Kind::Secondary,
+                false,
             )
-            .when(
-                saved.as_ref().is_some_and(|r| {
-                    s.store.is_bookmarked(&r.id)
-                        || s.principal.as_ref().is_some_and(|p| p.id == r.owner)
+            .tooltip(tooltip("Save this link; your Quick call becomes reusable"))
+            .on_click(move |_, _, cx| {
+                Shell::global(cx).update(cx, |s, cx| s.keep_room(&keep, &keep_name, cx));
+            })
+            .into_any_element(),
+            match self.busy(room) {
+                Some(why) => held(
+                    "again",
+                    "Call again",
+                    Some(Icon::Phone),
+                    Kind::Primary,
+                    false,
+                    why,
+                ),
+                None => button(
+                    "again",
+                    "Call again",
+                    Some(Icon::Phone),
+                    Kind::Primary,
+                    false,
+                )
+                .on_click(move |_, _, cx| {
+                    Shell::global(cx)
+                        .update(cx, |s, cx| s.join_again(&again, &again_name, one_time, cx))
                 }),
-                |el| {
-                    let id = room_id.clone();
-                    el.child(
-                        icon_button("room-settings", Icon::Settings, 24.0)
-                            .tooltip(tooltip("Room settings"))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.open_room_settings(id.clone(), window, cx)
-                            })),
-                    )
-                },
-            )
-            .into_any_element();
+            }
+            .into_any_element(),
+        ]
+    }
+
+    /// A room: what it is, who's in its call now, and its calls. A call's
+    /// transcript, summary and recordings are on that call's page.
+    fn room_page(&self, room_id: &str, cx: &mut Context<Self>) -> Div {
+        let shell = Shell::global(cx);
+        let s = shell.read(cx);
+        let store = &s.store;
+        let me = s.args.name.clone();
+        let saved = store.rooms.iter().find(|r| r.id == room_id).cloned();
+        let room_calls = calls(store, room_id);
+        let latest = room_calls.first().copied();
+        let title = title_of(saved.as_ref(), latest);
+        let line = self
+            .in_call
+            .as_ref()
+            .map(|c| &c.line)
+            .filter(|l| l.room == room_id);
+        // Who's in its call now: in it yourself, you know best.
+        let live: Option<(Vec<String>, String, Option<u64>)> = match line {
+            Some(line) => Some((
+                line.people.clone(),
+                people_line(line.people.get(1..).unwrap_or_default()),
+                line.minutes,
+            )),
+            None => saved.as_ref().and_then(|r| {
+                let now = now_secs();
+                let l = r.live_now(now)?;
+                let minutes = l.since.map(|t| now.saturating_sub(t.max(0) as u64) / 60);
+                Some((l.names.clone().unwrap_or_default(), live_line(l), minutes))
+            }),
+        };
+        let mine = saved
+            .as_ref()
+            .is_some_and(|r| s.principal.as_ref().is_some_and(|p| p.id == r.owner));
+        let editable = saved
+            .as_ref()
+            .is_some_and(|r| mine || store.is_bookmarked(&r.id));
 
         let actions: Vec<AnyElement> = match &saved {
             Some(room) => {
-                let copy = link.clone();
+                let copy = s.link_for(&room.id);
                 let manage = room.id.clone();
+                let settings = room.id.clone();
                 let join = room.id.clone();
                 let remove = room.id.clone();
                 let confirming = self.confirm_remove.as_deref() == Some(&room.id);
-                vec![
-                    button(
-                        "remove-room",
-                        if confirming { "Remove?" } else { "" },
-                        Some(Icon::Trash),
-                        if confirming {
-                            Kind::Danger
+                let label = if live.is_some() && line.is_none() {
+                    "Join"
+                } else {
+                    "Call"
+                };
+                let mut actions = vec![
+                    icon_button("copy-link", Icon::Link, 28.0)
+                        .tooltip(tooltip("Copy the room's link"))
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
+                        })
+                        .into_any_element(),
+                    icon_button("room-access", Icon::UserPlus, 28.0)
+                        .tooltip(tooltip(if mine && room.kind == store::RoomKind::Private {
+                            "Invite people"
                         } else {
-                            Kind::Secondary
-                        },
-                        true,
-                    )
+                            "People and access"
+                        }))
+                        .on_click(move |_, _, cx| crate::rooms::open(Some(manage.clone()), cx))
+                        .into_any_element(),
+                ];
+                if editable {
+                    actions.push(
+                        icon_button("room-settings", Icon::Settings, 28.0)
+                            .tooltip(tooltip("Room settings"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_room_settings(settings.clone(), window, cx)
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                actions.push(
+                    if confirming {
+                        button(
+                            "remove-room",
+                            "Remove?",
+                            Some(Icon::Trash),
+                            Kind::Danger,
+                            true,
+                        )
+                        .bg(rgb(RAISED_2))
+                    } else {
+                        icon_button("remove-room", Icon::Trash, 28.0)
+                    }
                     .tooltip(tooltip(if confirming {
                         "Click again to remove; Restore hidden rooms can undo this"
                     } else {
                         "Remove from your rooms on this computer"
                     }))
-                    .when(confirming, |v| v.bg(rgb(crate::theme::RAISED_2)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !confirming {
                             this.confirm_remove = Some(remove.clone());
@@ -1211,185 +1432,351 @@ impl Home {
                         this.forget_room(&remove, cx);
                     }))
                     .into_any_element(),
-                    icon_button("copy-link", Icon::Link, 28.0)
-                        .tooltip(tooltip("Copy the room's link"))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))
-                        })
-                        .into_any_element(),
-                    button(
-                        "room-access",
-                        "Access",
-                        Some(Icon::UserPlus),
-                        Kind::Secondary,
-                        false,
-                    )
-                    .tooltip(tooltip("Invitations and room access"))
-                    .on_click(move |_, _, cx| crate::rooms::open(Some(manage.clone()), cx))
-                    .into_any_element(),
-                    match busy {
+                );
+                actions.push(
+                    match self.busy(room_id) {
                         Some(why) => {
-                            held("call", "Call", Some(Icon::Phone), Kind::Primary, false, why)
+                            held("call", label, Some(Icon::Phone), Kind::Primary, false, why)
                         }
-                        None => button("call", "Call", Some(Icon::Phone), Kind::Primary, false)
+                        None => button("call", label, Some(Icon::Phone), Kind::Primary, false)
+                            .ml(px(4.0))
                             .on_click(move |_, _, cx| {
                                 Shell::global(cx).update(cx, |s, cx| s.join_saved(&join, cx))
                             }),
                     }
                     .into_any_element(),
-                ]
+                );
+                actions
             }
-            None => {
-                let keep = selected.room.clone();
-                let keep_name = title.clone();
-                let again = selected.room.clone();
-                let again_name = title.clone();
-                let one_time = item.as_ref().is_none_or(|i| i.one_time);
-                vec![
-                    button(
-                        "keep",
-                        "Keep as room",
-                        Some(Icon::Plus),
-                        Kind::Secondary,
-                        false,
-                    )
-                    .tooltip(tooltip("Save this link; your Quick call becomes reusable"))
-                    .on_click(move |_, _, cx| {
-                        Shell::global(cx).update(cx, |s, cx| s.keep_room(&keep, &keep_name, cx));
-                    })
-                    .into_any_element(),
-                    match busy {
-                        Some(why) => held(
-                            "again",
-                            "Call again",
-                            Some(Icon::Phone),
-                            Kind::Primary,
-                            false,
-                            why,
-                        ),
-                        None => button(
-                            "again",
-                            "Call again",
-                            Some(Icon::Phone),
-                            Kind::Primary,
-                            false,
-                        )
-                        .on_click(move |_, _, cx| {
-                            Shell::global(cx)
-                                .update(cx, |s, cx| s.join_again(&again, &again_name, one_time, cx))
-                        }),
-                    }
-                    .into_any_element(),
-                ]
-            }
+            None => self.unsaved_actions(room_id, &title, latest.is_none_or(|i| i.one_time)),
         };
 
+        // What the room is and who's in it.
+        let facts = match &saved {
+            Some(r) if r.owner.is_empty() => "Saved link".to_owned(),
+            Some(r) => {
+                let mut facts = vec![r.kind.label().to_owned()];
+                match r.people() {
+                    Some(1) => facts.push("Just you".into()),
+                    Some(n) => facts.push(format!("{n} people")),
+                    None => {}
+                }
+                if let Some(n) = r.invited.filter(|n| *n > 0) {
+                    facts.push(format!("{n} invited"));
+                }
+                facts.join(" · ")
+            }
+            None if latest.is_none_or(|i| i.one_time) => "Quick call".to_owned(),
+            None => "A link you joined".to_owned(),
+        };
         let header = div()
-            .h(px(56.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(12.0))
+            .pt(px(14.0))
+            .pl(px(28.0))
+            .pr(px(16.0))
+            .child(room_face(
+                saved.as_ref().and_then(|r| self.icons.get(&r.id)),
+                avatar(&title, 40.0),
+                40.0,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(TEXT_DIM))
+                            .truncate()
+                            .child(facts),
+                    ),
+            )
+            .child(div().flex().items_center().gap(px(4.0)).children(actions));
+
+        // The call going on in it.
+        let now = live.map(|(names, who, minutes)| {
+            let window = line.is_some_and(|l| l.window);
+            let call = line.map(|l| l.call.clone());
+            div()
+                .flex_none()
+                .mx(px(28.0))
+                .mt(px(16.0))
+                .p(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .rounded(px(10.0))
+                .bg(rgb(RAISED))
+                .child(avatar_stack(&names, 26.0, 4, RAISED))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(7.0))
+                                .child(live_dot())
+                                .child(div().font_weight(FontWeight::SEMIBOLD).child(
+                                    if line.is_some() {
+                                        "You're in this call"
+                                    } else {
+                                        "Call in progress"
+                                    },
+                                ))
+                                .children(minutes.map(|m| {
+                                    div().text_color(rgb(TEXT_DIM)).child(match m {
+                                        0 => "just started".to_owned(),
+                                        m => format!("{m} min"),
+                                    })
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(rgb(TEXT_DIM))
+                                .truncate()
+                                .child(who),
+                        ),
+                )
+                .when_some(call.filter(|_| window), |el, call| {
+                    el.child(
+                        button("show-call", "Show call", None, Kind::Secondary, true)
+                            .on_click(move |_, _, cx| call.update(cx, |c, cx| c.show_window(cx))),
+                    )
+                })
+        });
+
+        let tabs = div()
+            .flex_none()
+            .flex()
+            .gap(px(20.0))
+            .mt(px(16.0))
+            .px(px(28.0))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                tab("tab-history", "History", Some(room_calls.len()), {
+                    self.room_tab == RoomTab::History
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.room_tab = RoomTab::History;
+                    cx.notify();
+                })),
+            )
+            .child(
+                tab("tab-files", "Files", None, self.room_tab == RoomTab::Files).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.room_tab = RoomTab::Files;
+                        cx.notify();
+                    }),
+                ),
+            );
+
+        let body: AnyElement = match self.room_tab {
+            RoomTab::History if room_calls.is_empty() => empty_state(
+                Icon::Phone,
+                "No calls in this room yet",
+                "Press Call to start one. Invite people with the person button above.",
+            )
+            .into_any_element(),
+            RoomTab::History => {
+                let mut rows: Vec<AnyElement> = Vec::new();
+                let mut last_day = String::new();
+                for (n, item) in room_calls.iter().enumerate() {
+                    let day = if item.started == 0 {
+                        "Didn't connect".to_owned()
+                    } else {
+                        store::day(item.started)
+                    };
+                    if day != last_day {
+                        rows.push(day_heading(day.clone()).into_any_element());
+                        last_day = day;
+                    }
+                    let room = room_id.to_owned();
+                    rows.push(
+                        call_row(("room-call", n), item, &me)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.select(room.clone(), Some(n), cx)
+                            }))
+                            .into_any_element(),
+                    );
+                }
+                div().flex().flex_col().children(rows).into_any_element()
+            }
+            RoomTab::Files => empty_state(
+                Icon::Upload,
+                "No files",
+                "Soon you'll drop files on a call to share them with the room; they'll stay here.",
+            )
+            .into_any_element(),
+        };
+
+        pane().child(header).children(now).child(tabs).child(
+            div()
+                .id("room-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(20.0))
+                .pt(px(6.0))
+                .pb(px(24.0))
+                .child(body),
+        )
+    }
+
+    /// One call: who was there, and what it left (its transcript, summary
+    /// and recordings).
+    fn call_page(&self, room_id: &str, n: usize, cx: &mut Context<Self>) -> Div {
+        let shell = Shell::global(cx);
+        let s = shell.read(cx);
+        let store = &s.store;
+        let me = s.args.name.clone();
+        let saved = store.rooms.iter().find(|r| r.id == room_id).cloned();
+        let room_calls = calls(store, room_id);
+        let Some(item) = room_calls.get(n).copied().cloned() else {
+            return self.room_page(room_id, cx);
+        };
+        let data_used = store
+            .history_data_used(&item)
+            .map(|data| div().flex_none().child(format!("Your data · {data}")));
+        let older = n + 1 < room_calls.len();
+        let newer = n > 0;
+        let title = title_of(saved.as_ref(), Some(&item));
+
+        // Back to the room, then which call this is.
+        let back = saved.as_ref().map(|room| {
+            let id = room.id.clone();
+            div()
+                .id("back")
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(2.0))
+                .ml(px(-6.0))
+                .pl(px(2.0))
+                .pr(px(8.0))
+                .h(px(24.0))
+                .rounded(px(6.0))
+                .text_size(px(12.5))
+                .text_color(rgb(TEXT_DIM))
+                .cursor_pointer()
+                .hover(|s| s.text_color(rgb(TEXT)).bg(white(0.05)))
+                .child(icon(Icon::ChevronLeft, 14.0, rgb(TEXT_DIM)))
+                .child(div().truncate().child(room.name.clone()))
+                .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), None, cx)))
+        });
+        let heading = if saved.is_some() {
+            when(&item, false)
+        } else {
+            title.clone()
+        };
+        let room = room_id.to_owned();
+        let room_back = room_id.to_owned();
+        let nav = div()
+            .h(px(26.0))
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(2.0))
+            .rounded(px(8.0))
+            .bg(rgb(RAISED))
+            .child(
+                nav_button("older", Icon::ChevronLeft, older)
+                    .tooltip(tooltip("Earlier call"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if older {
+                            this.select(room.clone(), Some(n + 1), cx)
+                        }
+                    })),
+            )
+            .child(
+                nav_button("newer", Icon::ChevronRight, newer)
+                    .tooltip(tooltip("Later call"))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if newer {
+                            this.select(room_back.clone(), Some(n - 1), cx)
+                        }
+                    })),
+            );
+        let actions = match saved {
+            Some(_) => Vec::new(),
+            None => self.unsaved_actions(room_id, &title, item.one_time),
+        };
+        let header = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .pt(px(10.0))
+            .pl(px(28.0))
+            .pr(px(16.0))
+            .children(back)
+            .child(
+                div()
+                    .h(px(40.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(19.0))
+                            .font_weight(FontWeight::BOLD)
+                            .truncate()
+                            .child(heading),
+                    )
+                    .child(nav)
+                    .children(actions),
+            );
+
+        // Who was there.
+        let mut people = item.people.clone();
+        people.push(me.clone());
+        let names = if item.people.is_empty() {
+            "Nobody else joined".to_owned()
+        } else {
+            people_line(&item.people)
+        };
+        let sub = div()
+            .h(px(24.0))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(8.0))
-            .pt(px(6.0))
             .pl(px(28.0))
-            .pr(px(16.0))
-            .child(title_view)
+            .pr(px(20.0))
+            .text_size(px(12.5))
+            .text_color(rgb(TEXT_DIM))
+            .child(avatar_stack(&people, 18.0, 5, BG))
+            .child(div().min_w_0().truncate().child(names))
+            .when(saved.is_none(), |el| {
+                el.child(div().flex_none().child(format!("· {}", when(&item, false))))
+            })
             .child(div().flex_1())
-            .children(actions);
+            .children(data_used);
 
-        // Who was there, and stepping through the room's calls.
-        let sub =
-            item.as_ref().map(|item| {
-                let mut people = item.people.clone();
-                people.push(me.clone());
-                let names = people_line(&item.people);
-                let room = selected.room.clone();
-                let room_back = selected.room.clone();
-                let n = selected.call;
-                div()
-                    .h(px(28.0))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .pl(px(28.0))
-                    .pr(px(20.0))
-                    .text_size(px(12.5))
-                    .text_color(rgb(TEXT_DIM))
-                    .child(avatar_stack(&people, 18.0, 5, BG))
-                    .child(div().min_w_0().truncate().child(names))
-                    .child(div().flex_1())
-                    .children(data_used)
-                    .child(
-                        div()
-                            .h(px(26.0))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .px(px(2.0))
-                            .rounded(px(8.0))
-                            .bg(rgb(RAISED))
-                            .text_size(px(12.0))
-                            .child(nav_button("older", Icon::ChevronLeft, older).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    if older {
-                                        this.select(room.clone(), n + 1, cx)
-                                    }
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .text_color(rgb(TEXT))
-                                    .child(when(item, false)),
-                            )
-                            .child(nav_button("newer", Icon::ChevronRight, newer).on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    if newer {
-                                        this.select(room_back.clone(), n - 1, cx)
-                                    }
-                                }),
-                            )),
-                    )
-            });
-
-        let tab = |id: &'static str, this: Tab, label: &'static str, count: Option<usize>| {
-            let on = self.tab == this;
-            div()
-                .id(id)
-                .relative()
-                .pt(px(7.0))
-                .pb(px(9.0))
-                .flex()
-                .items_center()
-                .gap(px(5.0))
-                .cursor_pointer()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(if on { rgb(TEXT) } else { rgb(TEXT_DIM) })
-                .hover(|s| s.text_color(rgb(TEXT)))
-                .child(label)
-                .children(count.map(|n| {
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(rgb(TEXT_FAINT))
-                        .child(n.to_string())
-                }))
-                .when(on, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .right_0()
-                            .bottom(px(-1.0))
-                            .h(px(2.0))
-                            .rounded_full()
-                            .bg(rgb(TEXT)),
-                    )
-                })
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.tab = this;
-                    cx.notify();
-                }))
+        let tab_of = |id: &'static str, this: Tab, label: &'static str, count: Option<usize>| {
+            tab(id, label, count, self.tab == this).on_click(cx.listener(move |view, _, _, cx| {
+                view.tab = this;
+                cx.notify();
+            }))
         };
         let tabs = div()
             .flex_none()
@@ -1399,50 +1786,48 @@ impl Home {
             .px(px(28.0))
             .border_b_1()
             .border_color(rgb(LINE))
-            .child(tab("tab-transcript", Tab::Transcript, "Transcript", None))
-            .child(tab("tab-summary", Tab::Summary, "Summary", None))
-            .child(tab(
+            .child(tab_of(
+                "tab-transcript",
+                Tab::Transcript,
+                "Transcript",
+                None,
+            ))
+            .child(tab_of("tab-summary", Tab::Summary, "Summary", None))
+            .child(tab_of(
                 "tab-recordings",
                 Tab::Recordings,
                 "Recordings",
-                Some(item.as_ref().map_or(0, |i| i.recordings.len())),
-            ))
-            .child(tab("tab-files", Tab::Files, "Files", Some(0)));
+                Some(item.recordings.len()),
+            ));
 
-        let body: AnyElement = match (&item, self.tab) {
-            (None, _) => empty_state(
-                Icon::Phone,
-                "No calls in this room yet",
-                "Press Call to join. Use Access to invite someone or share the room link.",
-            )
-            .into_any_element(),
-            (Some(item), Tab::Transcript) if item.started == 0 => empty_state(
+        let body: AnyElement = match self.tab {
+            Tab::Transcript if item.started == 0 => empty_state(
                 Icon::PhoneOff,
                 "This call didn't connect",
                 "Nobody was in it. The link still works.",
             )
             .into_any_element(),
-            (Some(item), Tab::Transcript) => div()
+            Tab::Transcript => div()
                 .flex()
                 .flex_col()
                 .when(item.transcript.is_empty(), |el| {
                     el.child(ui::note(
                         Icon::Captions,
-                        "Not transcribed. Press Transcribe in a call, and what everyone says shows up here.",
+                        "This call wasn't transcribed. Press Transcribe in a call, and what everyone says shows up on its page.",
                     ))
                 })
-                .children(self.transcript_items(item, &me, cx))
+                .children(self.transcript_items(&item, &me, cx))
                 .into_any_element(),
-            (Some(item), Tab::Summary) if item.started == 0 => empty_state(
+            Tab::Summary if item.started == 0 => empty_state(
                 Icon::PhoneOff,
                 "This call didn't connect",
                 "There's nothing to summarize.",
             )
             .into_any_element(),
-            (Some(item), Tab::Summary) => self.summary_view(item, cx),
-            (Some(item), Tab::Recordings) if item.recordings.is_empty() => empty_state(
+            Tab::Summary => self.summary_view(&item, cx),
+            Tab::Recordings if item.recordings.is_empty() => empty_state(
                 Icon::CircleDot,
-                "No recordings",
+                "No recordings of this call",
                 if crate::call::RECORDS_HERE {
                     "Press Record during a call to keep its audio on this Mac. Everyone in the call sees that it's recorded."
                 } else {
@@ -1450,7 +1835,7 @@ impl Home {
                 },
             )
             .into_any_element(),
-            (Some(item), Tab::Recordings) => div()
+            Tab::Recordings => div()
                 .flex()
                 .flex_col()
                 .gap(px(4.0))
@@ -1461,21 +1846,14 @@ impl Home {
                         .map(|(ix, r)| recording_row(ix, r, item.started)),
                 )
                 .into_any_element(),
-            (Some(_), Tab::Files) => empty_state(
-                Icon::Upload,
-                "No files",
-                "Soon you'll drop files on a call to share them; they'll stay here.",
-            )
-            .into_any_element(),
         };
 
         // The call's sound under its transcript, when you recorded it.
-        let player = item
-            .as_ref()
-            .filter(|i| self.tab == Tab::Transcript && !i.recordings.is_empty())
-            .map(|i| self.player_bar(i, cx));
-        pane.child(header)
-            .children(sub)
+        let player = (self.tab == Tab::Transcript && !item.recordings.is_empty())
+            .then(|| self.player_bar(&item, cx));
+        pane()
+            .child(header)
+            .child(sub)
             .child(tabs)
             .child(
                 div()
@@ -1969,7 +2347,7 @@ pub fn show_in_finder(path: &std::path::Path) {
 fn people_line(others: &[String]) -> String {
     let names: Vec<&str> = others.iter().map(|n| first_name(n)).collect();
     match names.len() {
-        0 => "Only you".into(),
+        0 => "just you".into(),
         1 => format!("{} and you", names[0]),
         2 | 3 => format!("{} and you", names.join(", ")),
         n => format!("{} and {} others", names[..3].join(", "), n - 3 + 1),
@@ -2039,6 +2417,192 @@ fn held(
     why: &'static str,
 ) -> Stateful<Div> {
     ui::dimmed_button(id, label, leading, kind, small).tooltip(tooltip(why))
+}
+
+/// Unix seconds now.
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The right pane.
+fn pane() -> Div {
+    div().flex_1().min_w_0().h_full().flex().flex_col()
+}
+
+/// A room's name: as it's saved here, else what its calls were called.
+fn title_of(saved: Option<&store::SavedRoom>, latest: Option<&HistoryItem>) -> String {
+    match (saved, latest) {
+        (Some(room), _) => room.name.clone(),
+        (None, Some(item)) if !item.one_time => item.room_name.clone(),
+        (None, _) => quick_title(latest),
+    }
+}
+
+/// "Anna", "Anna and Max", "Anna, Max and Lee", "Anna, Max, Lee and 2
+/// others": who's in a call you're not in.
+fn names_line(names: &[String]) -> String {
+    let names: Vec<&str> = names.iter().map(|n| first_name(n)).collect();
+    match names.len() {
+        0 => "Nobody".into(),
+        1 => names[0].into(),
+        2 | 3 => format!(
+            "{} and {}",
+            names[..names.len() - 1].join(", "),
+            names[names.len() - 1]
+        ),
+        n => format!("{} and {} others", names[..3].join(", "), n - 3),
+    }
+}
+
+/// Who's in a call you're not in: their names, or how many where you may
+/// not see who (someone else's public room).
+fn live_line(live: &store::Live) -> String {
+    match &live.names {
+        Some(names) if !names.is_empty() => names_line(names),
+        _ if live.count == 1 => "1 person".into(),
+        _ => format!("{} people", live.count),
+    }
+}
+
+/// "3 people can join · 2 invitations not accepted yet".
+fn people_tooltip(people: u32, invited: Option<u32>) -> String {
+    let can = match people {
+        1 => "Only you can join".to_owned(),
+        n => format!("{n} people can join, you included"),
+    };
+    match invited.filter(|n| *n > 0) {
+        Some(1) => format!("{can} · 1 invitation not accepted yet"),
+        Some(n) => format!("{can} · {n} invitations not accepted yet"),
+        None => can,
+    }
+}
+
+/// A small count in a room's row: its people, or who's in its call now
+/// (green).
+fn count_badge(id: impl Into<gpui::ElementId>, glyph: Icon, n: usize, live: bool) -> Stateful<Div> {
+    let color = if live { rgb(SPEAKING) } else { rgb(TEXT_FAINT) };
+    div()
+        .id(id)
+        .h(px(20.0))
+        .px(px(6.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(4.0))
+        .rounded(px(6.0))
+        .when(live, |el| el.bg(gpui::rgba(0x3fd07a26)))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(color)
+        .child(icon(glyph, 11.0, color))
+        .child(n.to_string())
+}
+
+/// A day's name over its calls.
+fn day_heading(day: String) -> Div {
+    div()
+        .px(px(8.0))
+        .pt(px(12.0))
+        .pb(px(4.0))
+        .text_size(px(11.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT_FAINT))
+        .child(day)
+}
+
+/// A tab over a page's body, with a count after its name.
+fn tab(id: &'static str, label: &'static str, count: Option<usize>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .pt(px(7.0))
+        .pb(px(9.0))
+        .flex()
+        .items_center()
+        .gap(px(5.0))
+        .cursor_pointer()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(if on { rgb(TEXT) } else { rgb(TEXT_DIM) })
+        .hover(|s| s.text_color(rgb(TEXT)))
+        .child(label)
+        .children(count.map(|n| {
+            div()
+                .text_size(px(11.0))
+                .text_color(rgb(TEXT_FAINT))
+                .child(n.to_string())
+        }))
+        .when(on, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .right_0()
+                    .bottom(px(-1.0))
+                    .h(px(2.0))
+                    .rounded_full()
+                    .bg(rgb(TEXT)),
+            )
+        })
+}
+
+/// One of a room's calls, in its History: when, who, how long, and what
+/// it left.
+fn call_row(id: impl Into<gpui::ElementId>, item: &HistoryItem, me: &str) -> Stateful<Div> {
+    let mut people = item.people.clone();
+    people.push(me.to_owned());
+    let connected = item.started != 0;
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(12.0))
+        .px(px(8.0))
+        .py(px(7.0))
+        .rounded(px(9.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(white(0.05)))
+        .child(
+            div()
+                .w(px(44.0))
+                .flex_none()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(if connected {
+                    store::clock(item.started)
+                } else {
+                    "–".to_owned()
+                }),
+        )
+        .child(avatar_stack(&people, 20.0, 4, BG))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(rgb(TEXT_DIM))
+                .child(match (connected, item.people.is_empty()) {
+                    (false, _) => "Didn't connect".to_owned(),
+                    (true, true) => "Nobody else joined".to_owned(),
+                    (true, false) => people_line(&item.people),
+                }),
+        )
+        .when(!item.transcript.is_empty(), |el| {
+            el.child(icon(Icon::Captions, 13.0, rgb(TEXT_FAINT)))
+        })
+        .when(!item.recordings.is_empty(), |el| {
+            el.child(icon(Icon::CircleDot, 13.0, rgb(TEXT_FAINT)))
+        })
+        .when(connected, |el| {
+            el.child(
+                div()
+                    .flex_none()
+                    .text_size(px(12.0))
+                    .text_color(rgb(TEXT_FAINT))
+                    .child(store::duration(item.duration_secs)),
+            )
+        })
+        .child(icon(Icon::ChevronRight, 14.0, rgb(TEXT_FAINT)))
 }
 
 fn row(id: impl Into<gpui::ElementId>, selected: bool) -> Stateful<Div> {
