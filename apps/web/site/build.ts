@@ -47,11 +47,14 @@ export function frontMatter(source: string): { meta: Record<string, string>; bod
  *  address. Anything else (`javascript:`, `data:`…) stops the build: these
  *  pages are served from the origin the signed-in app runs on. */
 export function destination(href: string): string {
-  // Browsers ignore tabs and newlines inside a scheme: judge it without them.
-  const bare = href.replace(/[\u0000-\u0020]/g, '');
+  // The address as it will be published: no control characters, nothing
+  // around it (any Unicode space), and "/docs/a file.pdf" still that file.
+  const address = href.replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/ /g, '%20');
+  // What is judged is what is published, less any space left inside it, so
+  // nothing removed above or ignored by a browser can hide a scheme.
+  const bare = address.replace(/\s/g, '');
   if (/^[a-z][a-z0-9+.-]*:/i.test(bare) && !/^(https?|mailto):/i.test(bare)) throw new Error(`A page links to "${href}": only http, https and mailto addresses may be linked.`);
-  // The address itself is kept: "/docs/a file.pdf" is that file.
-  return href.trim().replace(/[\u0000-\u001f]/g, '').replace(/ /g, '%20');
+  return address;
 }
 
 /** Markdown to HTML. Raw HTML in a page is shown as text, never run.

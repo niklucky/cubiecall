@@ -12,7 +12,7 @@
   import { api, ApiError, type Principal, type CallRoom } from './api';
   import { takePending } from './pending';
   import { problem } from './ui';
-  import { keep, rememberSignedIn, showSite } from './site';
+  import { keep, rememberSignedIn, showSite, signedInMark } from './site';
 
   // Everything before and after a call: which screen this address, this
   // browser's sign-in and the call that just ended add up to.
@@ -50,11 +50,18 @@
   const visitor = $derived(ready && !offline && !account && !asked && location.pathname === '/');
   // Storage that can't forget the sign-in would only bring the app back.
   let noSite = $state(false);
+  // What the mark said when the server was asked who `me` is; undefined when
+  // `me` is this tab's own doing. Another tab may sign in while that answer
+  // is on its way: a late "nobody" must not be written over its mark.
+  let asOf: string | null | undefined;
   $effect(() => {
     if (!ready || offline) return;
-    if (visitor && !noSite) { if (showSite()) return; noSite = true; }
-    rememberSignedIn(!!account);
+    if (visitor && !noSite) { if (showSite(undefined, undefined, asOf)) return; noSite = true; }
+    rememberSignedIn(!!account, undefined, asOf);
   });
+  // Home's address is "/", however it was reached (the site's Sign in link
+  // leads a signed-in browser to /signin): signing out there shows the site.
+  $effect(() => { if (atHome && location.pathname !== '/') address(); });
 
   function remember() {
     const state = { ...history.state, cubie: { magic, accountInvite, roomInvite } };
@@ -84,8 +91,9 @@
   function accepted(room: CallRoom) { roomInvite = ''; linkedRoom = room.id; address(); }
   async function refresh() {
     const previousId = me?.id;
-    try { me = await api<Principal>('/auth/me'); offline = false; }
-    catch (e) { if (e instanceof ApiError && e.status === 401) { me = null; offline = false; } else throw e; }
+    const before = signedInMark();
+    try { const found = await api<Principal>('/auth/me'); asOf = before; me = found; offline = false; }
+    catch (e) { if (e instanceof ApiError && e.status === 401) { asOf = before; me = null; offline = false; } else throw e; }
     if (previousId && me?.id !== previousId) cancelJoin();
   }
   async function run(action: () => Promise<void>) {
@@ -102,12 +110,13 @@
     return principal;
   }
   // Signing in at /signin ends at "/", where the next visit finds Home.
-  function signedIn(principal: Principal) { me = principal; accountInvite = ''; address(); }
-  async function signOut() { await api('/auth/logout', {}); cancelJoin(); me = null; }
+  function signedIn(principal: Principal) { asOf = undefined; me = principal; accountInvite = ''; address(); }
+  async function signOut() { await api('/auth/logout', {}); cancelJoin(); asOf = undefined; me = null; }
   /** The email's link, in whichever tab it opened: sign in, then go on to
    * wherever the tab that asked for it was going. */
   const useLink = () => run(async () => {
-    me = await api<Principal>('/auth/verify', { token: magic });
+    const found = await api<Principal>('/auth/verify', { token: magic });
+    asOf = undefined; me = found;
     magic = ''; accountInvite = '';
     if (!roomInvite && !linkedRoom && !desktop) {
       const going = takePending();

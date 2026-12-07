@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 import { curl, day, destination, docPage, docsIndex, downloadTemplate, fill, frontMatter, loadDocs, loadReleases, markdown, pages, partials, releasesPage, slug } from '../site/build.ts';
-import { keep, kept, rememberSignedIn, showSite } from '../src/site.ts';
+import { keep, kept, rememberSignedIn, showSite, signedInMark } from '../src/site.ts';
 
 const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const boot = index.match(/<script>([\s\S]*?)<\/script>/)![1];
@@ -179,6 +179,38 @@ test('signing in is remembered, and forgetting it leads back to the site', () =>
   rememberSignedIn(true, { getItem: () => null, setItem: () => { throw new Error('full'); } });
 });
 
+test('a late "nobody is signed in" is not written over another tab\'s sign-in', () => {
+  const marks = new Map<string, string>();
+  const storage = { getItem: (key: string) => marks.get(key) ?? null, setItem: (key: string, value: string) => void marks.set(key, value) };
+  // This tab asks who is signed in; meanwhile another tab signs in; then the 401 arrives.
+  for (const start of [null, '0', '1']) {
+    marks.clear(); if (start !== null) marks.set('cubie.signedin', start);
+    const before = signedInMark(storage);
+    assert.equal(before, start);
+    if (start !== '1') {
+      marks.set('cubie.signedin', '1');
+      rememberSignedIn(false, storage, before);
+      assert.equal(marks.get('cubie.signedin'), '1', `from ${start}`);
+      // The public page isn't forced either: the address is loaded again under the newer mark.
+      let went = '';
+      assert.equal(showSite(storage, url => { went = url; }, before), true);
+      assert.equal(went, '/');
+      assert.equal(marks.get('cubie.signedin'), '1');
+    }
+    // Nothing changed meanwhile: the answer is recorded.
+    marks.clear(); if (start !== null) marks.set('cubie.signedin', start);
+    rememberSignedIn(false, storage, start);
+    assert.equal(marks.get('cubie.signedin'), '0', `from ${start}`);
+  }
+  // Signing in is always recorded, and so is what this tab did itself.
+  marks.set('cubie.signedin', '0');
+  rememberSignedIn(true, storage, null);
+  assert.equal(marks.get('cubie.signedin'), '1');
+  rememberSignedIn(false, storage);
+  assert.equal(marks.get('cubie.signedin'), '0');
+  assert.equal(signedInMark({ getItem: () => { throw new Error('blocked'); }, setItem: () => {} }), null);
+});
+
 test('a browser that refuses storage altogether still gets the app', () => {
   // Reading `localStorage` itself throws there (site data blocked by policy).
   const before = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
@@ -205,6 +237,12 @@ test('markdown pages: front matter, headings to link to, typographic quotes', ()
   for (const bad of ['[x](javascript:alert(1))', '[x](JaVaScript:alert(1))', '[x](data:text/html,hi)', '![x](javascript:alert(1))', '[x](vbscript:x)'])
     assert.throws(() => markdown(bad), /only http, https and mailto/, bad);
   assert.throws(() => destination('java\tscript:alert(1)'), /only http/);
+  // Nothing stripped on the way out can hide a scheme from the check: a no-break space, a wide one, a byte-order mark.
+  for (const space of [' ', ' ', '﻿', '  \t', ' '])
+    assert.throws(() => markdown(`[x](<${space}javascript:alert(1)>)`), /only http, https and mailto/, JSON.stringify(space));
+  assert.throws(() => destination(' javascript:alert(1)'), /only http/);
+  assert.throws(() => destination('java script:alert(1)'), /only http/);
+  assert.equal(destination(' https://example.com/ '), 'https://example.com/');
   // A checked address is the address that was written.
   assert.match(markdown('[PDF](</docs/a file.pdf>)'), /href="\/docs\/a%20file\.pdf"/);
   assert.equal(destination(' https://example.com/a b '), 'https://example.com/a%20b');
