@@ -416,15 +416,19 @@ impl Home {
                     this.room_tab = RoomTab::History;
                 }
                 if let Some(sel) = &mut this.selected
-                    && let (Some(n), Some(started)) = (sel.call, sel.started.filter(|t| *t > 0))
-                    && let Some(at) = shell
+                    && let (Some(_), Some(started)) = (sel.call, sel.started.filter(|t| *t > 0))
+                {
+                    let at = shell
                         .read(cx)
                         .store
                         .calls_in(&sel.room)
-                        .position(|i| i.started == started)
-                    && at != n
-                {
-                    sel.call = Some(at);
+                        .position(|i| i.started == started);
+                    sel.call = at;
+                    // Gone from history (the oldest go): back to its room.
+                    if at.is_none() {
+                        sel.started = None;
+                        this.playback = None;
+                    }
                 }
                 if this.selected.is_none()
                     && let Some(room) = shell.read(cx).store.rooms.first()

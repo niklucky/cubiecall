@@ -125,6 +125,11 @@ pub struct Presence {
 /// people.
 const LIVE_BUDGET: Duration = Duration::from_secs(2);
 const LIVE_ROOM_BUDGET: Duration = Duration::from_millis(1500);
+/// Room lookups in flight at once, for everyone together, and how often one
+/// account may ask (Home asks every 20 seconds, and as it comes to the front).
+static LIVE_LOOKUPS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| tokio::sync::Semaphore::new(16));
+const LIVE_ASKS_A_MINUTE: i64 = 12;
 /// The calls in the rooms of someone's list, by room. A room whose call
 /// couldn't be looked into isn't there: the client keeps what it knew.
 pub async fn live(
@@ -132,6 +137,7 @@ pub async fn live(
     h: HeaderMap,
 ) -> Result<Json<HashMap<String, Presence>>> {
     let p = auth::current(&s, &h).await?;
+    auth::rate(&s, &format!("presence:{}", p.id), LIVE_ASKS_A_MINUTE, 60).await?;
     let rooms: Vec<(String, String, String)> = sqlx::query_as(&format!(
         "SELECT r.id,r.kind,r.owner FROM rooms r WHERE {LISTED}"
     ))
@@ -192,7 +198,11 @@ pub async fn live(
                 room: id.clone(),
                 ..Default::default()
             };
-            let asked = room_service(&s, "ListParticipants", grants, json!({"room":id}));
+            // Waiting for a turn counts against the room's time.
+            let asked = async {
+                let _turn = LIVE_LOOKUPS.acquire().await;
+                room_service(&s, "ListParticipants", grants, json!({"room":id})).await
+            };
             let here = tokio::time::timeout(LIVE_ROOM_BUDGET, asked).await;
             (id, names, since, here)
         });

@@ -257,6 +257,10 @@ pub struct Shell {
     pokes_over: std::collections::HashMap<String, u64>,
     home: Option<WindowHandle<Home>>,
     home_pending: bool,
+    /// Asks for who's in calls (`refresh_presence`): how many were sent,
+    /// and the latest one whose answer was used. An older answer arriving
+    /// after a newer one isn't.
+    presence_asks: (u64, u64),
     /// A save of the store a moment from now (see [`Shell::save_soon`]).
     save_soon: Option<Task<()>>,
     /// Signed in with an account that has no name yet: Home waits for
@@ -848,6 +852,7 @@ fn main() {
             waiting: None,
             leaving: Vec::new(),
             pokes_over: Default::default(),
+            presence_asks: (0, 0),
             home: None,
             home_pending: false,
             naming: false,
