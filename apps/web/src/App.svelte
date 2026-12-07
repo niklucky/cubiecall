@@ -63,6 +63,7 @@
   // The side panel (a sheet on a phone), and the share button's menu.
   let panel = $state<'' | 'people' | 'transcript'>('');
   let shareMenu = $state(false);
+  let popupMax = $state(0);
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   // Who spoke last, other than you: past six people they get the stage,
@@ -129,7 +130,11 @@
     transcribedBy = transcriber(room);
     // The transcript opens for everyone when it starts (beside the call;
     // a phone has no room beside it, so there it waits for a tap).
-    if (transcribedBy && !before && !panel && !narrow) panel = 'transcript';
+    if (transcribedBy && !before && !panel && !narrow) {
+      // Opened by itself: closing it gives the focus to People.
+      panelOpener = null;
+      panel = 'transcript';
+    }
   };
 
   /** The loudest remote speaker LiveKit names, once the last one has had the stage a moment. */
@@ -446,18 +451,11 @@
   const screensNow = $derived(tiles.filter((t) => t.isScreen));
 
   /** Show a tile big, or (pressed on the one shown) go back to choosing by
-   *  itself. Focus stays on the button, which moves with its tile. */
-  async function pin(tile: (typeof tiles)[number], fromStage = true) {
+   *  itself. Focus stays on the button, which moves with its tile (or, gone
+   *  past "+N", goes where the layout effect below sends it). */
+  function pin(tile: (typeof tiles)[number]) {
     const key = pinKey(tile);
-    if (pinned !== key) {
-      pinned = key;
-      return;
-    }
-    pinned = '';
-    if (!fromStage) return;
-    await tick();
-    const own = document.querySelector<HTMLElement>(`[data-pin="${CSS.escape(key)}"] .pick`);
-    (own ?? document.querySelector<HTMLElement>('.stage .pick') ?? peopleBtn)?.focus();
+    pinned = pinned === key ? '' : key;
   }
 
   /** The share menu opens over the toolbar: a sheet over the stage closes first. */
@@ -467,6 +465,8 @@
       panel = '';
       await tick();
     }
+    // As tall as the room above the button allows; the rest scrolls.
+    if (shareBtn) popupMax = Math.max(80, shareBtn.getBoundingClientRect().top - 22);
     shareMenu = true;
   }
   // Stays while it's open, so it can say the transcript stopped.
@@ -491,9 +491,12 @@
   }
   /** Closed from inside it (×, Escape), the focus goes back to what opened it. */
   function closePanel() {
-    const inside = !!panelEl?.contains(document.activeElement);
+    // The phone sheet gives the focus back itself (its effect below).
+    const inside = !sheetOpen && !!panelEl?.contains(document.activeElement);
+    const opener = panelOpener;
+    panelOpener = null;
     panel = '';
-    if (inside) void tick().then(() => (panelOpener?.isConnected ? panelOpener : peopleBtn)?.focus());
+    if (inside) void tick().then(() => (opener?.isConnected ? opener : peopleBtn)?.focus());
   }
   // What opened the panel: the button clicked (Safari doesn't focus buttons
   // on a click), taken before the stage turns inert under the sheet.
@@ -682,8 +685,8 @@
               <!-- One button that changes with its tile, so the focus stays on it
                    when the tile goes big or small, pinned or by itself. -->
               <button class="pick" class:corner={big} class:icon-btn={big} class:held
-                title={big ? (held ? 'Stop keeping it big' : 'Keep it big') : undefined}
-                aria-label={big ? (held ? `Stop keeping ${what} big` : `Keep ${what} big`) : `Show ${what} big`}
+                title={big ? 'Keep it big' : undefined}
+                aria-label={big ? `Keep ${what} big` : `Show ${what} big`}
                 aria-pressed={big ? held : undefined}
                 onclick={() => (big && !held ? (pinned = pinKey(tile)) : pin(tile))}>{#if big}<Icon name={held ? 'x' : 'pin'} size={15} />{/if}</button>
             {/if}
@@ -753,7 +756,7 @@
                     aria-label="Pin {screen.isLocal ? 'your screen' : `${screen.name}'s screen`} big"
                     onclick={() => {
                       const pinning = pinned !== pinKey(screen);
-                      void pin(screen, false);
+                      pin(screen);
                       if (pinning && sheetOpen) closePanel();
                     }}>{pinned === pinKey(screen) ? 'Pinned' : 'Pin'}</button>
                 </div>
@@ -762,7 +765,7 @@
                 <h4>Not in the call</h4>
                 <p class="hint">A poke reaches someone who is in another call.</p>
                 {#each absent as person (person.id)}
-                  <div class="person">
+                  <div class="person absent">
                     <Face name={person.name} size={28} />
                     <span class="name">{person.name}{person.away ? ' · away' : ''}</span>
                     <span class="status" aria-live="polite">{poked[person.id] ?? ''}</span>
@@ -826,7 +829,7 @@
             </button>
             {#if shareMenu}
               <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-              <div class="popup" role="menu" tabindex="-1" aria-label="Share your screen" use:focusFirst onkeydown={menuKeys}>
+              <div class="popup" role="menu" tabindex="-1" aria-label="Share your screen" style:max-height={popupMax ? `${popupMax}px` : null} use:focusFirst onkeydown={menuKeys}>
                 <div class="popup-h">Share your screen for</div>
                 {#each PRESETS as preset (preset.fps)}
                   <button role="menuitemradio" aria-checked={sharing?.fps === preset.fps} onclick={() => share(preset)}>
@@ -899,6 +902,10 @@
   .primary:hover { filter: brightness(1.08); }
   .icon-btn { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--dim); }
   .icon-btn:hover { background: var(--hover); color: var(--text); }
+  /* Over a video, the dark backdrop stays on hover. */
+  .tile .icon-btn:hover { background: rgb(10 11 14 / 85%); color: #fff; }
+  /* In fullscreen the tile is just the video: no click-to-pin layer over it. */
+  .tile:fullscreen .pick { display: none; }
   .note { flex: none; display: flex; align-items: center; gap: 8px; margin: 0 12px 8px; padding: 6px 6px 6px 14px; border-radius: 10px; font-size: 13px; }
   .note span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
   .note.bad { background: color-mix(in srgb, var(--danger) 16%, transparent); color: #ffb4ae; }
@@ -929,9 +936,10 @@
   .pick { position: absolute; inset: 0; z-index: 1; border-radius: inherit; cursor: pointer; }
   .pick.corner { inset: 8px auto auto 8px; z-index: 2; background: rgb(10 11 14 / 70%); color: #fff; }
   /* Keeping the big tile big is offered on hover and focus only. */
-  .pick.corner:not(.held) { opacity: 0; transition: opacity 0.15s; }
-  .tile:hover .pick.corner, .pick.corner:focus-visible { opacity: 1; }
-  @media (hover: none) { .pick.corner { opacity: 1; } }
+  @media (hover: hover) {
+    .pick.corner:not(.held) { opacity: 0; transition: opacity 0.15s; }
+    .tile:hover .pick.corner, .pick.corner:focus-visible { opacity: 1; }
+  }
   .pick:focus-visible { outline-offset: -3px; }
   .expand { z-index: 2; }
   .more { display: grid; place-items: center; font-size: 20px; font-weight: 650; color: var(--dim); background: var(--raised); }
@@ -961,6 +969,11 @@
   .person .mic.off { color: #ff8a80; }
   .glyph { width: 28px; display: grid; place-items: center; color: var(--dim); }
   .person .status { max-width: 50%; font-size: 12px; color: var(--dim); text-align: right; }
+  /* A poke's answer goes on a line of its own, under the name; empty, the
+     live region stays rendered but out of the row. */
+  .person.absent { flex-wrap: wrap; row-gap: 2px; }
+  .person.absent .status { order: 3; flex-basis: 100%; max-width: none; padding-left: 38px; text-align: left; }
+  .person.absent .status:empty { position: absolute; }
   h4 { margin: 18px 0 2px; font-size: 12px; font-weight: 600; color: var(--faint); letter-spacing: 0.02em; }
   .hint { margin: 0 0 4px; color: var(--faint); font-size: 12.5px; line-height: 1.4; }
   .small-btn { flex: none; height: 28px; padding: 0 12px; border-radius: 999px; background: var(--raised2); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
@@ -996,7 +1009,7 @@
   .leave { display: inline-flex; align-items: center; gap: 8px; height: 54px; padding: 0 22px 0 18px; border-radius: 999px; background: var(--danger); color: #fff; font-weight: 650; }
   .leave:hover { filter: brightness(1.1); }
   .share { position: relative; }
-  .popup { position: absolute; bottom: calc(100% + 14px); left: 50%; transform: translateX(-50%); z-index: 4; width: 250px; padding: 6px; border-radius: 14px; background: var(--raised2); box-shadow: 0 16px 40px rgb(0 0 0 / 50%), inset 0 0 0 0.5px rgb(255 255 255 / 12%); font-size: 13px; }
+  .popup { position: absolute; bottom: calc(100% + 14px); overflow-y: auto; overscroll-behavior: contain; left: 50%; transform: translateX(-50%); z-index: 4; width: 250px; padding: 6px; border-radius: 14px; background: var(--raised2); box-shadow: 0 16px 40px rgb(0 0 0 / 50%), inset 0 0 0 0.5px rgb(255 255 255 / 12%); font-size: 13px; }
   .popup-h { padding: 6px 8px 4px; font-size: 11.5px; font-weight: 600; color: var(--dim); }
   .popup button { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 10px 0 6px; border-radius: 8px; text-align: left; }
   .popup button:hover { background: var(--accent-fill); color: #fff; }
@@ -1026,5 +1039,5 @@
     .panel { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; width: auto; height: min(70%, 520px); margin: 0; border-radius: 18px 18px 0 0; box-shadow: 0 -12px 40px rgb(0 0 0 / 40%); }
     .tabs { height: 52px; }
   }
-  @media (prefers-reduced-motion: reduce) { .tile::after, .expand { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .tile::after, .expand, .pick.corner { transition: none; } }
 </style>
