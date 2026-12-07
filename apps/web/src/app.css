@@ -17,7 +17,7 @@ a.brand:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; b
 .cw .sub b { color: var(--text); font-weight: 600; }
 .cw :is(button, input, select) { font: inherit; }
 .in, .devices select, .sm, .rowlink, .btn.quiet { color: var(--text); }
-.in { width: 100%; height: 54px; margin-top: 22px; padding: 0 16px; border-radius: var(--r); border: 1.5px solid var(--line2); background: var(--bg); font-size: 17px; text-align: center; outline: none; }
+.in { width: 100%; height: 54px; margin-top: 22px; padding: 0 16px; border-radius: var(--r); border: 1.5px solid var(--edge); background: var(--bg); font-size: 17px; text-align: center; outline: none; }
 .in::placeholder { color: var(--faint); }
 .in + .in { margin-top: 10px; }
 .in:focus-visible, .code input:focus-visible + b { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
@@ -31,6 +31,8 @@ a.brand:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; b
 .foot + .foot { margin-top: 8px; }
 .lk { padding: 0; border: 0; background: none; color: var(--link); font-weight: 550; font-size: inherit; cursor: pointer; text-decoration: none; }
 .lk:hover:not(:disabled) { text-decoration: underline; }
+/* In a sentence a link is underlined: colour alone doesn't set it apart. */
+:is(.foot, .sub, .help p) :is(.lk, a) { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
 .lk:disabled { color: var(--faint); cursor: default; }
 .lk.bad { color: var(--bad); }
 .lk.back { margin-top: 14px; font-size: 13.5px; }
@@ -55,9 +57,9 @@ video.face { width: 104px; height: 104px; object-fit: cover; background: var(--r
 .tg.on span { background: var(--text); color: var(--bg); }
 .tg:disabled { opacity: 0.5; cursor: default; }
 .devices { width: 100%; margin-top: 14px; display: grid; gap: 10px; text-align: left; font-size: 13px; color: var(--dim); }
-.devices select { display: block; width: 100%; height: 40px; margin-top: 4px; padding: 0 10px; border-radius: var(--r-sm); border: 1.5px solid var(--line2); background: var(--bg); font-size: 14px; }
+.devices select { display: block; width: 100%; height: 40px; margin-top: 4px; padding: 0 10px; border-radius: var(--r-sm); border: 1.5px solid var(--edge); background: var(--bg); font-size: 14px; }
 .code { position: relative; display: flex; gap: 6px; margin-top: 22px; }
-.code b { width: 42px; height: 56px; border-radius: 12px; border: 1.5px solid var(--line2); background: var(--bg); display: grid; place-items: center; font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.code b { width: 42px; height: 56px; border-radius: 12px; border: 1.5px solid var(--edge); background: var(--bg); display: grid; place-items: center; font-size: 24px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .code b:nth-of-type(3) { margin-right: 8px; }
 .code b.cur { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
 .code.bad b { border-color: var(--bad); }

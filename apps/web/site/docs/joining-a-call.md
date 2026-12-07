@@ -5,9 +5,11 @@ section: Start here
 order: 3
 ---
 
-A link to a call opens in your browser. You don't need the app or an account.
+A link to a call opens in your browser, so you don't need the app. For a quick call, or a room that's open to anyone with its link, you don't need an account either. A [private room](#private-rooms) asks you to sign in.
 
 ## From a link
+
+For a quick call or a room open to anyone with the link:
 
 1. Open the link in Safari, Chrome, Firefox or Edge, on a computer or a phone.
 2. Type your name. It's shown on your face in the call, and your browser remembers it for next time.

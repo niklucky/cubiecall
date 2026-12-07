@@ -47,16 +47,18 @@ export function frontMatter(source: string): { meta: Record<string, string>; bod
  *  address. Anything else (`javascript:`, `data:`…) stops the build: these
  *  pages are served from the origin the signed-in app runs on. */
 export function destination(href: string): string {
+  // Browsers ignore tabs and newlines inside a scheme: judge it without them.
   const bare = href.replace(/[\u0000-\u0020]/g, '');
   if (/^[a-z][a-z0-9+.-]*:/i.test(bare) && !/^(https?|mailto):/i.test(bare)) throw new Error(`A page links to "${href}": only http, https and mailto addresses may be linked.`);
-  return bare;
+  // The address itself is kept: "/docs/a file.pdf" is that file.
+  return href.trim().replace(/[\u0000-\u001f]/g, '').replace(/ /g, '%20');
 }
 
 /** Markdown to HTML. Raw HTML in a page is shown as text, never run.
  *  Headings get ids to link to; `shift` moves them down
  *  (a release's `## item` sits under the release's own `<h2>`). */
 export function markdown(text: string, { shift = 0, prefix = '', images = '' } = {}): string {
-  const seen = new Map<string, number>();
+  const ids = new Set<string>();
   const marked = new Marked({
     gfm: true,
     // Typed quotes become typographic ones: it’s, “Join call”. Code is left alone.
@@ -66,10 +68,12 @@ export function markdown(text: string, { shift = 0, prefix = '', images = '' } =
     renderer: {
       heading({ tokens, depth, text: raw }) {
         const level = Math.min(6, depth + shift);
+        // "Example" twice, then "Example 2": every id is one nothing else has.
         const base = prefix + (slug(raw) || 'section');
-        const n = seen.get(base) ?? 0;
-        seen.set(base, n + 1);
-        return `<h${level} id="${base}${n ? `-${n + 1}` : ''}">${this.parser.parseInline(tokens)}</h${level}>\n`;
+        let id = base;
+        for (let n = 2; ids.has(id); n++) id = `${base}-${n}`;
+        ids.add(id);
+        return `<h${level} id="${id}">${this.parser.parseInline(tokens)}</h${level}>\n`;
       },
       // A release links its screenshots beside its file: on the page they
       // are under `images`, whatever address the page was asked for by.
@@ -249,10 +253,13 @@ export function sitePages(): Plugin {
         const bare = /^\/(docs(?:\/[a-z0-9-]+)?|releases|download)$/.exec(path);
         if (bare) { response.statusCode = 302; response.setHeader('Location', `${path}/`); response.end(); return; }
         void (async () => {
-          if (path === '/download/') {
+          if (path === '/download/' || path === '/download/index.html') {
             return html(readFileSync(DOWNLOAD, 'utf8').replace('@TERMINAL_INSTALL@',
               '<section id="terminal"><h2>Install using Terminal</h2><pre class="cmd"><code>curl -fsSL --proto-redir \'=https\' https://cubie.example/download/install.sh | sh</code></pre><p>Puts Cubie in Applications and opens it. Cubie checks for updates automatically.</p></section>'));
           }
+          // The apps themselves aren't here: say so, or the page's check for
+          // a Windows build is answered by the home page and passes.
+          if (path.startsWith('/download/')) { response.statusCode = 404; response.end('Not in the preview'); return; }
           const image = /^\/(releases\/[^/]+\/[^/]+)$/.exec(path);
           const file = image && releaseImages().get(image[1]);
           if (file) {

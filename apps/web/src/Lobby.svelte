@@ -175,7 +175,7 @@
   {:else if account?.name}
     <Home me={account} opened={manage} onme={signedIn} onroom={choose} onstart={start} onsignout={signOut} />
   {:else if account}
-    <form class="col" onsubmit={(e) => { e.preventDefault(); void run(async () => { me = await api<Principal>('/auth/me', { name: name.trim() }, 'PATCH'); localStorage.setItem('cubie.name', me.name); }); }}>
+    <form class="col" onsubmit={(e) => { e.preventDefault(); void run(async () => { me = await api<Principal>('/auth/me', { name: name.trim() }, 'PATCH'); keep('cubie.name', me.name); }); }}>
       <Face {name} size={104} />
       <h1>What should people call you?</h1>
       <p class="sub">Shown on your face in calls.</p>

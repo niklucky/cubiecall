@@ -8,7 +8,7 @@ import { keep, kept, rememberSignedIn, showSite } from '../src/site.ts';
 const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const boot = index.match(/<script>([\s\S]*?)<\/script>/)![1];
 
-type Visit = { signedIn?: boolean; mark?: string | null; kept?: object; storage?: boolean; me?: { status: number; body?: object } };
+type Visit = { signedIn?: boolean; mark?: string | null; kept?: object; storage?: boolean; me?: { status: number; body?: object; hold?: boolean } };
 /** What index.html's first script makes of an address. `to` then moves the
  *  same page to another address without loading it, as a pasted fragment does. */
 function mode(address: string, { signedIn = false, mark = signedIn ? '1' : '0', kept = undefined, storage = true, me = undefined }: Visit = {}) {
@@ -17,14 +17,15 @@ function mode(address: string, { signedIn = false, mark = signedIn ? '1' : '0', 
   const attributes: Record<string, string> = {};
   const listeners: Record<string, (event: { persisted?: boolean }) => void> = {};
   const marks = new Map<string, string>(mark === null ? [] : [['cubie.signedin', mark]]);
-  const out = { went: '', reloads: 0, asked: [] as string[], settled: Promise.resolve() as Promise<unknown> };
+  const out = { went: '', reloads: 0, asked: [] as string[], settled: Promise.resolve() as Promise<unknown>, release: () => {} };
   const location = { pathname: url.pathname, search: url.search, hash: url.hash, replace: (to: string) => { out.went = to; }, reload: () => { out.reloads += 1; } };
   const document = { title: 'Site', write: (html: string) => written.push(html), documentElement: { setAttribute: (name: string, value: string) => { attributes[name] = value; } } };
   const blocked = () => { throw new Error('no storage'); };
   const localStorage = storage ? { getItem: (key: string) => marks.get(key) ?? null, setItem: (key: string, value: string) => void marks.set(key, value) } : { getItem: blocked, setItem: blocked };
   const fetch = (path: string, _init: object) => {
     out.asked.push(path);
-    const answer = me ? Promise.resolve({ ok: me.status === 200, status: me.status, json: async () => me.body }) : Promise.reject(new Error('offline'));
+    const held = new Promise<void>(release => { out.release = release; });
+    const answer = me ? (me.hold ? held : Promise.resolve()).then(() => ({ ok: me.status === 200, status: me.status, json: async () => me.body })) : Promise.reject(new Error('offline'));
     return { then: (...args: Parameters<Promise<unknown>['then']>) => { const next = answer.then(...args); out.settled = next.catch(() => {}); return next; } };
   };
   runInNewContext(boot, { document, location, history: { state: kept ? { cubie: kept } : null }, localStorage, fetch, addEventListener: (name: string, listener: () => void) => { listeners[name] = listener; } });
@@ -35,6 +36,7 @@ function mode(address: string, { signedIn = false, mark = signedIn ? '1' : '0', 
     to(next: string) { const there = new URL(next, 'https://cubie.example'); Object.assign(location, { pathname: there.pathname, search: there.search, hash: there.hash }); listeners.hashchange?.({}); },
     back() { listeners.pageshow?.({ persisted: true }); },
     sign(value: string) { marks.set('cubie.signedin', value); },
+    answer() { out.release(); },
   };
 }
 
@@ -132,6 +134,24 @@ test('a session from before the site existed is found once', async () => {
     assert.equal(unknown.mark, null);
     assert.equal(unknown.reloads, 0);
   }
+  // First seen at a part of the site: asked when the page reaches "/" itself, and only once.
+  const part = mode('/#features', { mark: null, me: { status: 200, body: { kind: 'user' } } });
+  assert.deepEqual(part.asked, []);
+  part.to('/');
+  assert.deepEqual(part.asked, ['/api/auth/me']);
+  part.to('/#top');
+  part.to('/');
+  assert.equal(part.asked.length, 1);
+  await part.settled();
+  assert.equal(part.mark, '1');
+  assert.equal(part.reloads, 1);
+  // An answer that comes after another tab signed in is not written over it.
+  const slow = mode('/', { mark: null, me: { status: 401, hold: true } });
+  slow.sign('1');
+  slow.answer();
+  await slow.settled();
+  assert.equal(slow.mark, '1');
+  assert.equal(slow.reloads, 1);
   // Known either way, a part of the site, the app, or no storage: no question.
   assert.deepEqual(mode('/').asked, []);
   assert.deepEqual(mode('/', { signedIn: true }).asked, []);
@@ -185,6 +205,12 @@ test('markdown pages: front matter, headings to link to, typographic quotes', ()
   for (const bad of ['[x](javascript:alert(1))', '[x](JaVaScript:alert(1))', '[x](data:text/html,hi)', '![x](javascript:alert(1))', '[x](vbscript:x)'])
     assert.throws(() => markdown(bad), /only http, https and mailto/, bad);
   assert.throws(() => destination('java\tscript:alert(1)'), /only http/);
+  // A checked address is the address that was written.
+  assert.match(markdown('[PDF](</docs/a file.pdf>)'), /href="\/docs\/a%20file\.pdf"/);
+  assert.equal(destination(' https://example.com/a b '), 'https://example.com/a%20b');
+  // Headings that would share an id each get one of their own.
+  assert.deepEqual([...markdown('## Example\n\n## Example\n\n## Example 2\n\n## Example').matchAll(/id="([^"]+)"/g)].map(found => found[1]),
+    ['example', 'example-2', 'example-2-2', 'example-3']);
   // A release's screenshots are linked from the site's root: the page is served at more than one address.
   assert.match(markdown('![The menu](0.6.0/menu.png)', { images: '/releases/' }), /<img src="\/releases\/0\.6\.0\/menu\.png" alt="The menu"/);
   assert.match(markdown('![Far](https://example.com/a.png)', { images: '/releases/' }), /src="https:\/\/example\.com\/a\.png"/);

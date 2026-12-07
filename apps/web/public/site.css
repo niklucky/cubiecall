@@ -12,7 +12,7 @@
   -webkit-font-smoothing: antialiased;
 
   /* Surfaces and text. */
-  --bg: #f7f6f3; --field: #fff; --raised: #eceae5; --line: #e2dfd8; --line2: #c9c5bc;
+  --bg: #f7f6f3; --field: #fff; --raised: #eceae5; --line: #e2dfd8; --line2: #c9c5bc; --edge: #878b93;
   --text: #17181c; --dim: #585c66; --faint: #6b6f79;
   /* One accent, the app's blue; green only ever means "live". */
   --accent: #2f6feb; --accent-fill: #2a66e0; --link: #2259c9; --on-accent: #fff;
@@ -33,7 +33,7 @@
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #111216; --field: #191a1f; --raised: #22242b; --line: #272930; --line2: #3a3d47;
+    --bg: #111216; --field: #191a1f; --raised: #22242b; --line: #272930; --line2: #3a3d47; --edge: #6b6f79;
     --text: #f2f3f5; --dim: #a4aab6; --faint: #8a909c; --accent: #3d7df2; --link: #8ab4ff;
     --good: #3fd07a; --bad: #ff8a80; --badbg: rgb(229 72 77 / 14%); --live: #3fd07a;
     --wash: radial-gradient(60% 80% at 12% 0%, #33427e 0%, transparent 60%),
@@ -50,6 +50,8 @@ html, body { margin: 0; }
 .site main { flex: 1; }
 .site a { color: var(--link); text-decoration: none; }
 .site a:hover { text-decoration: underline; }
+/* In running text a link is underlined: colour alone doesn't set it apart. */
+.site :is(.prose, .lede, .fine, .how, .system, .final) :is(p, li, td, blockquote) a:not(.b), .site :is(p.lede, p.fine) a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
 .site :is(a, button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
 .site :is(h1, h2, h3) { margin: 0; letter-spacing: -0.028em; line-height: 1.12; text-wrap: balance; }
 .site p { margin: 0; text-wrap: pretty; }

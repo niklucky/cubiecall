@@ -11,7 +11,7 @@ Cubie is a small app for video and audio calls. Outside a call it is one window,
 
 Cubie is invite-only while it's in alpha. You need an invitation to make an account: a link from someone who already uses Cubie, either to Cubie itself or to one of their private rooms.
 
-You don't need an account, or the app, to join a call. If someone sent you a link, see [Joining a call](/docs/joining-a-call/).
+You don't need the app to join a call, and for a quick call or a room that's open to anyone with its link you don't need an account either: only a private room asks you to sign in. If someone sent you a link, see [Joining a call](/docs/joining-a-call/).
 
 ## 1. Get an account
 

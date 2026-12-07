@@ -52,23 +52,28 @@
         // An invitation pasted over this page changes only the fragment, and
         // a page brought back by the Back button may be the wrong one by
         // now: neither loads anything, so load the address again.
-        function again() { if (mode() !== now) location.reload(); }
+        function again() { if (mode() !== now) location.reload(); else ask(); }
         addEventListener('hashchange', again);
         addEventListener('pageshow', function (event) { if (event.persisted) again(); });
         // A browser that signed in before this page existed has a session
-        // and no mark of it. Ask once; signing in and out keep the mark after.
-        try {
-          if (now === 'site' && location.hash.length < 2 && localStorage.getItem(KEY) === null) {
+        // and no mark of it. Ask once, the first time this page is at "/"
+        // itself; signing in and out keep the mark after. An answer that
+        // arrives after another tab has signed in or out is dropped.
+        var asked = false;
+        function ask() {
+          try {
+            if (asked || now !== 'site' || location.hash.length > 1 || localStorage.getItem(KEY) !== null) return;
+            asked = true;
             fetch('/api/auth/me', { headers: { 'X-Cubie': '1' } })
               .then(function (answer) { return answer.ok ? answer.json() : answer.status === 401 ? {} : null; })
               .then(function (me) {
-                if (!me) return;
-                localStorage.setItem(KEY, me.kind === 'user' ? '1' : '0');
+                if (me && localStorage.getItem(KEY) === null) localStorage.setItem(KEY, me.kind === 'user' ? '1' : '0');
                 again();
               })
               .catch(function () { /* Offline, or no storage: ask next time. */ });
-          }
-        } catch (e) { /* No storage: nothing to remember. */ }
+          } catch (e) { /* No storage: nothing to remember. */ }
+        }
+        ask();
       })();
     </script>
     <noscript><link rel="stylesheet" href="/home.css" /></noscript>
@@ -328,7 +333,7 @@
         <section class="rest wrap" aria-labelledby="more-h">
           <h2 id="more-h">And the rest of a good call.</h2>
           <div class="grid">
-            <article><svg class="i"><use href="#i-link" /></svg><h3>A link is enough</h3><p>Send a link. Whoever opens it types a name and is in the call, in their browser, on a computer or a phone. No app and no account.</p></article>
+            <article><svg class="i"><use href="#i-link" /></svg><h3>A link is enough</h3><p>Start a call and send its link. Whoever opens it types a name and is in the call, in their browser, on a computer or a phone. No app and no account.</p></article>
             <article><svg class="i"><use href="#i-lock" /></svg><h3>Rooms that stay</h3><p>A room is a link that keeps working, for the people you call often. Private rooms let in only the people you invite; public ones, anyone with the link.</p></article>
             <article><svg class="i"><use href="#i-wave" /></svg><h3>Poke someone over</h3><p>Need a person who’s in another call? Poke them. Their Cubie chimes, and one click brings them over while their own call waits on hold.</p></article>
             <article><svg class="i"><use href="#i-lines" /></svg><h3>Your voice, not your room</h3><p>A neural noise filter takes the keyboard, the fan and the street out of your microphone, on top of echo cancellation, without making your voice dip.</p></article>
@@ -357,7 +362,7 @@
           <div class="panel">
             <img src="/favicon.svg" width="96" height="96" alt="" loading="lazy" />
             <h2 id="get-h">Get Cubie.</h2>
-            <p>Cubie is invite-only while it’s in alpha: the app asks for the email you were invited with. Joining someone’s call never needs an invitation.</p>
+            <p>Cubie is invite-only while it’s in alpha: the app asks for the email you were invited with. Joining a call from its link needs no account, unless it’s a private room: those let in only the people invited to them.</p>
             <div class="cta">
               <a class="b pri lg" href="/download/"><svg class="i" width="20" height="20"><use href="#i-down" /></svg>Download</a>
               <a class="b lg" href="/docs/">Read the docs</a>
