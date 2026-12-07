@@ -1193,87 +1193,83 @@ async fn entry_preview_reports_member_signin_direct_capacity_and_closed_rooms() 
 
 #[tokio::test]
 async fn desktop_polling_does_not_starve_shared_ip_signin_or_approval() {
-    let t = Test::new().await;
-    let owner = t.admin().await;
-    let mut challenges = Vec::new();
-    for _ in 0..4 {
-        let (status, challenge, _) = t
-            .req("POST", "/api/auth/desktop/start", "", json!({}))
-            .await;
-        assert_eq!(status, StatusCode::OK);
-        challenges.push(challenge);
-    }
-    // More than the shared auth allowance, but ordinary traffic per challenge.
-    for _ in 0..35 {
-        for challenge in &challenges {
-            let (status, body, _) = t
-                .req("POST", "/api/auth/desktop/poll", "", challenge.clone())
-                .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            assert_eq!(body["pending"], true);
-        }
-    }
-    assert_eq!(
-        t.req(
-            "POST",
-            "/api/auth/request",
-            "",
-            json!({"email":"admin@example.com"})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    // Throttle one valid proof, while the other Macs and browser remain usable.
-    // Its allowance is per clock minute: a run that crosses into the next one
-    // starts counting again, so it's tried again on a fresh challenge.
-    let mut throttled = false;
+    // The allowances count per clock minute, and one that starts over midway
+    // proves nothing: the whole story happens in one minute, on a fresh
+    // server each try.
     for _ in 0..3 {
+        let t = Test::new().await;
+        let owner = t.admin().await;
         let minute = auth::now() / 60;
-        let (status, challenge, _) = t
-            .req("POST", "/api/auth/desktop/start", "", json!({}))
-            .await;
-        assert_eq!(status, StatusCode::OK);
-        for _ in 0..60 {
-            assert_eq!(
-                t.req("POST", "/api/auth/desktop/poll", "", challenge.clone())
-                    .await
-                    .0,
-                StatusCode::OK
+        let mut challenges = Vec::new();
+        for _ in 0..4 {
+            let (status, challenge, _) = t
+                .req("POST", "/api/auth/desktop/start", "", json!({}))
+                .await;
+            assert_eq!(status, StatusCode::OK);
+            challenges.push(challenge);
+        }
+        // More than the shared auth allowance, but ordinary traffic per
+        // challenge; then one valid proof keeps going until it's throttled.
+        let mut polls = Vec::new();
+        for _ in 0..35 {
+            for challenge in &challenges {
+                polls.push(
+                    t.req("POST", "/api/auth/desktop/poll", "", challenge.clone())
+                        .await,
+                );
+            }
+        }
+        for _ in 0..25 {
+            polls.push(
+                t.req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
+                    .await,
             );
         }
-        let last = t
-            .req("POST", "/api/auth/desktop/poll", "", challenge.clone())
+        let throttled = t
+            .req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
             .await
             .0;
+        // The browser and the other Macs remain usable.
+        let browser = t
+            .req(
+                "POST",
+                "/api/auth/request",
+                "",
+                json!({"email":"admin@example.com"}),
+            )
+            .await
+            .0;
+        let approved = t
+            .req(
+                "POST",
+                "/api/auth/desktop/approve",
+                &owner,
+                json!({"id":challenges[1]["id"],"code":challenges[1]["code"]}),
+            )
+            .await
+            .0;
+        let (status, result, _) = t
+            .req("POST", "/api/auth/desktop/poll", "", challenges[1].clone())
+            .await;
         if auth::now() / 60 != minute {
             continue;
         }
-        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
-        throttled = true;
-        break;
+        for (status, body, _) in &polls {
+            assert_eq!(*status, StatusCode::OK, "{body}");
+            assert_eq!(body["pending"], true);
+        }
+        assert_eq!(throttled, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(browser, StatusCode::OK);
+        assert_eq!(approved, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK);
+        assert!(result["token"].is_string());
+        assert_eq!(
+            t.req("POST", "/api/auth/logout", &owner, json!({})).await.0,
+            StatusCode::OK
+        );
+        return;
     }
-    assert!(throttled, "every try crossed a minute");
-    assert_eq!(
-        t.req(
-            "POST",
-            "/api/auth/desktop/approve",
-            &owner,
-            json!({"id":challenges[1]["id"],"code":challenges[1]["code"]})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let (status, result, _) = t
-        .req("POST", "/api/auth/desktop/poll", "", challenges[1].clone())
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(result["token"].is_string());
-    assert_eq!(
-        t.req("POST", "/api/auth/logout", &owner, json!({})).await.0,
-        StatusCode::OK
-    );
+    panic!("every try crossed a minute");
 }
 
 #[tokio::test]
