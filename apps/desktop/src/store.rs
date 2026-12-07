@@ -76,6 +76,10 @@ pub struct Live {
     /// When the server said so, unix seconds.
     #[serde(skip)]
     pub checked: u64,
+    /// Which ask it answered: an older answer for this room, arriving
+    /// later, isn't used.
+    #[serde(skip)]
+    pub ask: u64,
 }
 
 /// How long what the server last said of a call holds when it can't say
@@ -103,6 +107,10 @@ pub struct HistoryItem {
     pub one_time: bool,
     /// Unix seconds; 0 if the call never connected.
     pub started: u64,
+    /// When it was put in history, unix ms: tells calls apart, those that
+    /// never connected too. 0 for calls from before this existed.
+    #[serde(default)]
+    pub ended_ms: u64,
     pub duration_secs: u64,
     pub people: Vec<String>,
     /// Account that was in the call on this device.
@@ -133,6 +141,18 @@ pub struct Traffic {
     pub room_sid: Option<String>,
     pub sent_bytes: u64,
     pub received_bytes: u64,
+}
+
+impl HistoryItem {
+    /// What tells this call apart from the others in history; 0 if nothing
+    /// does (a call from before `ended_ms` that never connected).
+    pub fn key(&self) -> u64 {
+        if self.ended_ms > 0 {
+            self.ended_ms
+        } else {
+            self.started
+        }
+    }
 }
 
 impl From<cubie_core::Traffic> for Traffic {
@@ -572,11 +592,14 @@ impl Store {
     /// Who's in the calls of the rooms in the list. A room the server left
     /// out keeps what it said before, until that's too old to show; one not
     /// in the list isn't added.
-    pub fn set_live(&mut self, live: HashMap<String, Live>, now: u64) {
+    pub fn set_live(&mut self, live: HashMap<String, Live>, now: u64, ask: u64) {
         for room in &mut self.rooms {
-            if let Some(l) = live.get(&room.id) {
+            if let Some(l) = live.get(&room.id)
+                && room.live.as_ref().is_none_or(|old| old.ask < ask)
+            {
                 room.live = Some(Live {
                     checked: now,
+                    ask,
                     ..l.clone()
                 });
             }
@@ -815,6 +838,9 @@ impl Store {
                 room_name: ended.room.name.clone(),
                 one_time: ended.room.one_time,
                 started,
+                ended_ms: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis() as u64),
                 duration_secs: ended.duration.as_secs(),
                 people: ended.people.clone(),
                 traffic_principal: ended.traffic_principal.clone(),
@@ -1348,9 +1374,9 @@ mod tests {
             count: 1,
             names: Some(vec!["Anna".into()]),
             since: Some(10),
-            checked: 0,
+            ..Default::default()
         };
-        store.set_live([("r".to_owned(), anna.clone())].into(), 1000);
+        store.set_live([("r".to_owned(), anna.clone())].into(), 1000, 1);
         // Room access answers with the room alone.
         store.cache_room(SavedRoom {
             id: "r".into(),
@@ -1373,16 +1399,19 @@ mod tests {
         // what it said holds for a while.
         let listed = store.rooms.clone();
         store.refresh_rooms(listed);
-        store.set_live(Default::default(), 1030);
+        store.set_live(Default::default(), 1030, 2);
         assert!(store.rooms[0].live_now(1030).is_some());
         assert!(store.rooms[0].live_now(1000 + LIVE_HOLDS_SECS).is_none());
         // An empty call is over at once.
-        store.set_live([("r".to_owned(), Live::default())].into(), 1040);
+        store.set_live([("r".to_owned(), Live::default())].into(), 1040, 3);
         assert!(store.rooms[0].live_now(1040).is_none());
+        // An older answer for the room, arriving after, doesn't bring it back.
+        store.set_live([("r".to_owned(), anna.clone())].into(), 1041, 2);
+        assert!(store.rooms[0].live_now(1041).is_none());
         // A poll that comes back after the room left the list doesn't
         // bring it back.
         store.refresh_rooms(vec![]);
-        store.set_live([("r".to_owned(), anna)].into(), 1050);
+        store.set_live([("r".to_owned(), anna)].into(), 1050, 4);
         assert!(store.rooms.iter().all(|r| r.id != "r"));
     }
 }

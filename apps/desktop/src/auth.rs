@@ -580,8 +580,8 @@ impl Shell {
             return;
         }
         let expected = args.session.clone();
-        self.presence_asks.0 += 1;
-        let ask = self.presence_asks.0;
+        self.presence_asks += 1;
+        let ask = self.presence_asks;
         cx.spawn(async move |this, cx| {
             let live = request(
                 &args.server,
@@ -597,13 +597,11 @@ impl Shell {
                     return;
                 }
                 match live {
-                    Ok(_) if ask < s.presence_asks.1 => {}
                     Ok(live) => {
-                        s.presence_asks.1 = ask;
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_secs());
-                        s.store.set_live(live, now);
+                        s.store.set_live(live, now, ask);
                         cx.notify();
                     }
                     Err(e) => {

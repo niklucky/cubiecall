@@ -89,9 +89,9 @@ enum RoomTab {
 struct Selected {
     room: String,
     call: Option<usize>,
-    /// When that call began: a call ending in the room puts its own in
-    /// front, and this finds the one shown again.
-    started: Option<u64>,
+    /// That call's [`HistoryItem::key`]: a call ending in the room puts
+    /// its own in front, and this finds the one shown again.
+    key: Option<u64>,
 }
 
 pub struct Home {
@@ -333,7 +333,7 @@ impl Home {
                 Some(Selected {
                     room,
                     call: None,
-                    started: None,
+                    key: None,
                 }),
             ),
             (None, Some(item)) => {
@@ -343,7 +343,7 @@ impl Home {
                     Some(Selected {
                         room: item.room_id.clone(),
                         call: (!saved).then_some(0),
-                        started: (!saved).then_some(item.started),
+                        key: (!saved).then(|| item.key()),
                     }),
                 )
             }
@@ -352,7 +352,7 @@ impl Home {
                 store.rooms.first().map(|r| Selected {
                     room: r.id.clone(),
                     call: None,
-                    started: None,
+                    key: None,
                 }),
             ),
         };
@@ -416,17 +416,17 @@ impl Home {
                     this.room_tab = RoomTab::History;
                 }
                 if let Some(sel) = &mut this.selected
-                    && let (Some(_), Some(started)) = (sel.call, sel.started.filter(|t| *t > 0))
+                    && let (Some(_), Some(key)) = (sel.call, sel.key.filter(|k| *k > 0))
                 {
                     let at = shell
                         .read(cx)
                         .store
                         .calls_in(&sel.room)
-                        .position(|i| i.started == started);
+                        .position(|i| i.key() == key);
                     sel.call = at;
                     // Gone from history (the oldest go): back to its room.
                     if at.is_none() {
-                        sel.started = None;
+                        sel.key = None;
                         this.playback = None;
                     }
                 }
@@ -436,7 +436,7 @@ impl Home {
                     this.selected = Some(Selected {
                         room: room.id.clone(),
                         call: None,
-                        started: None,
+                        key: None,
                     });
                 }
                 this.watch_call(shell.read(cx).call(), cx);
@@ -529,15 +529,11 @@ impl Home {
 
     /// Show a room's page (`call: None`) or one of its calls.
     fn select(&mut self, room: String, call: Option<usize>, cx: &mut Context<Self>) {
-        let started = call.and_then(|n| {
+        let key = call.and_then(|n| {
             let shell = Shell::global(cx).read(cx);
-            shell.store.calls_in(&room).nth(n).map(|i| i.started)
+            shell.store.calls_in(&room).nth(n).map(HistoryItem::key)
         });
-        let selected = Selected {
-            room,
-            call,
-            started,
-        };
+        let selected = Selected { room, call, key };
         if self.selected.as_ref() != Some(&selected) {
             let other_room = self
                 .selected
