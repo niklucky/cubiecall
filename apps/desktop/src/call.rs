@@ -202,6 +202,8 @@ pub struct Ended {
     pub started: Option<SystemTime>,
     pub duration: Duration,
     pub people: Vec<String>,
+    pub traffic_principal: Option<String>,
+    pub traffic: Vec<store::Traffic>,
     pub events: Vec<CallEvent>,
     /// What you recorded in this call.
     pub recordings: Vec<RecordingFile>,
@@ -362,6 +364,7 @@ pub struct Call {
     pub room: RoomRef,
     pub web_url: String,
     engine: Engine,
+    traffic_principal: Option<String>,
     pub status: Status,
     pub me: Entity<Member>,
     pub others: Vec<Entity<Member>>,
@@ -484,6 +487,7 @@ impl Call {
 
     fn new(room: RoomRef, args: &Args, cx: &mut Context<Self>) -> Self {
         let (engine, events) = Engine::new().expect("start call engine");
+        engine.enable_call_traffic();
         let events_task = cx.spawn(async move |this, cx| {
             while let Ok(event) = events.recv().await {
                 if this
@@ -573,6 +577,7 @@ impl Call {
             room,
             web_url: args.web_origin().to_owned(),
             engine,
+            traffic_principal: None,
             status: Status::Joining,
             me,
             others: Vec::new(),
@@ -668,6 +673,7 @@ impl Call {
                 match result {
                     Ok(info) => {
                         call.web_url = args.web_origin().to_owned();
+                        call.traffic_principal = Some(principal_of(&info.identity).to_owned());
                         if let Some(name) = info
                             .room_name
                             .as_deref()
@@ -886,6 +892,26 @@ impl Call {
     /// How long you've been connected.
     pub fn elapsed(&self) -> Option<Duration> {
         self.connected_at.map(|(_, at)| at.elapsed())
+    }
+
+    pub fn data_used(&self, cx: &App) -> String {
+        Shell::global(cx)
+            .read(cx)
+            .store
+            .live_data_used(
+                &self.room.id,
+                self.traffic_principal.as_deref(),
+                &self.traffic(),
+            )
+            .unwrap_or_else(|| "—".to_owned())
+    }
+
+    fn traffic(&self) -> Vec<store::Traffic> {
+        self.engine
+            .call_traffic()
+            .into_iter()
+            .map(Into::into)
+            .collect()
     }
 
     /// When you connected, on the wall clock.
@@ -1709,6 +1735,7 @@ impl Call {
         if self.status == Status::Ended {
             // Quitting while the last words come: keep the call as it is.
             if !wait_for_words && let Some((duration, _)) = self.ending.take() {
+                self.flush_traffic_before_quit(cx);
                 self.ended(duration, cx);
             }
             return;
@@ -1728,10 +1755,15 @@ impl Call {
         let duration = self
             .connected_at
             .map_or(Duration::ZERO, |(_, mono)| mono.elapsed());
-        // Your Mac transcribes: what was being said is still on its way
-        // (TranscriptionStopped follows it). The windows close now.
-        if wait_for_words && self.words_to_come() {
+        // The windows close now. History may still need the last traffic
+        // sample or the words already on their way from transcription.
+        let flush = self.engine.traffic_flushed();
+        if wait_for_words && (self.words_to_come() || flush.is_some()) {
             let timeout = cx.spawn(async move |this, cx| {
+                if let Some(flush) = flush {
+                    flush.await;
+                    let _ = this.update(cx, |this, cx| this.words_are_in(cx));
+                }
                 cx.background_executor()
                     .timer(Duration::from_secs(10))
                     .await;
@@ -1739,10 +1771,23 @@ impl Call {
             });
             self.ending = Some((duration, timeout));
         } else {
+            if !wait_for_words {
+                self.flush_traffic_before_quit(cx);
+            }
             self.ended(duration, cx);
         }
         cx.notify();
         schedule_sync(&cx.entity(), cx);
+    }
+
+    fn flush_traffic_before_quit(&self, cx: &App) {
+        // The shutdown hook may still hold the app while it waits for the
+        // goodbye. Keep the final sample before emitting history on that path.
+        if let Some(flush) = self.engine.traffic_flushed() {
+            let _ = cx
+                .foreground_executor()
+                .block_with_timeout(Duration::from_millis(300), flush);
+        }
     }
 
     /// Your Mac's transcripts still have words on the way: yours now, or
@@ -1754,7 +1799,7 @@ impl Call {
     /// After leaving, a transcript's last words are in: keep the call once
     /// all of them are.
     fn words_are_in(&mut self, cx: &mut Context<Self>) {
-        if !self.words_to_come() {
+        if !self.words_to_come() && self.engine.traffic_flushed().is_none() {
             self.keep_ended(cx);
         }
     }
@@ -1771,6 +1816,8 @@ impl Call {
             started: self.connected_at.map(|(wall, _)| wall),
             duration,
             people: self.people.iter().cloned().collect(),
+            traffic_principal: self.traffic_principal.clone(),
+            traffic: self.connected_at.map_or_else(Vec::new, |_| self.traffic()),
             events: self.events.clone(),
             recordings: self.recordings.clone(),
             transcript: self.transcript.read(cx).saved(),

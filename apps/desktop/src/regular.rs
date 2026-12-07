@@ -1326,16 +1326,31 @@ impl Regular {
                             .child(transcript::view(&self.transcript, &entity).size_full()),
                     )
                 }
-                Tab::People => panel.child(
-                    div()
-                        .id("panel-body")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .px(px(14.0))
-                        .pb(px(16.0))
-                        .children(body),
-                ),
+                Tab::People => panel
+                    .child(
+                        div()
+                            .id("panel-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .px(px(14.0))
+                            .pb(px(16.0))
+                            .children(body),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .justify_between()
+                            .px(px(14.0))
+                            .py(px(8.0))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .text_size(px(12.0))
+                            .text_color(rgb(TEXT_DIM))
+                            .child("Your data usage")
+                            .child(c.data_used(cx)),
+                    ),
             })
     }
 }

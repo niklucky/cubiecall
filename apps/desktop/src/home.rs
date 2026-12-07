@@ -1124,6 +1124,10 @@ impl Home {
         };
         let saved = store.rooms.iter().find(|r| r.id == selected.room).cloned();
         let room_calls = calls(store, &selected.room);
+        let data_used = room_calls
+            .get(selected.call)
+            .and_then(|item| store.history_data_used(item))
+            .map(|data| div().flex_none().child(format!("Your data · {data}")));
         let item = room_calls.get(selected.call).copied().cloned();
         let older = selected.call + 1 < room_calls.len();
         let newer = selected.call > 0;
@@ -1315,6 +1319,7 @@ impl Home {
                     .child(avatar_stack(&people, 18.0, 5, BG))
                     .child(div().min_w_0().truncate().child(names))
                     .child(div().flex_1())
+                    .children(data_used)
                     .child(
                         div()
                             .h(px(26.0))
