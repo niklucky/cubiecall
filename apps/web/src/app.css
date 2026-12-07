@@ -21,9 +21,9 @@ a.brand:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; b
 .in::placeholder { color: var(--faint); }
 .in + .in { margin-top: 10px; }
 .in:focus-visible, .code input:focus-visible + b { border-color: var(--accent); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent); }
-.btn { display: block; width: 100%; min-height: 54px; margin-top: 10px; padding: 0 16px; border: 0; border-radius: 16px; background: var(--accent); color: var(--on-accent); font-size: 17px; font-weight: 620; cursor: pointer; }
+.btn { display: block; width: 100%; min-height: 54px; margin-top: 10px; padding: 0 16px; border: 0; border-radius: 16px; background: var(--accent-fill); color: var(--on-accent); font-size: 17px; font-weight: 620; cursor: pointer; }
 .notice .sub + .btn, .notice .sub + .foot { margin-top: 24px; }
-.btn:hover:not(:disabled) { filter: brightness(1.07); }
+.btn:hover:not(:disabled) { filter: brightness(0.92); }
 .btn:disabled { opacity: 0.42; cursor: default; }
 .btn.quiet { background: var(--raised); }
 .btn:focus-visible, .lk:focus-visible, .tg:focus-visible span, .sm:focus-visible, .chip:focus-visible, .rowlink:focus-visible, .seg button:focus-visible, .top .brand:focus-visible, .toplinks a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
@@ -122,7 +122,7 @@ video.face { width: 104px; height: 104px; object-fit: cover; background: var(--r
 .foot.last { margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--line); }
 .rowlink { padding: 0; border: 0; background: none; cursor: pointer; }
 .sm { flex: none; height: 36px; padding: 0 15px; border: 0; border-radius: 999px; background: var(--raised); font-size: 13.5px; font-weight: 620; white-space: nowrap; cursor: pointer; }
-.sm.pri { background: var(--accent); color: var(--on-accent); }
+.sm.pri { background: var(--accent-fill); color: var(--on-accent); }
 .sm:disabled { opacity: 0.45; cursor: default; }
 .linkbox { width: 100%; margin-top: 14px; padding: 13px 14px; border-radius: var(--r); border: 1.5px dashed var(--line2); font-size: 14px; color: var(--dim); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; user-select: all; }
 .inline { display: flex; align-items: center; gap: 8px; }

@@ -31,19 +31,44 @@
           location.replace('/' + page[1] + (missing ? '/index.html' : rest.replace(/\/?$/, '/index.html') + location.hash));
           return;
         }
-        var app = false;
-        try {
-          var kept = (history.state && (history.state.cubie || history.state.quipcall)) || {};
-          app = location.pathname !== '/'
-            || /[?&](room|desktop|manage)=/.test(location.search)
-            || /[#&](magic|accountInvite|roomInvite)=/.test(location.hash)
-            || !!(kept.magic || kept.accountInvite || kept.roomInvite)
-            // "/#features" is the site's, whoever asks.
-            || (location.hash.length < 2 && localStorage.getItem('cubie.signedin') === '1');
-        } catch (e) { /* No storage or history: the public page. */ }
-        document.documentElement.setAttribute('data-mode', app ? 'app' : 'site');
-        if (app) document.title = 'Cubie';
+        var KEY = 'cubie.signedin';
+        function mode() {
+          var app = false;
+          try {
+            var kept = (history.state && (history.state.cubie || history.state.quipcall)) || {};
+            app = location.pathname !== '/'
+              || /[?&](room|desktop|manage)=/.test(location.search)
+              || /[#&](magic|accountInvite|roomInvite)=/.test(location.hash)
+              || !!(kept.magic || kept.accountInvite || kept.roomInvite)
+              // "/#features" is the site's, whoever asks.
+              || (location.hash.length < 2 && localStorage.getItem(KEY) === '1');
+          } catch (e) { /* No storage or history: the public page. */ }
+          return app ? 'app' : 'site';
+        }
+        var now = mode();
+        document.documentElement.setAttribute('data-mode', now);
+        if (now === 'app') document.title = 'Cubie';
         else document.write('<link rel="stylesheet" href="/home.css" />');
+        // An invitation pasted over this page changes only the fragment, and
+        // a page brought back by the Back button may be the wrong one by
+        // now: neither loads anything, so load the address again.
+        function again() { if (mode() !== now) location.reload(); }
+        addEventListener('hashchange', again);
+        addEventListener('pageshow', function (event) { if (event.persisted) again(); });
+        // A browser that signed in before this page existed has a session
+        // and no mark of it. Ask once; signing in and out keep the mark after.
+        try {
+          if (now === 'site' && location.hash.length < 2 && localStorage.getItem(KEY) === null) {
+            fetch('/api/auth/me', { headers: { 'X-Cubie': '1' } })
+              .then(function (answer) { return answer.ok ? answer.json() : answer.status === 401 ? {} : null; })
+              .then(function (me) {
+                if (!me) return;
+                localStorage.setItem(KEY, me.kind === 'user' ? '1' : '0');
+                again();
+              })
+              .catch(function () { /* Offline, or no storage: ask next time. */ });
+          }
+        } catch (e) { /* No storage: nothing to remember. */ }
       })();
     </script>
     <noscript><link rel="stylesheet" href="/home.css" /></noscript>

@@ -15,7 +15,7 @@
   --bg: #f7f6f3; --field: #fff; --raised: #eceae5; --line: #e2dfd8; --line2: #c9c5bc;
   --text: #17181c; --dim: #585c66; --faint: #6b6f79;
   /* One accent, the app's blue; green only ever means "live". */
-  --accent: #2f6feb; --link: #2259c9; --on-accent: #fff;
+  --accent: #2f6feb; --accent-fill: #2a66e0; --link: #2259c9; --on-accent: #fff;
   --good: #1a7f47; --bad: #b3261e; --badbg: rgb(229 72 77 / 10%); --live: #1f9d57;
   /* Quby's pastels: the only decoration. */
   --q-blue: #cbdcff; --q-lilac: #e2e3f4; --q-pink: #ffe7f5; --q-peach: #ffe0cf; --q-ivory: #ffffe9;
@@ -58,8 +58,9 @@ html, body { margin: 0; }
 /* Buttons: one shape, three weights. */
 .b { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 44px; padding: 0 18px; border: 0; border-radius: 12px; font: inherit; font-size: 15.5px; font-weight: 620; white-space: nowrap; cursor: pointer; background: var(--raised); color: var(--text) !important; text-decoration: none !important; transition: filter 0.15s, background 0.15s; }
 .b:hover { filter: brightness(0.96); }
-.b.pri { background: var(--accent); color: var(--on-accent) !important; }
-.b.pri:hover { filter: brightness(1.08); }
+/* White on --accent-fill is 5.1:1 in both themes; hover darkens it, so it never drops under 4.5. */
+.b.pri { background: var(--accent-fill); color: var(--on-accent) !important; }
+.b.pri:hover { filter: brightness(0.92); }
 .b.line { background: none; box-shadow: inset 0 0 0 1.5px var(--line2); }
 .b.lg { height: 54px; padding: 0 24px; border-radius: 16px; font-size: 17px; }
 .b.sm { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; }

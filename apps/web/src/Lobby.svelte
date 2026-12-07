@@ -12,7 +12,7 @@
   import { api, ApiError, type Principal, type CallRoom } from './api';
   import { takePending } from './pending';
   import { problem } from './ui';
-  import { rememberSignedIn, showSite } from './site';
+  import { keep, rememberSignedIn, showSite } from './site';
 
   // Everything before and after a call: which screen this address, this
   // browser's sign-in and the call that just ended add up to.
@@ -98,7 +98,7 @@
     let principal = me ?? await api<Principal>('/auth/guest', { name: wanted });
     if (!current()) return principal;
     if (principal.name !== wanted) principal = await api<Principal>('/auth/me', { name: wanted }, 'PATCH');
-    if (current()) { me = principal; localStorage.setItem('cubie.name', principal.name); }
+    if (current()) { me = principal; keep('cubie.name', principal.name); }
     return principal;
   }
   // Signing in at /signin ends at "/", where the next visit finds Home.

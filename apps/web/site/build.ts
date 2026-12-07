@@ -43,7 +43,17 @@ export function frontMatter(source: string): { meta: Record<string, string>; bod
   return { meta, body: match[2] };
 }
 
-/** Markdown to HTML. Headings get ids to link to; `shift` moves them down
+/** Where a link or picture may point: this site, the web, or an email
+ *  address. Anything else (`javascript:`, `data:`…) stops the build: these
+ *  pages are served from the origin the signed-in app runs on. */
+export function destination(href: string): string {
+  const bare = href.replace(/[\u0000-\u0020]/g, '');
+  if (/^[a-z][a-z0-9+.-]*:/i.test(bare) && !/^(https?|mailto):/i.test(bare)) throw new Error(`A page links to "${href}": only http, https and mailto addresses may be linked.`);
+  return bare;
+}
+
+/** Markdown to HTML. Raw HTML in a page is shown as text, never run.
+ *  Headings get ids to link to; `shift` moves them down
  *  (a release's `## item` sits under the release's own `<h2>`). */
 export function markdown(text: string, { shift = 0, prefix = '', images = '' } = {}): string {
   const seen = new Map<string, number>();
@@ -64,9 +74,13 @@ export function markdown(text: string, { shift = 0, prefix = '', images = '' } =
       // A release links its screenshots beside its file: on the page they
       // are under `images`, whatever address the page was asked for by.
       image({ href, text: alt }) {
-        const src = /^[a-z]+:|^\//.test(href) ? href : images + href;
+        const src = /^[a-z]+:|^\//.test(destination(href)) ? destination(href) : images + destination(href);
         return `<img src="${escape(src)}" alt="${escape(alt)}" loading="lazy" />`;
       },
+      link({ href, title, tokens }) {
+        return `<a href="${escape(destination(href))}"${title ? ` title="${escape(title)}"` : ''}>${this.parser.parseInline(tokens)}</a>`;
+      },
+      html({ text: raw }) { return escape(raw); },
     },
   });
   return marked.parse(text, { async: false });
@@ -246,9 +260,13 @@ export function sitePages(): Plugin {
             response.end(readFileSync(file));
             return;
           }
-          const page = /^\/(docs|releases)\/(?:([a-z0-9-]+)\/)?$/.exec(path);
+          // The same addresses the built site answers ("/docs/install/" and
+          // "/docs/install/index.html"); a page that isn't there leads to
+          // the first one rather than to the app.
+          const page = /^\/(docs|releases)\/(?:([a-z0-9-]+)\/)?(?:index\.html)?$/.exec(path);
           const found = page && pages().get(`${page[1]}/${page[2] ? `${page[2]}/` : ''}index.html`);
           if (found) return html(found);
+          if (page) { response.statusCode = 302; response.setHeader('Location', `/${page[1]}/`); response.end(); return; }
           next();
         })().catch(next);
       });
