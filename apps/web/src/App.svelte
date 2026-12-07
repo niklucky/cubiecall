@@ -1,6 +1,7 @@
 <script lang="ts">
   import Lobby from './Lobby.svelte';
   import type { JoinOptions } from './media';
+  import { videoTrack } from './video';
   import {
     DisconnectReason,
     Room,
@@ -8,7 +9,6 @@
     Track,
     type RemoteTrack,
     type VideoCodec,
-    type VideoTrack,
   } from 'livekit-client';
   import {
     PRESETS,
@@ -129,8 +129,11 @@
         refresh();
       })
         .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
-          track.detach().forEach((el) => el.remove());
-          refresh();
+          // Svelte owns the video elements; only audio is inserted by hand.
+          if (track.kind === Track.Kind.Audio) track.detach().forEach((el) => el.remove());
+          // LiveKit emits this before clearing publication.track. Reading it
+          // now would put the stopped track (and its last frame) back on screen.
+          queueMicrotask(() => { if (room === r) refresh(); });
         })
         .on(RoomEvent.Disconnected, (reason) => {
           if (room === r) {
@@ -342,13 +345,6 @@
     refresh();
   }
 
-  function attach(track: VideoTrack) {
-    return (el: HTMLVideoElement) => {
-      track.attach(el);
-      return () => track.detach(el);
-    };
-  }
-
   // Screen shares go fullscreen on a double-click or the ⤢ button; Esc leaves.
   // iPhone Safari can only do that for the video element itself.
   function fullscreen(tile: HTMLElement) {
@@ -405,7 +401,7 @@
         >
           {#if tile.track}
             <video
-              {@attach attach(tile.track)}
+              use:videoTrack={tile.track}
               autoplay
               playsinline
               muted
