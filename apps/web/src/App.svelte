@@ -78,6 +78,8 @@
   let narrow = $state(false);
   let panelEl = $state<HTMLElement | undefined>();
   let shareBtn = $state<HTMLButtonElement | undefined>();
+  // The tile in fullscreen stays drawn whatever the layout does meanwhile.
+  let fullscreenTile = $state('');
   let peopleBtn = $state<HTMLButtonElement | undefined>();
   let stageW = $state(0);
   let stageH = $state(0);
@@ -106,16 +108,7 @@
 
   const refresh = () => {
     if (!room) return;
-    // A face tile is replaced when its camera turns on or off: its button
-    // takes the focus back if it had it.
-    const focused = document.activeElement?.matches('.pick') ? document.activeElement.closest('[data-pin]')?.getAttribute('data-pin') : null;
     tiles = collectTiles(room);
-    if (focused) {
-      void tick().then(() => {
-        if (document.activeElement && document.activeElement !== document.body) return;
-        document.querySelector<HTMLElement>(`[data-pin="${CSS.escape(focused)}"] .pick`)?.focus();
-      });
-    }
     followSpeaker();
     // A share that starts takes the stage back from a pinned tile.
     const screens = tiles.filter((t) => t.isScreen).map((t) => t.id);
@@ -353,7 +346,8 @@
 
   async function pokeSomeone(person: Person) {
     const call = room;
-    if (!call) return;
+    // One at a time: the button stays, but says it's busy until the answer goes.
+    if (!call || poked[person.id]) return;
     const first = person.name.split(' ')[0];
     clearTimeout(pokedTimers.get(person.id));
     poked[person.id] = 'Poking…';
@@ -492,8 +486,14 @@
   });
 
   function togglePanel(which: 'people' | 'transcript', from?: EventTarget | null) {
-    if (panel === which) panel = '';
+    if (panel === which) closePanel();
     else openPanel(which, from);
+  }
+  /** Closed from inside it (×, Escape), the focus goes back to what opened it. */
+  function closePanel() {
+    const inside = !!panelEl?.contains(document.activeElement);
+    panel = '';
+    if (inside) void tick().then(() => (panelOpener?.isConnected ? panelOpener : peopleBtn)?.focus());
   }
   // What opened the panel: the button clicked (Safari doesn't focus buttons
   // on a click), taken before the stage turns inert under the sheet.
@@ -517,7 +517,7 @@
   function keydown(e: KeyboardEvent) {
     if (e.key !== 'Escape' || document.fullscreenElement) return;
     if (shareMenu) closeShareMenu();
-    else if (panel) panel = '';
+    else if (panel) closePanel();
   }
   // A click anywhere else closes the share menu.
   function closeMenus(e: MouseEvent) {
@@ -550,6 +550,14 @@
   const focusFirst = (node: HTMLElement) => { node.querySelector('button')?.focus(); };
 
   $effect(() => {
+    const changed = () => {
+      fullscreenTile = (document.fullscreenElement as HTMLElement | null)?.dataset.id ?? '';
+    };
+    document.addEventListener('fullscreenchange', changed);
+    return () => document.removeEventListener('fullscreenchange', changed);
+  });
+
+  $effect(() => {
     const query = matchMedia('(max-width: 720px)');
     narrow = query.matches;
     const changed = () => (narrow = query.matches);
@@ -561,9 +569,27 @@
   $effect(() => {
     if (!sheetOpen || !panelEl) return;
     const opener = panelOpener;
-    panelEl.querySelector<HTMLElement>('[role=tab][aria-selected=true]')?.focus();
+    panelEl.querySelector<HTMLElement>('.tab[aria-pressed=true]')?.focus();
     // The opener may be gone by then (the Live pill when the transcript stops).
     return () => (opener?.isConnected ? opener : peopleBtn)?.focus();
+  });
+
+  // A tile's button loses the focus when the tile is replaced (a camera
+  // turning on or off) or hidden (moved past "+N"). It goes back to the same
+  // person's button, or else to "+N" or People.
+  let focusedPin: string | null = null;
+  $effect.pre(() => {
+    void layout;
+    const at = document.activeElement;
+    focusedPin = at?.matches('.stage .pick') ? at.closest('[data-pin]')?.getAttribute('data-pin') ?? null : null;
+  });
+  $effect(() => {
+    void layout;
+    const key = focusedPin;
+    focusedPin = null;
+    if (!key || (document.activeElement && document.activeElement !== document.body && !document.activeElement.closest('[hidden]'))) return;
+    const own = document.querySelector<HTMLElement>(`.stage [data-pin="${CSS.escape(key)}"]:not([hidden]) .pick`);
+    (own ?? document.querySelector<HTMLElement>('.stage .more') ?? peopleBtn)?.focus();
   });
 
   const px = (box: { x: number; y: number; w: number; h: number }) =>
@@ -622,11 +648,12 @@
             class:speaking={tile.speaking && !tile.away && !tile.isScreen}
             class:away={tile.away}
             class:small={!!box && box.w < 200}
-            hidden={!box}
+            hidden={!box && fullscreenTile !== tile.id}
             style={box ? px(box) : undefined}
             role="figure"
             aria-label={tile.isScreen ? `${tile.name}'s screen` : tile.name}
             data-pin={pinKey(tile)}
+            data-id={tile.id}
             ondblclick={tile.isScreen ? (e) => fullscreen(e.currentTarget) : undefined}
           >
             {#if tile.track}
@@ -648,13 +675,17 @@
               <span class="who">{tile.isLocal ? (tile.isScreen ? 'Your screen' : 'You') : tile.isScreen ? `${firstName(tile.name)}'s screen` : tile.name}</span>
               {#if tile.away}<span class="dim">away</span>{/if}
             </span>
-            {#if layout.mode === 'focus' && box && (layout.main !== tile.id || pinned === pinKey(tile))}
+            {#if layout.mode === 'focus' && box}
               {@const what = tile.isScreen ? `${tile.name}'s screen` : tile.name}
               {@const big = layout.main === tile.id}
-              <!-- One button that changes with its tile, so the focus stays on it. -->
-              <button class="pick" class:unpin={big} class:icon-btn={big} title={big ? 'Stop showing it big' : undefined}
-                aria-label={big ? `Stop showing ${what} big` : `Show ${what} big`}
-                onclick={() => pin(tile)}>{#if big}<Icon name="x" size={15} />{/if}</button>
+              {@const held = pinned === pinKey(tile)}
+              <!-- One button that changes with its tile, so the focus stays on it
+                   when the tile goes big or small, pinned or by itself. -->
+              <button class="pick" class:corner={big} class:icon-btn={big} class:held
+                title={big ? (held ? 'Stop keeping it big' : 'Keep it big') : undefined}
+                aria-label={big ? (held ? `Stop keeping ${what} big` : `Keep ${what} big`) : `Show ${what} big`}
+                aria-pressed={big ? held : undefined}
+                onclick={() => (big && !held ? (pinned = pinKey(tile)) : pin(tile))}>{#if big}<Icon name={held ? 'x' : 'pin'} size={15} />{/if}</button>
             {/if}
             {#if tile.isScreen && !tile.isLocal}
               <button class="expand icon-btn" title="Fullscreen" aria-label="Fullscreen"
@@ -690,18 +721,18 @@
       {/if}
 
       {#if panel}
-        <button class="scrim" aria-label="Close" tabindex="-1" onclick={() => (panel = '')}></button>
+        <button class="scrim" aria-label="Close" tabindex="-1" onclick={closePanel}></button>
         <aside class="panel" bind:this={panelEl} role={narrow ? 'dialog' : 'complementary'}
           aria-label={panel === 'people' ? 'People' : 'Transcript'}>
-          <div class="tabs" role="tablist">
-            <button role="tab" aria-selected={panel === 'people'} onclick={() => openPanel('people')}>
+          <div class="tabs">
+            <button class="tab" aria-pressed={panel === 'people'} onclick={() => openPanel('people')}>
               People <span class="n">{inCall.length}</span>
             </button>
             {#if hasTranscript}
-              <button role="tab" aria-selected={panel === 'transcript'} onclick={() => openPanel('transcript')}>Transcript</button>
+              <button class="tab" aria-pressed={panel === 'transcript'} onclick={() => openPanel('transcript')}>Transcript</button>
             {/if}
             <span class="sp"></span>
-            <button class="icon-btn" aria-label="Close" onclick={() => (panel = '')}><Icon name="x" size={16} /></button>
+            <button class="icon-btn" aria-label="Close" onclick={closePanel}><Icon name="x" size={16} /></button>
           </div>
           {#if panel === 'people'}
             <div class="scroll">
@@ -716,10 +747,15 @@
                 <div class="person">
                   <span class="glyph"><Icon name="share" size={16} /></span>
                   <span class="name">{screen.isLocal ? 'Your screen' : `${screen.name}'s screen`}</span>
-                  <!-- One toggle, so the focus stays in the row once it's on the stage. -->
-                  <button class="small-btn" aria-pressed={layout.main === screen.id}
-                    aria-label="Show {screen.isLocal ? 'your screen' : `${screen.name}'s screen`} big"
-                    onclick={() => { void pin(screen, false); if (sheetOpen) panel = ''; }}>{layout.main === screen.id ? 'Shown' : 'Show'}</button>
+                  {#if layout.main === screen.id && pinned !== pinKey(screen)}<span class="status">On the stage</span>{/if}
+                  <!-- One toggle for the pin, so the focus stays in the row. -->
+                  <button class="small-btn" aria-pressed={pinned === pinKey(screen)}
+                    aria-label="Pin {screen.isLocal ? 'your screen' : `${screen.name}'s screen`} big"
+                    onclick={() => {
+                      const pinning = pinned !== pinKey(screen);
+                      void pin(screen, false);
+                      if (pinning && sheetOpen) closePanel();
+                    }}>{pinned === pinKey(screen) ? 'Pinned' : 'Pin'}</button>
                 </div>
               {/each}
               {#if absent.length > 0}
@@ -729,11 +765,10 @@
                   <div class="person">
                     <Face name={person.name} size={28} />
                     <span class="name">{person.name}{person.away ? ' · away' : ''}</span>
-                    {#if poked[person.id]}
-                      <span class="status" aria-live="polite">{poked[person.id]}</span>
-                    {:else}
-                      <button class="small-btn" onclick={() => pokeSomeone(person)}>Poke</button>
-                    {/if}
+                    <span class="status" aria-live="polite">{poked[person.id] ?? ''}</span>
+                    <!-- Stays while the poke is on its way, so the focus does too. -->
+                    <button class="small-btn" aria-disabled={!!poked[person.id]}
+                      onclick={() => pokeSomeone(person)}>Poke</button>
                   </div>
                 {/each}
               {/if}
@@ -834,8 +869,9 @@
   main { height: 100%; display: flex; flex-direction: column; }
   .call {
     --stage: #0e0f12; --raised: #1d1f25; --raised2: #2a2d35; --hover: rgb(255 255 255 / 7%);
-    --line: rgb(255 255 255 / 8%); --text: #f2f3f5; --dim: #9ba1ac; --faint: #676d78;
-    --accent: #4f8cff; --live: #3fd07a; --danger: #e5484d; --rec: #ff453a;
+    --line: rgb(255 255 255 / 8%); --text: #f2f3f5; --dim: #9ba1ac; --faint: #8a909c;
+    /* Fills under white text are darker than the accent, for 4.5:1. */
+    --accent: #4f8cff; --accent-fill: #2a66e0; --live: #3fd07a; --danger: #cc3339; --rec: #ff453a;
     color-scheme: dark; background: var(--stage); color: var(--text); font-size: 14px;
     padding: 0 0 env(safe-area-inset-bottom);
   }
@@ -859,7 +895,7 @@
   .invite { flex: none; margin-left: auto; }
   .ghost { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border-radius: 10px; background: var(--raised); font-weight: 600; font-size: 13px; white-space: nowrap; }
   .ghost:hover { background: var(--raised2); }
-  .primary { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 16px; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+  .primary { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 16px; border-radius: 10px; background: var(--accent-fill); color: #fff; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
   .primary:hover { filter: brightness(1.08); }
   .icon-btn { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--dim); }
   .icon-btn:hover { background: var(--hover); color: var(--text); }
@@ -891,7 +927,11 @@
   .tile:fullscreen { border-radius: 0; background: #000; }
   .tile:fullscreen video { object-fit: contain; }
   .pick { position: absolute; inset: 0; z-index: 1; border-radius: inherit; cursor: pointer; }
-  .pick.unpin { inset: 8px auto auto 8px; z-index: 2; background: rgb(10 11 14 / 70%); color: #fff; }
+  .pick.corner { inset: 8px auto auto 8px; z-index: 2; background: rgb(10 11 14 / 70%); color: #fff; }
+  /* Keeping the big tile big is offered on hover and focus only. */
+  .pick.corner:not(.held) { opacity: 0; transition: opacity 0.15s; }
+  .tile:hover .pick.corner, .pick.corner:focus-visible { opacity: 1; }
+  @media (hover: none) { .pick.corner { opacity: 1; } }
   .pick:focus-visible { outline-offset: -3px; }
   .expand { z-index: 2; }
   .more { display: grid; place-items: center; font-size: 20px; font-weight: 650; color: var(--dim); background: var(--raised); }
@@ -908,9 +948,9 @@
   .panel { flex: none; width: 320px; display: flex; flex-direction: column; min-height: 0; margin: 0 12px 0 0; border-radius: 14px; background: var(--raised); }
   .scrim { display: none; }
   .tabs { flex: none; display: flex; align-items: center; gap: 4px; height: 48px; padding: 0 8px 0 10px; border-bottom: 1px solid var(--line); }
-  .tabs [role='tab'] { height: 32px; padding: 0 10px; border-radius: 8px; color: var(--dim); font-weight: 600; font-size: 13px; }
-  .tabs [role='tab']:hover { color: var(--text); }
-  .tabs [role='tab'][aria-selected='true'] { background: var(--hover); color: var(--text); }
+  .tabs .tab { height: 32px; padding: 0 10px; border-radius: 8px; color: var(--dim); font-weight: 600; font-size: 13px; }
+  .tabs .tab:hover { color: var(--text); }
+  .tabs .tab[aria-pressed='true'] { background: var(--hover); color: var(--text); }
   .n { color: var(--faint); font-weight: 500; margin-left: 2px; }
   .sp { flex: 1; }
   .scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 14px 12px; }
@@ -925,6 +965,7 @@
   .hint { margin: 0 0 4px; color: var(--faint); font-size: 12.5px; line-height: 1.4; }
   .small-btn { flex: none; height: 28px; padding: 0 12px; border-radius: 999px; background: var(--raised2); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
   .small-btn[aria-pressed='true'] { background: none; color: var(--dim); }
+  .small-btn[aria-disabled='true'] { opacity: 0.45; cursor: default; }
   .small-btn:hover { background: #363a44; }
   .panel-foot { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 14px; border-top: 1px solid var(--line); font-size: 13px; }
   .copylink { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 10px; background: var(--stage); color: var(--dim); text-align: left; }
@@ -950,7 +991,7 @@
   .tb:hover { background: #363a44; }
   .tb.off { background: var(--text); color: #c22a2f; }
   .tb.off:hover { background: #fff; }
-  .tb.acc { background: var(--accent); color: #fff; }
+  .tb.acc { background: var(--accent-fill); color: #fff; }
   .tb.sel { background: var(--text); color: var(--stage); }
   .leave { display: inline-flex; align-items: center; gap: 8px; height: 54px; padding: 0 22px 0 18px; border-radius: 999px; background: var(--danger); color: #fff; font-weight: 650; }
   .leave:hover { filter: brightness(1.1); }
@@ -958,7 +999,7 @@
   .popup { position: absolute; bottom: calc(100% + 14px); left: 50%; transform: translateX(-50%); z-index: 4; width: 250px; padding: 6px; border-radius: 14px; background: var(--raised2); box-shadow: 0 16px 40px rgb(0 0 0 / 50%), inset 0 0 0 0.5px rgb(255 255 255 / 12%); font-size: 13px; }
   .popup-h { padding: 6px 8px 4px; font-size: 11.5px; font-weight: 600; color: var(--dim); }
   .popup button { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 10px 0 6px; border-radius: 8px; text-align: left; }
-  .popup button:hover { background: var(--accent); color: #fff; }
+  .popup button:hover { background: var(--accent-fill); color: #fff; }
   .popup button:hover .dim { color: rgb(255 255 255 / 80%); }
   .popup .ck { width: 16px; display: grid; place-items: center; }
   .popup .dim { color: var(--dim); font-variant-numeric: tabular-nums; }
