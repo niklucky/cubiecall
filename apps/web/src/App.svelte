@@ -112,6 +112,8 @@
     const screens = tiles.filter((t) => t.isScreen).map((t) => t.id);
     if (screens.some((id) => !screenIds.includes(id))) pinned = '';
     screenIds = screens;
+    // A pin goes with its tile: someone who leaves and comes back isn't pinned again.
+    if (pinned && !tiles.some((t) => pinKey(t) === pinned)) pinned = '';
     absent = notHere(
       people,
       [...room.remoteParticipants.values()].map((p) => ({ identity: p.identity, away: !!p.attributes[AWAY_ATTRIBUTE] })),
@@ -134,7 +136,9 @@
     if (!r) return;
     const top = r.activeSpeakers.find((p) => p !== r.localParticipant && !p.attributes[AWAY_ATTRIBUTE]);
     if (!top || top.identity === lastSpeaker) return;
-    const wait = speakerAt + SPEAKER_HOLD_MS - Date.now();
+    // The hold is for someone still here and in this call.
+    const held = r.remoteParticipants.get(lastSpeaker);
+    const wait = held && !held.attributes[AWAY_ATTRIBUTE] ? speakerAt + SPEAKER_HOLD_MS - Date.now() : 0;
     clearTimeout(speakerTimer);
     if (wait > 0) {
       speakerTimer = setTimeout(followSpeaker, wait);
@@ -480,7 +484,11 @@
     if (panel === which) panel = '';
     else openPanel(which);
   }
+  // What opened the panel, read on the click: the stage turns inert under the
+  // sheet before any effect could ask.
+  let panelOpener: HTMLElement | null = null;
   function openPanel(which: 'people' | 'transcript') {
+    if (!panel) panelOpener = document.activeElement as HTMLElement | null;
     panel = which;
     // Who can be poked may have changed since it was last asked.
     if (which === 'people') void loadPeople();
@@ -514,7 +522,7 @@
     const items = [...(e.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('button')];
     const at = items.indexOf(document.activeElement as HTMLButtonElement);
     const to = e.key === 'ArrowDown' ? (at + 1) % items.length
-      : e.key === 'ArrowUp' ? (at - 1 + items.length) % items.length
+      : e.key === 'ArrowUp' ? (at <= 0 ? items.length - 1 : at - 1)
       : e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : -1;
     if (to >= 0) {
       e.preventDefault();
@@ -523,7 +531,9 @@
       e.stopPropagation();
       closeShareMenu();
     } else if (e.key === 'Tab') {
-      shareMenu = false;
+      // The menu goes before the browser would move on from inside it.
+      e.preventDefault();
+      closeShareMenu();
     }
   }
   const focusFirst = (node: HTMLElement) => { node.querySelector('button')?.focus(); };
@@ -539,7 +549,7 @@
   const sheetOpen = $derived(narrow && !!panel);
   $effect(() => {
     if (!sheetOpen || !panelEl) return;
-    const opener = document.activeElement as HTMLElement | null;
+    const opener = panelOpener;
     panelEl.querySelector<HTMLElement>('[role=tab][aria-selected=true]')?.focus();
     // The opener may be gone by then (the Live pill when the transcript stops).
     return () => (opener?.isConnected ? opener : peopleBtn)?.focus();
