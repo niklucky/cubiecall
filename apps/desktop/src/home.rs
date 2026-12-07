@@ -424,10 +424,18 @@ impl Home {
                         .calls_in(&sel.room)
                         .position(|i| i.key() == key);
                     sel.call = at;
-                    // Gone from history (the oldest go): back to its room.
+                    // Gone from history (the oldest go): back to its room,
+                    // or, for a room only its calls kept (a quick call)
+                    // with none left, to the first room.
                     if at.is_none() {
                         sel.key = None;
                         this.playback = None;
+                        let store = &shell.read(cx).store;
+                        if !store.rooms.iter().any(|r| r.id == sel.room)
+                            && store.calls_in(&sel.room).next().is_none()
+                        {
+                            this.selected = None;
+                        }
                     }
                 }
                 if this.selected.is_none()
