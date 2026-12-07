@@ -1251,6 +1251,38 @@ async fn desktop_polling_does_not_starve_shared_ip_signin_or_approval() {
         let (status, result, _) = t
             .req("POST", "/api/auth/desktop/poll", "", challenges[1].clone())
             .await;
+        // Polling from this address uses up its own allowance (as if
+        // 1,800 polls had come this minute): the browser and approvals
+        // from it still get through.
+        sqlx::query("INSERT INTO rate_limits(key,window,count,expires) VALUES (?,?,1800,?) ON CONFLICT(key) DO UPDATE SET window=excluded.window,count=excluded.count,expires=excluded.expires")
+            .bind(format!("desktop-poll-ip:{}", auth::client_ip(&HeaderMap::new())))
+            .bind(minute)
+            .bind(auth::now() + 60)
+            .execute(&t.state.db)
+            .await
+            .unwrap();
+        let polls_spent = t
+            .req("POST", "/api/auth/desktop/poll", "", challenges[2].clone())
+            .await
+            .0;
+        let browser_after = t
+            .req(
+                "POST",
+                "/api/auth/request",
+                "",
+                json!({"email":"admin@example.com"}),
+            )
+            .await
+            .0;
+        let approved_after = t
+            .req(
+                "POST",
+                "/api/auth/desktop/approve",
+                &owner,
+                json!({"id":challenges[3]["id"],"code":challenges[3]["code"]}),
+            )
+            .await
+            .0;
         if auth::now() / 60 != minute {
             continue;
         }
@@ -1263,6 +1295,9 @@ async fn desktop_polling_does_not_starve_shared_ip_signin_or_approval() {
         assert_eq!(approved, StatusCode::OK);
         assert_eq!(status, StatusCode::OK);
         assert!(result["token"].is_string());
+        assert_eq!(polls_spent, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(browser_after, StatusCode::OK);
+        assert_eq!(approved_after, StatusCode::OK);
         assert_eq!(
             t.req("POST", "/api/auth/logout", &owner, json!({})).await.0,
             StatusCode::OK
