@@ -58,3 +58,9 @@ test('a second share is never behind "+N"; a pinned tile takes the stage', () =>
   const face = arrange([tile('me', { isLocal: true }), { ...tile('cam-sid'), identity: 'a' }, tile('b')], '', 1200, 600, 0, 'face:a');
   assert.equal(face.main, 'cam-sid');
 });
+
+test('alone, the invitation is only under the tile when there is room for it', () => {
+  const me = [tile('me', { isLocal: true })];
+  assert.equal(arrange(me, '', 800, 600, 132).invite, true);
+  assert.equal(arrange(me, '', 800, 151, 132).invite, false);
+});

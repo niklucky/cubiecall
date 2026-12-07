@@ -106,14 +106,23 @@
 
   const refresh = () => {
     if (!room) return;
+    // A face tile is replaced when its camera turns on or off: its button
+    // takes the focus back if it had it.
+    const focused = document.activeElement?.matches('.pick') ? document.activeElement.closest('[data-pin]')?.getAttribute('data-pin') : null;
     tiles = collectTiles(room);
+    if (focused) {
+      void tick().then(() => {
+        if (document.activeElement && document.activeElement !== document.body) return;
+        document.querySelector<HTMLElement>(`[data-pin="${CSS.escape(focused)}"] .pick`)?.focus();
+      });
+    }
     followSpeaker();
     // A share that starts takes the stage back from a pinned tile.
     const screens = tiles.filter((t) => t.isScreen).map((t) => t.id);
     if (screens.some((id) => !screenIds.includes(id))) pinned = '';
     screenIds = screens;
     // A pin goes with its tile: someone who leaves and comes back isn't pinned again.
-    if (pinned && !tiles.some((t) => pinKey(t) === pinned)) pinned = '';
+    if (pinned && (tiles.length <= 1 || !tiles.some((t) => pinKey(t) === pinned))) pinned = '';
     absent = notHere(
       people,
       [...room.remoteParticipants.values()].map((p) => ({ identity: p.identity, away: !!p.attributes[AWAY_ATTRIBUTE] })),
@@ -134,7 +143,8 @@
   function followSpeaker() {
     const r = room;
     if (!r) return;
-    const top = r.activeSpeakers.find((p) => p !== r.localParticipant && !p.attributes[AWAY_ATTRIBUTE]);
+    // activeSpeakers can still hold someone who has left.
+    const top = r.activeSpeakers.find((p) => r.remoteParticipants.get(p.identity) === p && !p.attributes[AWAY_ATTRIBUTE]);
     if (!top || top.identity === lastSpeaker) return;
     // The hold is for someone still here and in this call.
     const held = r.remoteParticipants.get(lastSpeaker);
@@ -437,19 +447,20 @@
   // Room under your tile for the invitation while you're alone.
   const ALONE_FOOTER = 132;
   const layout = $derived(arrange(tiles, lastSpeaker, stageW, stageH, ALONE_FOOTER, pinned));
-  const aloneBox = $derived(layout.mode === 'alone' ? layout.boxes.values().next().value : undefined);
+  const aloneBox = $derived(layout.mode === 'alone' && layout.invite ? layout.boxes.values().next().value : undefined);
   const inCall = $derived(tiles.filter((t) => !t.isScreen));
   const screensNow = $derived(tiles.filter((t) => t.isScreen));
 
   /** Show a tile big, or (pressed on the one shown) go back to choosing by
    *  itself. Focus stays on the button, which moves with its tile. */
-  async function pin(tile: (typeof tiles)[number]) {
+  async function pin(tile: (typeof tiles)[number], fromStage = true) {
     const key = pinKey(tile);
     if (pinned !== key) {
       pinned = key;
       return;
     }
     pinned = '';
+    if (!fromStage) return;
     await tick();
     const own = document.querySelector<HTMLElement>(`[data-pin="${CSS.escape(key)}"] .pick`);
     (own ?? document.querySelector<HTMLElement>('.stage .pick') ?? peopleBtn)?.focus();
@@ -480,15 +491,15 @@
     return `${h ? `${h}:` : ''}${mm}:${String(s % 60).padStart(2, '0')}`;
   });
 
-  function togglePanel(which: 'people' | 'transcript') {
+  function togglePanel(which: 'people' | 'transcript', from?: EventTarget | null) {
     if (panel === which) panel = '';
-    else openPanel(which);
+    else openPanel(which, from);
   }
-  // What opened the panel, read on the click: the stage turns inert under the
-  // sheet before any effect could ask.
+  // What opened the panel: the button clicked (Safari doesn't focus buttons
+  // on a click), taken before the stage turns inert under the sheet.
   let panelOpener: HTMLElement | null = null;
-  function openPanel(which: 'people' | 'transcript') {
-    if (!panel) panelOpener = document.activeElement as HTMLElement | null;
+  function openPanel(which: 'people' | 'transcript', from?: EventTarget | null) {
+    if (!panel) panelOpener = from instanceof HTMLElement ? from : null;
     panel = which;
     // Who can be poked may have changed since it was last asked.
     if (which === 'people') void loadPeople();
@@ -576,11 +587,11 @@
       <div class="pills">
         {#if recordedBy}
           <span class="pill rec" title="{recordedBy.name} is recording this call{recordedBy.screen ? ' and their screen' : ''}">
-            <i></i><span class="long">{firstName(recordedBy.name)} is recording{recordedBy.screen ? ' with screen' : ''}</span><span class="short">REC</span>
+            <i></i><span class="long"><span class="who">{firstName(recordedBy.name)}</span> is recording{recordedBy.screen ? ' with screen' : ''}</span><span class="short">REC</span>
           </span>
         {/if}
         {#if transcribedBy}
-          <button class="pill" onclick={() => togglePanel('transcript')} title="{transcribedBy.name}'s Mac is transcribing this call">
+          <button class="pill" onclick={(e) => togglePanel('transcript', e.currentTarget)} title="{transcribedBy.name}'s Mac is transcribing this call">
             <Icon name="captions" size={13} /><span class="long">Transcribing</span><span class="short">Live</span>
           </button>
         {/if}
@@ -652,7 +663,7 @@
           </div>
         {/each}
         {#if layout.more}
-          <button class="tile more" style={px(layout.more)} onclick={() => openPanel('people')}
+          <button class="tile more" style={px(layout.more)} onclick={(e) => openPanel('people', e.currentTarget)}
             aria-label="{layout.more.n} more: show everyone">+{layout.more.n}</button>
         {/if}
         {#if aloneBox}
@@ -705,11 +716,10 @@
                 <div class="person">
                   <span class="glyph"><Icon name="share" size={16} /></span>
                   <span class="name">{screen.isLocal ? 'Your screen' : `${screen.name}'s screen`}</span>
-                  {#if layout.main === screen.id}
-                    <span class="status">On the stage</span>
-                  {:else}
-                    <button class="small-btn" onclick={() => pin(screen)}>Show</button>
-                  {/if}
+                  <!-- One toggle, so the focus stays in the row once it's on the stage. -->
+                  <button class="small-btn" aria-pressed={layout.main === screen.id}
+                    aria-label="Show {screen.isLocal ? 'your screen' : `${screen.name}'s screen`} big"
+                    onclick={() => { void pin(screen, false); if (sheetOpen) panel = ''; }}>{layout.main === screen.id ? 'Shown' : 'Show'}</button>
                 </div>
               {/each}
               {#if absent.length > 0}
@@ -800,12 +810,12 @@
         {/if}
       </div>
       <div class="group">
-        <button class="tb" class:sel={panel === 'people'} bind:this={peopleBtn} onclick={() => togglePanel('people')}
+        <button class="tb" class:sel={panel === 'people'} bind:this={peopleBtn} onclick={(e) => togglePanel('people', e.currentTarget)}
           aria-label="People" title="People" aria-pressed={panel === 'people'}>
           <Icon name="users" size={20} />
         </button>
         {#if hasTranscript}
-          <button class="tb" class:sel={panel === 'transcript'} onclick={() => togglePanel('transcript')}
+          <button class="tb" class:sel={panel === 'transcript'} onclick={(e) => togglePanel('transcript', e.currentTarget)}
             aria-label="Transcript" title="Transcript" aria-pressed={panel === 'transcript'}>
             <Icon name="captions" size={20} />
           </button>
@@ -841,7 +851,7 @@
   /* The pills never shrink: a long room name gives way first. */
   .pills { flex: none; display: flex; gap: 6px; }
   .pill .short { display: none; }
-  .pill.rec .long { max-width: 28ch; overflow: hidden; text-overflow: ellipsis; }
+  .pill.rec .who { display: inline-block; max-width: 16ch; overflow: hidden; text-overflow: ellipsis; vertical-align: bottom; }
   .pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--raised); color: var(--dim); }
   .pill.rec { color: var(--rec); background: color-mix(in srgb, var(--rec) 14%, transparent); }
   .pill.rec i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
@@ -914,6 +924,7 @@
   h4 { margin: 18px 0 2px; font-size: 12px; font-weight: 600; color: var(--faint); letter-spacing: 0.02em; }
   .hint { margin: 0 0 4px; color: var(--faint); font-size: 12.5px; line-height: 1.4; }
   .small-btn { flex: none; height: 28px; padding: 0 12px; border-radius: 999px; background: var(--raised2); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+  .small-btn[aria-pressed='true'] { background: none; color: var(--dim); }
   .small-btn:hover { background: #363a44; }
   .panel-foot { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 14px; border-top: 1px solid var(--line); font-size: 13px; }
   .copylink { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 10px; background: var(--stage); color: var(--dim); text-align: left; }

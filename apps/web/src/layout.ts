@@ -10,6 +10,8 @@ export interface Arranged {
   boxes: Map<string, Box>;
   /** The big tile, in focus. */
   main?: string;
+  /** Alone, with room under the tile for the invitation. */
+  invite?: boolean;
   /** "+N" in place of the strip's last tile, for those that don't fit. */
   more: (Box & { n: number }) | null;
 }
@@ -129,12 +131,13 @@ export function arrange(tiles: Placeable[], lastSpeaker: string, w: number, h: n
   if (tiles.length === 1) {
     // 4:3, up to 560 wide, centred over the invitation (on a stage too
     // short for both, the tile alone).
-    const space = h - footer >= SMALLEST * 2 ? h - footer : h;
+    const invite = h - footer >= SMALLEST * 2;
+    const space = invite ? h - footer : h;
     const tw = Math.min(w, 560, (space * 4) / 3);
     const th = (tw * 3) / 4;
     if (th < SMALLEST) return { mode: 'grid', boxes: new Map(), more: null };
     const box = { x: (w - tw) / 2, y: (space - th) / 2, w: tw, h: th };
-    return { mode: 'alone', boxes: new Map([[tiles[0].id, box]]), more: null };
+    return { mode: 'alone', boxes: new Map([[tiles[0].id, box]]), more: null, invite };
   }
   return { mode: 'grid', boxes: grid(tiles.map((t) => t.id), 0, 0, w, h), more: null };
 }
