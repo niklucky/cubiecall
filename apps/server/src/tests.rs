@@ -1225,20 +1225,35 @@ async fn desktop_polling_does_not_starve_shared_ip_signin_or_approval() {
         StatusCode::OK
     );
     // Throttle one valid proof, while the other Macs and browser remain usable.
-    for _ in 0..25 {
-        assert_eq!(
-            t.req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
-                .await
-                .0,
-            StatusCode::OK
-        );
-    }
-    assert_eq!(
-        t.req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
+    // Its allowance is per clock minute: a run that crosses into the next one
+    // starts counting again, so it's tried again on a fresh challenge.
+    let mut throttled = false;
+    for _ in 0..3 {
+        let minute = auth::now() / 60;
+        let (status, challenge, _) = t
+            .req("POST", "/api/auth/desktop/start", "", json!({}))
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        for _ in 0..60 {
+            assert_eq!(
+                t.req("POST", "/api/auth/desktop/poll", "", challenge.clone())
+                    .await
+                    .0,
+                StatusCode::OK
+            );
+        }
+        let last = t
+            .req("POST", "/api/auth/desktop/poll", "", challenge.clone())
             .await
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
+            .0;
+        if auth::now() / 60 != minute {
+            continue;
+        }
+        assert_eq!(last, StatusCode::TOO_MANY_REQUESTS);
+        throttled = true;
+        break;
+    }
+    assert!(throttled, "every try crossed a minute");
     assert_eq!(
         t.req(
             "POST",
