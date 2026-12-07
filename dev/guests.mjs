@@ -169,7 +169,10 @@ const STEP = (name, go) => {
   return { at: 'joining', error };
 };
 
-// The call's buttons are icons: they go by their labels.
+// The call's buttons are icons and go by their labels; older builds (and
+// production until it has them) say "Mic on" and the like in their text.
+const MIC = ['Mute', 'Unmute', 'Mic on', 'Mic off'];
+const CAMERA = ['Turn camera off', 'Turn camera on', 'Camera on', 'Camera off'];
 const PRESS = (labels) => {
   const said = (b) => b.getAttribute('aria-label') || b.textContent.trim();
   const buttons = [...document.querySelectorAll('button')];
@@ -184,7 +187,8 @@ const STATUS = () => {
   const texts = [...document.querySelectorAll('button')].map((b) => b.getAttribute('aria-label') || b.textContent.trim());
   // The page before the call has mic and camera buttons too; only a call has Leave.
   if (!texts.includes('Leave')) return `not in a call (${document.querySelector('h1')?.textContent ?? '?'})`;
-  return `in the call, mic ${texts.includes('Mute') ? 'on' : 'off'}, camera ${texts.includes('Turn camera off') ? 'on' : 'off'}`;
+  const on = (yes) => yes.some((t) => texts.includes(t)) ? 'on' : 'off';
+  return `in the call, mic ${on(['Mute', 'Mic on'])}, camera ${on(['Turn camera off', 'Camera on'])}`;
 };
 
 // ---- commands ----------------------------------------------------------
@@ -287,9 +291,9 @@ try {
   if (command === 'join' && rest.length) {
     await joinAll(rest[0], rest.length > 1 ? rest.slice(1) : ['Anna', 'Lee', 'Mia']);
   } else if (command === 'mic' && rest.length) {
-    await each(rest, (p) => p.run(PRESS, ['Mute', 'Unmute']));
+    await each(rest, (p) => p.run(PRESS, MIC));
   } else if (command === 'camera' && rest.length) {
-    await each(rest, (p) => p.run(PRESS, ['Turn camera off', 'Turn camera on']));
+    await each(rest, (p) => p.run(PRESS, CAMERA));
   } else if (command === 'status') {
     await each([], (p) => p.run(STATUS));
   } else if (command === 'leave') {

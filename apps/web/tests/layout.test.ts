@@ -16,17 +16,19 @@ test('four people on a wide stage are two by two, not four tall tiles', () => {
 });
 
 test('every tile fits the stage and none overlap, in every layout', () => {
-  for (const [w, h] of [[1256, 540], [375, 700], [900, 900], [640, 300]]) {
+  for (const [w, h] of [[1256, 540], [375, 700], [900, 900], [640, 300], [359, 65], [359, 650], [0, 0], [1000, 20]]) {
     for (let n = 1; n <= 12; n++) {
       for (const share of [false, true]) {
         const tiles = Array.from({ length: n }, (_, i) => tile(`t${i}`, { isLocal: i === 0 }));
         if (share) tiles.push(tile('screen', { isScreen: true }));
         const { boxes, more } = arrange(tiles, 't1', w, h, 120);
         const all = [...boxes.values(), ...(more ? [more] : [])];
-        for (const b of all) assert.ok(inside(b, w, h), `${n}${share ? '+share' : ''} at ${w}x${h}`);
+        for (const b of all) {
+          assert.ok(inside(b, w, h) && b.w >= 0 && b.h >= 0, `${n}${share ? '+share' : ''} at ${w}x${h}`);
+        }
         for (let i = 0; i < all.length; i++) for (let j = i + 1; j < all.length; j++) assert.ok(!overlap(all[i], all[j]));
-        // Whoever isn't on the stage is counted in "+N".
-        assert.equal(boxes.size + (more?.n ?? 0), tiles.length);
+        // Whoever isn't on the stage is counted in "+N" (a stage not measured yet shows nobody).
+        if (w > 0 && h > 0) assert.equal(boxes.size + (more?.n ?? 0), tiles.length);
       }
     }
   }
@@ -39,4 +41,16 @@ test('a share takes the stage; past GRID_MAX the last speaker does', () => {
   assert.equal(big(arrange([...people, tile('s', { isScreen: true })], '', 1200, 600)), 's');
   assert.equal(big(arrange(people, 't3', 1200, 600)), 't3');
   assert.equal(arrange(people.slice(0, GRID_MAX), 't3', 1200, 600).mode, 'grid');
+});
+
+test('a second share is never behind "+N"; a pinned tile takes the stage', () => {
+  const tiles = [tile('me', { isLocal: true }), tile('a'), tile('a-share', { isScreen: true }), tile('b'),
+    tile('b-share', { isScreen: true }), tile('c'), tile('d'), tile('e')];
+  const { boxes } = arrange(tiles, '', 359, 650);
+  assert.ok(boxes.has('a-share') && boxes.has('b-share'));
+  const pinned = arrange(tiles, '', 1200, 600, 0, 'b-share');
+  const big = [...pinned.boxes.entries()].sort(([, x], [, y]) => y.w * y.h - x.w * x.h)[0][0];
+  assert.equal(big, 'b-share');
+  // A pin that is gone no longer counts.
+  assert.equal(arrange(tiles.slice(0, 2), '', 1200, 600, 0, 'b-share').mode, 'grid');
 });

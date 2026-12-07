@@ -22,8 +22,6 @@ export const PRESETS: ScreenSharePreset[] = [
   { fps: 60, mode: 'motion' },
 ];
 
-export const presetLabel = (p: ScreenSharePreset) => `${p.fps} fps · ${p.mode}`;
-
 export function screenShareOptions(
   p: ScreenSharePreset,
 ): [ScreenShareCaptureOptions, TrackPublishOptions] {

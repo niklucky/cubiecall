@@ -8,6 +8,8 @@ export interface Box { x: number; y: number; w: number; h: number }
 export interface Arranged {
   mode: 'alone' | 'grid' | 'focus';
   boxes: Map<string, Box>;
+  /** The big tile, in focus. */
+  main?: string;
   /** "+N" in place of the strip's last tile, for those that don't fit. */
   more: (Box & { n: number }) | null;
 }
@@ -66,13 +68,18 @@ function focus(main: string, rest: string[], w: number, h: number): Omit<Arrange
     const shown = rest.length > 4 ? rest.slice(0, 3) : rest;
     const ids = rest.length > 4 ? [...shown, '+'] : shown;
     const placed = grid(ids, 0, mh + GAP, w, h - mh - GAP);
-    shown.forEach((id) => boxes.set(id, placed.get(id)!));
+    for (const id of shown) {
+      const box = placed.get(id);
+      if (box) boxes.set(id, box);
+    }
     const plus = placed.get('+');
     if (plus) more = { ...plus, n: rest.length - shown.length };
     return { boxes, more };
   }
-  // Strip tiles are 4:3, a sixth of the stage across (or down), within reason.
-  const tw = side ? clamp(w * 0.17, 128, 232) : clamp(h * 0.2, 76, 124) * (4 / 3);
+  // Strip tiles are 4:3, a sixth of the stage across (or down), within
+  // reason, and never more than 40% of a short stage: the big tile comes first.
+  let tw = side ? clamp(w * 0.17, 128, 232) : clamp(h * 0.2, 76, 124) * (4 / 3);
+  tw = Math.max(0, Math.min(tw, side ? Math.min(w * 0.4, (h * 4) / 3) : Math.min(w, (h * 0.4 * 4) / 3)));
   const th = tw * 0.75;
   const room = side ? h : w;
   const step = side ? th + GAP : tw + GAP;
@@ -86,18 +93,28 @@ function focus(main: string, rest: string[], w: number, h: number): Omit<Arrange
     : { x: start + i * step, y: h - th, w: tw, h: th };
   rest.slice(0, shown).forEach((id, i) => boxes.set(id, at(i)));
   if (shown < rest.length) more = { ...at(shown), n: rest.length - shown };
-  boxes.set(main, side ? { x: 0, y: 0, w: w - tw - GAP, h } : { x: 0, y: 0, w, h: h - th - GAP });
+  boxes.set(main, side
+    ? { x: 0, y: 0, w: Math.max(0, w - tw - GAP), h }
+    : { x: 0, y: 0, w, h: Math.max(0, h - th - GAP) });
   return { boxes, more };
 }
 
 /** Alone: your tile, smaller, over the invitation. Everyone sharing the
- *  stage up to GRID_MAX. A screen, or past that whoever spoke last, big. */
-export function arrange(tiles: Placeable[], lastSpeaker: string, w: number, h: number, footer = 0): Arranged {
+ *  stage up to GRID_MAX. A screen, or past that whoever spoke last, big;
+ *  `pinned` (a tile clicked in the strip) goes before both. */
+export function arrange(tiles: Placeable[], lastSpeaker: string, w: number, h: number, footer = 0, pinned = ''): Arranged {
+  // Not measured yet: nothing on the stage, not even the invitation.
+  if (!(w > 0 && h > 0)) return { mode: 'grid', boxes: new Map(), more: null };
   const screens = tiles.filter((t) => t.isScreen);
-  if (screens.length > 0) {
+  const pin = tiles.length > 1 ? tiles.find((t) => t.id === pinned) : undefined;
+  if (pin || screens.length > 0 || tiles.length > GRID_MAX) {
     // Someone else's share before your own: you know what's on your screen.
-    const main = screens.find((t) => !t.isLocal) ?? screens[0];
-    return { mode: 'focus', ...focus(main.id, tiles.filter((t) => t !== main).map((t) => t.id), w, h) };
+    const main = pin
+      ?? screens.find((t) => !t.isLocal) ?? screens[0]
+      ?? tiles.find((t) => !t.isLocal && t.identity === lastSpeaker) ?? tiles.find((t) => !t.isLocal) ?? tiles[0];
+    // Other shares first in the strip, so none ends up behind "+N".
+    const rest = tiles.filter((t) => t !== main).sort((a, b) => Number(b.isScreen) - Number(a.isScreen));
+    return { mode: 'focus', main: main.id, ...focus(main.id, rest.map((t) => t.id), w, h) };
   }
   if (tiles.length === 1) {
     // 4:3, up to 560 wide, centred over the invitation.
@@ -107,9 +124,7 @@ export function arrange(tiles: Placeable[], lastSpeaker: string, w: number, h: n
     const box = { x: (w - tw) / 2, y: (space - th) / 2, w: tw, h: th };
     return { mode: 'alone', boxes: new Map([[tiles[0].id, box]]), more: null };
   }
-  if (tiles.length <= GRID_MAX) return { mode: 'grid', boxes: grid(tiles.map((t) => t.id), 0, 0, w, h), more: null };
-  const main = tiles.find((t) => !t.isLocal && t.identity === lastSpeaker) ?? tiles.find((t) => !t.isLocal) ?? tiles[0];
-  return { mode: 'focus', ...focus(main.id, tiles.filter((t) => t !== main).map((t) => t.id), w, h) };
+  return { mode: 'grid', boxes: grid(tiles.map((t) => t.id), 0, 0, w, h), more: null };
 }
 
 const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));

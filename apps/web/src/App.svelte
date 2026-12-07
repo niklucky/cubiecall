@@ -17,7 +17,6 @@
   import {
     PRESETS,
     collectTiles,
-    presetLabel,
     recorder,
     transcriber,
     requestJoin,
@@ -65,8 +64,19 @@
   let shareMenu = $state(false);
   let copied = $state(false);
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
-  // Who spoke last, other than you: past six people they get the stage.
+  // Who spoke last, other than you: past six people they get the stage,
+  // held a moment so a short word doesn't move every video.
   let lastSpeaker = $state('');
+  let speakerAt = 0;
+  let speakerTimer: ReturnType<typeof setTimeout> | undefined;
+  const SPEAKER_HOLD_MS = 2500;
+  // A tile clicked in the strip, big until another is clicked or a share starts.
+  let pinned = $state('');
+  let screenIds: string[] = [];
+  // Under 721 px the panel is a sheet over the stage.
+  let narrow = $state(false);
+  let panelEl = $state<HTMLElement | undefined>();
+  let shareBtn = $state<HTMLButtonElement | undefined>();
   let stageW = $state(0);
   let stageH = $state(0);
   let joinedAt = $state(0);
@@ -95,8 +105,11 @@
   const refresh = () => {
     if (!room) return;
     tiles = collectTiles(room);
-    const speaker = tiles.find((t) => t.speaking && !t.isLocal && !t.away);
-    if (speaker) lastSpeaker = speaker.identity;
+    followSpeaker();
+    // A share that starts takes the stage back from a pinned tile.
+    const screens = tiles.filter((t) => t.isScreen).map((t) => t.id);
+    if (screens.some((id) => !screenIds.includes(id))) pinned = '';
+    screenIds = screens;
     absent = notHere(
       people,
       [...room.remoteParticipants.values()].map((p) => ({ identity: p.identity, away: !!p.attributes[AWAY_ATTRIBUTE] })),
@@ -110,8 +123,24 @@
     transcribedBy = transcriber(room);
     // The transcript opens for everyone when it starts (beside the call;
     // a phone has no room beside it, so there it waits for a tap).
-    if (transcribedBy && !before && !panel && matchMedia('(min-width: 721px)').matches) panel = 'transcript';
+    if (transcribedBy && !before && !panel && !narrow) panel = 'transcript';
   };
+
+  /** The loudest remote speaker LiveKit names, once the last one has had the stage a moment. */
+  function followSpeaker() {
+    const r = room;
+    if (!r) return;
+    const top = r.activeSpeakers.find((p) => p !== r.localParticipant && !p.attributes[AWAY_ATTRIBUTE]);
+    if (!top || top.identity === lastSpeaker) return;
+    const wait = speakerAt + SPEAKER_HOLD_MS - Date.now();
+    clearTimeout(speakerTimer);
+    if (wait > 0) {
+      speakerTimer = setTimeout(followSpeaker, wait);
+      return;
+    }
+    lastSpeaker = top.identity;
+    speakerAt = Date.now();
+  }
 
   // Follows the newest line while you're at the bottom.
   $effect.pre(() => {
@@ -160,9 +189,18 @@
           room = undefined;
           tiles = [];
           lines = [];
+          // Nothing of this call is shown in the next one.
+          recordedBy = null;
+          transcribedBy = null;
+          sharing = null;
           panel = '';
           shareMenu = false;
           lastSpeaker = '';
+          clearTimeout(speakerTimer);
+          pinned = '';
+          screenIds = [];
+          clearTimeout(copiedTimer);
+          copied = false;
           showPoke(null);
           // The next call starts with nothing of this one's pokes.
           people = [];
@@ -346,7 +384,7 @@
   }
 
   async function share(preset: ScreenSharePreset) {
-    shareMenu = false;
+    closeShareMenu();
     if (!room) return;
     try {
       if (sharing) await room.localParticipant.setScreenShareEnabled(false);
@@ -360,7 +398,7 @@
   }
 
   async function stopShare() {
-    shareMenu = false;
+    closeShareMenu();
     await room?.localParticipant.setScreenShareEnabled(false);
     sharing = null;
     refresh();
@@ -383,10 +421,11 @@
 
   // Room under your tile for the invitation while you're alone.
   const ALONE_FOOTER = 132;
-  const layout = $derived(arrange(tiles, lastSpeaker, stageW, stageH, ALONE_FOOTER));
+  const layout = $derived(arrange(tiles, lastSpeaker, stageW, stageH, ALONE_FOOTER, pinned));
   const aloneBox = $derived(layout.mode === 'alone' ? layout.boxes.values().next().value : undefined);
   const inCall = $derived(tiles.filter((t) => !t.isScreen));
-  const hasTranscript = $derived(!!transcribedBy || lines.length > 0);
+  // Stays while it's open, so it can say the transcript stopped.
+  const hasTranscript = $derived(!!transcribedBy || lines.length > 0 || panel === 'transcript');
 
   // The call's time, ticking only while there is a call.
   $effect(() => {
@@ -402,12 +441,19 @@
   });
 
   function togglePanel(which: 'people' | 'transcript') {
-    panel = panel === which ? '' : which;
-    if (panel === 'people') void loadPeople();
+    if (panel === which) panel = '';
+    else openPanel(which);
+  }
+  function openPanel(which: 'people' | 'transcript') {
+    panel = which;
+    // Who can be poked may have changed since it was last asked.
+    if (which === 'people') void loadPeople();
   }
 
   async function invite() {
-    if (!(await copy(roomLink(roomName)))) return;
+    const call = room;
+    // Copied for the call it was pressed in, not one switched to meanwhile.
+    if (!(await copy(roomLink(roomName))) || room !== call) return;
     copied = true;
     clearTimeout(copiedTimer);
     copiedTimer = setTimeout(() => (copied = false), 2000);
@@ -415,13 +461,52 @@
 
   function keydown(e: KeyboardEvent) {
     if (e.key !== 'Escape' || document.fullscreenElement) return;
-    if (shareMenu) shareMenu = false;
+    if (shareMenu) closeShareMenu();
     else if (panel) panel = '';
   }
   // A click anywhere else closes the share menu.
   function closeMenus(e: MouseEvent) {
     if (shareMenu && !(e.target as Element).closest?.('.share')) shareMenu = false;
   }
+  function closeShareMenu() {
+    if (!shareMenu) return;
+    shareMenu = false;
+    shareBtn?.focus();
+  }
+  /** The share menu's keys: arrows move, Escape and Tab close it. */
+  function menuKeys(e: KeyboardEvent) {
+    const items = [...(e.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('button')];
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    const to = e.key === 'ArrowDown' ? (at + 1) % items.length
+      : e.key === 'ArrowUp' ? (at - 1 + items.length) % items.length
+      : e.key === 'Home' ? 0 : e.key === 'End' ? items.length - 1 : -1;
+    if (to >= 0) {
+      e.preventDefault();
+      items[to].focus();
+    } else if (e.key === 'Escape') {
+      e.stopPropagation();
+      closeShareMenu();
+    } else if (e.key === 'Tab') {
+      shareMenu = false;
+    }
+  }
+  const focusFirst = (node: HTMLElement) => { node.querySelector('button')?.focus(); };
+
+  $effect(() => {
+    const query = matchMedia('(max-width: 720px)');
+    narrow = query.matches;
+    const changed = () => (narrow = query.matches);
+    query.addEventListener('change', changed);
+    return () => query.removeEventListener('change', changed);
+  });
+  // The sheet takes the focus while it's open and gives it back after.
+  const sheetOpen = $derived(narrow && !!panel);
+  $effect(() => {
+    if (!sheetOpen || !panelEl) return;
+    const opener = document.activeElement as HTMLElement | null;
+    panelEl.querySelector<HTMLElement>('[role=tab][aria-selected=true]')?.focus();
+    return () => { if (opener?.isConnected) opener.focus(); };
+  });
 
   const px = (box: { x: number; y: number; w: number; h: number }) =>
     `transform:translate(${box.x}px,${box.y}px);width:${box.w}px;height:${box.h}px`;
@@ -437,22 +522,27 @@
     <Lobby callError={error} {left} joining={status === 'joining'} onjoin={async (id, displayName, options, title) => { roomName = id; roomTitle = title; name = displayName; await join(options); }} />
   {:else}
     <header class="titlebar">
-      <div class="title">
+      <div class="title" title={roomTitle}>
         <b>{roomTitle}</b>
         <span class="time">{elapsed}</span>
       </div>
       <div class="pills">
         {#if recordedBy}
-          <span class="pill rec"><i></i>{firstName(recordedBy.name)} is recording{recordedBy.screen ? ' with screen' : ''}</span>
+          <span class="pill rec" title="{recordedBy.name} is recording this call{recordedBy.screen ? ' and their screen' : ''}">
+            <i></i><span class="long">{firstName(recordedBy.name)} is recording{recordedBy.screen ? ' with screen' : ''}</span><span class="short">REC</span>
+          </span>
         {/if}
         {#if transcribedBy}
-          <button class="pill" onclick={() => togglePanel('transcript')}><Icon name="captions" size={13} />Transcribing</button>
+          <button class="pill" onclick={() => togglePanel('transcript')} title="{transcribedBy.name}'s Mac is transcribing this call">
+            <Icon name="captions" size={13} /><span class="long">Transcribing</span><span class="short">Live</span>
+          </button>
         {/if}
         {#if sharing}
           <span class="pill acc"><Icon name="share" size={13} />You're sharing</span>
         {/if}
       </div>
-      <button class="ghost invite" onclick={invite} title="Copy the call's link">
+      <button class="ghost invite" onclick={invite} title="Copy the call's link"
+        aria-label={copied ? 'Link copied' : "Invite: copy the call's link"}>
         <Icon name={copied ? 'check' : 'user-plus'} size={15} /><span>{copied ? 'Link copied' : 'Invite'}</span>
       </button>
     </header>
@@ -465,7 +555,7 @@
     {/if}
 
     <div class="body">
-      <section class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH} aria-label="Call">
+      <section class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH} aria-label="Call" inert={sheetOpen}>
         {#each tiles as tile (tile.id)}
           {@const box = layout.boxes.get(tile.id)}
           <div
@@ -495,10 +585,14 @@
             <span class="label">
               {#if tile.isScreen}<Icon name="share" size={12} />
               {:else if tile.away}<Icon name="moon" size={12} />
-              {:else if tile.muted}<span class="off"><Icon name="mic-off" size={12} /></span>{/if}
+              {:else if tile.muted}<span class="off" role="img" aria-label="muted"><Icon name="mic-off" size={12} /></span>{/if}
               <span class="who">{tile.isLocal ? (tile.isScreen ? 'Your screen' : 'You') : tile.isScreen ? `${firstName(tile.name)}'s screen` : tile.name}</span>
               {#if tile.away}<span class="dim">away</span>{/if}
             </span>
+            {#if layout.mode === 'focus' && box && layout.main !== tile.id}
+              <button class="pick" aria-label="Show {tile.isScreen ? `${tile.name}'s screen` : tile.name} big"
+                onclick={() => (pinned = tile.id)}></button>
+            {/if}
             {#if tile.isScreen && !tile.isLocal}
               <button class="expand icon-btn" title="Fullscreen" aria-label="Fullscreen"
                 onclick={(e) => fullscreen(e.currentTarget.parentElement!)}><Icon name="expand" size={15} /></button>
@@ -506,7 +600,8 @@
           </div>
         {/each}
         {#if layout.more}
-          <button class="tile more" style={px(layout.more)} onclick={() => togglePanel('people')}>+{layout.more.n}</button>
+          <button class="tile more" style={px(layout.more)} onclick={() => openPanel('people')}
+            aria-label="{layout.more.n} more: show everyone">+{layout.more.n}</button>
         {/if}
         {#if aloneBox}
           <div class="alone" style:top="{aloneBox.y + aloneBox.h + 20}px">
@@ -531,13 +626,14 @@
 
       {#if panel}
         <button class="scrim" aria-label="Close" tabindex="-1" onclick={() => (panel = '')}></button>
-        <aside class="panel">
+        <aside class="panel" bind:this={panelEl} role={narrow ? 'dialog' : 'complementary'}
+          aria-label={panel === 'people' ? 'People' : 'Transcript'}>
           <div class="tabs" role="tablist">
-            <button role="tab" aria-selected={panel === 'people'} onclick={() => (panel = 'people')}>
+            <button role="tab" aria-selected={panel === 'people'} onclick={() => openPanel('people')}>
               People <span class="n">{inCall.length}</span>
             </button>
             {#if hasTranscript}
-              <button role="tab" aria-selected={panel === 'transcript'} onclick={() => (panel = 'transcript')}>Transcript</button>
+              <button role="tab" aria-selected={panel === 'transcript'} onclick={() => openPanel('transcript')}>Transcript</button>
             {/if}
             <span class="sp"></span>
             <button class="icon-btn" aria-label="Close" onclick={() => (panel = '')}><Icon name="x" size={16} /></button>
@@ -548,7 +644,7 @@
                 <div class="person" class:away={person.away}>
                   <Face name={person.name} size={28} />
                   <span class="name">{person.name}{person.isLocal ? ' (you)' : ''}{person.away ? ' · away' : ''}</span>
-                  <span class="mic" class:off={person.muted}><Icon name={person.muted ? 'mic-off' : 'mic'} size={15} /></span>
+                  <span class="mic" class:off={person.muted} role="img" aria-label={person.muted ? 'Muted' : 'Microphone on'}><Icon name={person.muted ? 'mic-off' : 'mic'} size={15} /></span>
                 </div>
               {/each}
               {#if absent.length > 0}
@@ -605,21 +701,22 @@
     <footer class="bar">
       <div class="group">
         <button class="tb" class:off={!micOn} onclick={toggleMic}
-          aria-label={micOn ? 'Mute' : 'Unmute'} title={micOn ? 'Mute' : 'Unmute'} aria-pressed={!micOn}>
+          aria-label={micOn ? 'Mute' : 'Unmute'} title={micOn ? 'Mute' : 'Unmute'}>
           <Icon name={micOn ? 'mic' : 'mic-off'} size={20} />
         </button>
         <button class="tb" class:off={!camOn} onclick={toggleCam}
-          aria-label={camOn ? 'Turn camera off' : 'Turn camera on'} title={camOn ? 'Turn camera off' : 'Turn camera on'} aria-pressed={!camOn}>
+          aria-label={camOn ? 'Turn camera off' : 'Turn camera on'} title={camOn ? 'Turn camera off' : 'Turn camera on'}>
           <Icon name={camOn ? 'video' : 'video-off'} size={20} />
         </button>
         {#if canShare}
           <div class="share">
-            <button class="tb" class:acc={!!sharing} onclick={() => (shareMenu = !shareMenu)}
+            <button class="tb" class:acc={!!sharing} bind:this={shareBtn} onclick={() => (shareMenu ? closeShareMenu() : (shareMenu = true))}
               aria-label="Share screen" title={sharing ? 'Sharing your screen' : 'Share screen'} aria-haspopup="menu" aria-expanded={shareMenu}>
               <Icon name="share" size={20} />
             </button>
             {#if shareMenu}
-              <div class="popup" role="menu">
+              <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+              <div class="popup" role="menu" tabindex="-1" aria-label="Share your screen" use:focusFirst onkeydown={menuKeys}>
                 <div class="popup-h">Share your screen for</div>
                 {#each PRESETS as preset (preset.fps)}
                   <button role="menuitemradio" aria-checked={sharing?.fps === preset.fps} onclick={() => share(preset)}>
@@ -649,7 +746,7 @@
           </button>
         {/if}
       </div>
-      <button class="leave" onclick={leave} title="Leave the call">
+      <button class="leave" onclick={leave} title="Leave the call" aria-label="Leave">
         <Icon name="phone-off" size={18} /><span>Leave</span>
       </button>
     </footer>
@@ -673,14 +770,17 @@
 
   /* Title bar */
   .titlebar { flex: none; display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 12px 0 18px; }
-  .title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .title { flex: 0 1 auto; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
   .title b { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .time { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
-  .pills { flex: 1; display: flex; gap: 6px; min-width: 0; overflow: hidden; }
+  /* The pills never shrink: a long room name gives way first. */
+  .pills { flex: none; display: flex; gap: 6px; }
+  .pill .short { display: none; }
   .pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--raised); color: var(--dim); }
   .pill.rec { color: var(--rec); background: color-mix(in srgb, var(--rec) 14%, transparent); }
   .pill.rec i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
   .pill.acc { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+  .invite { flex: none; margin-left: auto; }
   .ghost { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border-radius: 10px; background: var(--raised); font-weight: 600; font-size: 13px; white-space: nowrap; }
   .ghost:hover { background: var(--raised2); }
   .primary { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 16px; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
@@ -714,12 +814,15 @@
   @media (hover: none) { .expand { opacity: 1; } }
   .tile:fullscreen { border-radius: 0; background: #000; }
   .tile:fullscreen video { object-fit: contain; }
+  .pick { position: absolute; inset: 0; z-index: 1; border-radius: inherit; cursor: pointer; }
+  .pick:focus-visible { outline-offset: -3px; }
+  .expand { z-index: 2; }
   .more { display: grid; place-items: center; font-size: 20px; font-weight: 650; color: var(--dim); background: var(--raised); }
   .more:hover { background: var(--raised2); color: var(--text); }
   .alone { position: absolute; left: 0; right: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; }
   .alone b { font-size: 16px; font-weight: 650; }
   .alone span { color: var(--dim); font-size: 13.5px; margin-bottom: 10px; }
-  .poke { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 3; width: max-content; max-width: calc(100% - 16px); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px 12px; padding: 10px 10px 10px 12px; border-radius: 16px; background: var(--raised2); box-shadow: 0 12px 32px rgb(0 0 0 / 45%), inset 0 0 0 0.5px rgb(255 255 255 / 12%); }
+  .poke { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 7; width: max-content; max-width: calc(100% - 16px); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px 12px; padding: 10px 10px 10px 12px; border-radius: 16px; background: var(--raised2); box-shadow: 0 12px 32px rgb(0 0 0 / 45%), inset 0 0 0 0.5px rgb(255 255 255 / 12%); }
   .poke > span { min-width: 0; overflow-wrap: anywhere; }
   .poke .row { display: flex; gap: 8px; }
   .poke .ghost { background: rgb(255 255 255 / 8%); }
@@ -785,7 +888,8 @@
 
   @media (max-width: 720px) {
     .titlebar { height: 48px; padding: 0 8px 0 14px; gap: 8px; }
-    .invite span, .pill:not(.rec) { display: none; }
+    .invite span, .pill .long, .pill.acc { display: none; }
+    .pill .short { display: inline; }
     .invite { width: 36px; padding: 0; justify-content: center; }
     .stage { margin: 0 8px; }
     .bar { gap: 8px; padding: 10px 8px; }

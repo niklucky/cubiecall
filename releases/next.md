@@ -1,5 +1,7 @@
 ## A new look for calls in your browser
 
-Calls on the web look like the Mac app's call window: everyone's video as large as the window allows, a shared screen big with faces beside it (or under it on a phone), and round buttons for your microphone, camera and screen. While you're alone, a button copies the call's link to send. People and the live transcript open in a side panel, which is a sheet on a phone.
+Calls on the web now look like the Mac app's call window: everyone as large as the window allows, a shared screen big with faces beside it, and round buttons for your microphone, camera and screen. People and the live transcript open in a side panel, and on a phone the call fits the screen held upright.
 
-Camera video no longer flickers when people speak or call controls change. When someone turns off their camera, their last frame disappears right away.
+## Smaller improvements
+
+- Camera video in the browser no longer flickers when people speak, and someone's last frame disappears as soon as they turn their camera off.

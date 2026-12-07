@@ -147,8 +147,8 @@ Design: [UI.md](UI.md).
 - [x] ~~Focused guest join flow: name, camera preview, mic level and input selection, permission recovery, invitation/access states, mobile layout and explicit Mac identity handoff~~ *Verified against an isolated LiveKit server with synthetic tracks; preview cleanup, enabled/disabled media, return visits, live removal and browser-to-Mac identity approval checked.*
 - [x] ~~Joining and signing in redesigned ([prototype/onboarding.html](prototype/onboarding.html)): a link asks for a name and nothing else (no app button, microphone on, camera off); a private invitation is email, code, name, in; the site is the same sign-in, then Start a call and your rooms; one sentence and one button for everything that can go wrong; light or dark as the system is set~~ *Clicked through in headless Chrome against an isolated stack: a public link into a call and back, a private invitation with a wrong and a right code, the email's link in another tab, Home, a room's page, the page for older apps.*
 - [ ] Contacts, ringing, place and answer contact calls from the browser
-- [ ] Call UI on par with desktop: grid, controls, screen share with frame-rate picker
-- [ ] Mobile layout (active speaker + up to 4 tiles), tested in Chrome on Android
+- [x] ~~Call UI on par with desktop: grid, controls, screen share with frame-rate picker~~ *Screenshotted against an isolated stack with headless guests: grid, speaker strip, share with faces beside it, the share menu, People with pokes, the live transcript and alone; tiles are moved, never re-attached, when the layout changes.*
+- [ ] Mobile layout (active speaker + up to 4 tiles), tested in Chrome on Android *The layout is built (a share across the top and up to four faces under it, People and Transcript as a sheet) and checked at phone size in headless Chrome; Android itself is still to try.*
 
 **Done when:** calls work web ↔ desktop, including from an Android phone.
 
