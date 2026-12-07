@@ -1193,72 +1193,118 @@ async fn entry_preview_reports_member_signin_direct_capacity_and_closed_rooms() 
 
 #[tokio::test]
 async fn desktop_polling_does_not_starve_shared_ip_signin_or_approval() {
-    let t = Test::new().await;
-    let owner = t.admin().await;
-    let mut challenges = Vec::new();
-    for _ in 0..4 {
-        let (status, challenge, _) = t
-            .req("POST", "/api/auth/desktop/start", "", json!({}))
-            .await;
-        assert_eq!(status, StatusCode::OK);
-        challenges.push(challenge);
-    }
-    // More than the shared auth allowance, but ordinary traffic per challenge.
-    for _ in 0..35 {
-        for challenge in &challenges {
-            let (status, body, _) = t
-                .req("POST", "/api/auth/desktop/poll", "", challenge.clone())
+    // The allowances count per clock minute, and one that starts over midway
+    // proves nothing: the whole story happens in one minute, on a fresh
+    // server each try.
+    for _ in 0..3 {
+        let t = Test::new().await;
+        let owner = t.admin().await;
+        let minute = auth::now() / 60;
+        let mut challenges = Vec::new();
+        for _ in 0..4 {
+            let (status, challenge, _) = t
+                .req("POST", "/api/auth/desktop/start", "", json!({}))
                 .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
+            assert_eq!(status, StatusCode::OK);
+            challenges.push(challenge);
+        }
+        // More than the shared auth allowance, but ordinary traffic per
+        // challenge; then one valid proof keeps going until it's throttled.
+        let mut polls = Vec::new();
+        for _ in 0..35 {
+            for challenge in &challenges {
+                polls.push(
+                    t.req("POST", "/api/auth/desktop/poll", "", challenge.clone())
+                        .await,
+                );
+            }
+        }
+        for _ in 0..25 {
+            polls.push(
+                t.req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
+                    .await,
+            );
+        }
+        let throttled = t
+            .req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
+            .await
+            .0;
+        // The browser and the other Macs remain usable.
+        let browser = t
+            .req(
+                "POST",
+                "/api/auth/request",
+                "",
+                json!({"email":"admin@example.com"}),
+            )
+            .await
+            .0;
+        let approved = t
+            .req(
+                "POST",
+                "/api/auth/desktop/approve",
+                &owner,
+                json!({"id":challenges[1]["id"],"code":challenges[1]["code"]}),
+            )
+            .await
+            .0;
+        let (status, result, _) = t
+            .req("POST", "/api/auth/desktop/poll", "", challenges[1].clone())
+            .await;
+        // Polling from this address uses up its own allowance (as if
+        // 1,800 polls had come this minute): the browser and approvals
+        // from it still get through.
+        sqlx::query("INSERT INTO rate_limits(key,window,count,expires) VALUES (?,?,1800,?) ON CONFLICT(key) DO UPDATE SET window=excluded.window,count=excluded.count,expires=excluded.expires")
+            .bind(format!("desktop-poll-ip:{}", auth::client_ip(&HeaderMap::new())))
+            .bind(minute)
+            .bind(auth::now() + 60)
+            .execute(&t.state.db)
+            .await
+            .unwrap();
+        let polls_spent = t
+            .req("POST", "/api/auth/desktop/poll", "", challenges[2].clone())
+            .await
+            .0;
+        let browser_after = t
+            .req(
+                "POST",
+                "/api/auth/request",
+                "",
+                json!({"email":"admin@example.com"}),
+            )
+            .await
+            .0;
+        let approved_after = t
+            .req(
+                "POST",
+                "/api/auth/desktop/approve",
+                &owner,
+                json!({"id":challenges[3]["id"],"code":challenges[3]["code"]}),
+            )
+            .await
+            .0;
+        if auth::now() / 60 != minute {
+            continue;
+        }
+        for (status, body, _) in &polls {
+            assert_eq!(*status, StatusCode::OK, "{body}");
             assert_eq!(body["pending"], true);
         }
-    }
-    assert_eq!(
-        t.req(
-            "POST",
-            "/api/auth/request",
-            "",
-            json!({"email":"admin@example.com"})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    // Throttle one valid proof, while the other Macs and browser remain usable.
-    for _ in 0..25 {
+        assert_eq!(throttled, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(browser, StatusCode::OK);
+        assert_eq!(approved, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK);
+        assert!(result["token"].is_string());
+        assert_eq!(polls_spent, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(browser_after, StatusCode::OK);
+        assert_eq!(approved_after, StatusCode::OK);
         assert_eq!(
-            t.req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
-                .await
-                .0,
+            t.req("POST", "/api/auth/logout", &owner, json!({})).await.0,
             StatusCode::OK
         );
+        return;
     }
-    assert_eq!(
-        t.req("POST", "/api/auth/desktop/poll", "", challenges[0].clone())
-            .await
-            .0,
-        StatusCode::TOO_MANY_REQUESTS
-    );
-    assert_eq!(
-        t.req(
-            "POST",
-            "/api/auth/desktop/approve",
-            &owner,
-            json!({"id":challenges[1]["id"],"code":challenges[1]["code"]})
-        )
-        .await
-        .0,
-        StatusCode::OK
-    );
-    let (status, result, _) = t
-        .req("POST", "/api/auth/desktop/poll", "", challenges[1].clone())
-        .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(result["token"].is_string());
-    assert_eq!(
-        t.req("POST", "/api/auth/logout", &owner, json!({})).await.0,
-        StatusCode::OK
-    );
+    panic!("every try crossed a minute");
 }
 
 #[tokio::test]
