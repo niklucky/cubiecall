@@ -5,3 +5,4 @@ Calls on the web now look like the Mac app's call window: everyone as large as t
 ## Smaller improvements
 
 - Camera video in the browser no longer flickers when people speak, and someone's last frame disappears as soon as they turn their camera off.
+- On desktop, see your device’s call data usage in the ⋯ menu, People panel, and History. The total carries over if you reconnect or leave and rejoin the same running call.

@@ -34,6 +34,7 @@ mod screen;
 mod screen_mac;
 pub mod summarize;
 mod tasks;
+mod traffic;
 mod transcribe;
 #[cfg(feature = "transcribe")]
 pub mod trial;
@@ -65,6 +66,7 @@ pub use record::Saved;
 pub use screen::{ContentMode, ScreenSharePreset, SourceId};
 #[cfg(target_os = "macos")]
 pub use screen_mac::{NoPermission, ShareSource, ShareSourceUpdate, Thumbnail, own_window};
+pub use traffic::Traffic;
 pub use video::{FrameSink, VideoSubscription};
 
 // These deployed names allow old and new clients to share the same call.
@@ -317,6 +319,9 @@ struct State {
     /// leave moves it on, so a room still closing can't touch the next
     /// one's state with its last events.
     connection: u64,
+    /// Opt-in traffic total for a client that keeps one engine per call.
+    traffic: Option<traffic::Meter>,
+    traffic_flush: Option<Closing>,
     /// Keeps the platform audio device module alive for the duration of a call.
     /// Without it remote audio has nowhere to play.
     audio: Option<PlatformAudio>,
@@ -482,6 +487,34 @@ impl Engine {
         ))
     }
 
+    /// Collect WebRTC traffic for this call, including automatic reconnects.
+    /// Enable before connecting and use a new engine for each user-initiated join.
+    pub fn enable_call_traffic(&self) {
+        self.state
+            .lock()
+            .traffic
+            .get_or_insert_with(Default::default);
+    }
+
+    /// The local device's traffic for each connection, in the order they were opened.
+    pub fn call_traffic(&self) -> Vec<Traffic> {
+        self.state
+            .lock()
+            .traffic
+            .as_ref()
+            .map_or_else(Vec::new, |meter| meter.records().cloned().collect())
+    }
+
+    /// A pending final traffic sample from the room being closed.
+    pub fn traffic_flushed(&self) -> Option<impl Future<Output = ()> + Send + use<>> {
+        self.state
+            .lock()
+            .traffic_flush
+            .as_ref()
+            .filter(|flush| flush.peek().is_none())
+            .cloned()
+    }
+
     /// Fetch a token for `room` from a Cubie server.
     pub fn join(
         &self,
@@ -548,7 +581,7 @@ impl Engine {
         // a call connected before the goodbye below finishes has its own.
         // LiveKit spawns tokio tasks internally; UI threads have no runtime.
         let _rt = self.rt().enter();
-        let (room, audio, screen, camera, recorder, transcribing, outgoing) = {
+        let (room, audio, screen, camera, recorder, transcribing, outgoing, traffic) = {
             let mut s = self.state.lock();
             // Not a word more from you, from now: the goodbye below can
             // take seconds, and the next call may have the microphone by then.
@@ -556,6 +589,7 @@ impl Engine {
                 mic.mute();
             }
             forget_call(&mut s);
+            let traffic = s.traffic.is_some().then_some(s.connection);
             // Forget goodbyes already said. `peek` would only see ones
             // something awaited, so poll them.
             s.closing.retain(|c| c.clone().now_or_never().is_none());
@@ -567,10 +601,21 @@ impl Engine {
                 s.recorder.take(),
                 take_transcribing(&mut s),
                 std::mem::take(&mut s.transcript_sends),
+                traffic,
             )
         };
         stop_taking_in(transcribing.as_ref().map(|(_, t)| t), recorder.as_ref());
         let events = self.events.clone();
+        let flush = traffic.zip(room.as_ref()).map(|(connection, room)| {
+            let room = room.clone();
+            let state = self.state.clone();
+            self.tasks
+                .spawn(async move { traffic::finish(&room, &state, connection).await })
+                .map(|_| ())
+                .boxed()
+                .shared()
+        });
+        let traffic_flush = flush.clone();
         let closing = self.tasks.spawn(async move {
             let started = Instant::now();
             // Your screen goes first, without waiting for the goodbye: if
@@ -589,6 +634,9 @@ impl Engine {
                 },
                 finish_recording(recorder, &events, false),
                 async {
+                    if let Some(flush) = flush {
+                        flush.await;
+                    }
                     if let Some(room) = room {
                         let _ = room.close().await;
                     }
@@ -605,7 +653,11 @@ impl Engine {
             drop(audio);
         });
         let closing = closing.map(|_| ()).boxed().shared();
-        self.state.lock().closing.push(closing);
+        let mut s = self.state.lock();
+        if traffic_flush.is_some() {
+            s.traffic_flush = traffic_flush;
+        }
+        s.closing.push(closing);
     }
 
     /// `identity` is you, now or as you were before joining again: the
@@ -2331,6 +2383,9 @@ async fn connect(
         let mut s = state.lock();
         if s.connection == connection {
             s.room = Some(room.clone());
+            if let Some(traffic) = &mut s.traffic {
+                traffic.new_connection(room.maybe_sid().map(Into::into));
+            }
             s.audio = audio.clone();
             s.poke_key = join.poke_key.clone();
             s.mine
@@ -2450,7 +2505,12 @@ async fn connect(
         });
     }
 
-    while let Some(event) = room_events.recv().await {
+    let traffic = traffic::sample(&room, &state, connection);
+    tokio::pin!(traffic);
+    while let Some(event) = tokio::select! {
+        event = room_events.recv() => event,
+        () = &mut traffic => None,
+    } {
         // You left (or joined another call on this engine): the rest of
         // this room's events are no one's business.
         if state.lock().connection != connection {
@@ -2505,6 +2565,15 @@ async fn connect(
             _ => Vec::new(),
         };
         match &event {
+            RoomEvent::RoomUpdated { .. } => {
+                let mut s = state.lock();
+                if s.connection == connection
+                    && let Some(traffic) = &mut s.traffic
+                {
+                    traffic.backfill_room_sid(&room);
+                }
+            }
+            RoomEvent::Disconnected { .. } => traffic::finish(&room, &state, connection).await,
             RoomEvent::DataReceived {
                 payload,
                 topic: Some(topic),
