@@ -169,20 +169,26 @@ const STEP = (name, go) => {
   return { at: 'joining', error };
 };
 
+// The call's buttons are icons and go by their labels; older builds (and
+// production until it has them) say "Mic on" and the like in their text.
+const MIC = ['Mute', 'Unmute', 'Mic on', 'Mic off'];
+const CAMERA = ['Turn camera off', 'Turn camera on', 'Camera on', 'Camera off'];
 const PRESS = (labels) => {
+  const said = (b) => b.getAttribute('aria-label') || b.textContent.trim();
   const buttons = [...document.querySelectorAll('button')];
-  const button = buttons.find((b) => labels.includes(b.textContent.trim()));
-  if (!button || !buttons.some((b) => b.textContent.trim() === 'Leave')) return 'not in a call';
+  const button = buttons.find((b) => labels.includes(said(b)));
+  if (!button || !buttons.some((b) => said(b) === 'Leave')) return 'not in a call';
+  const was = said(button);
   button.click();
-  return `was "${button.textContent.trim()}"`;
+  return `was "${was}"`;
 };
 
 const STATUS = () => {
-  const texts = [...document.querySelectorAll('button')].map((b) => b.textContent.trim());
+  const texts = [...document.querySelectorAll('button')].map((b) => b.getAttribute('aria-label') || b.textContent.trim());
   // The page before the call has mic and camera buttons too; only a call has Leave.
   if (!texts.includes('Leave')) return `not in a call (${document.querySelector('h1')?.textContent ?? '?'})`;
-  const one = (labels) => texts.find((t) => labels.includes(t));
-  return `in the call, ${one(['Mic on', 'Mic off'])}, ${one(['Camera on', 'Camera off'])}`;
+  const on = (yes) => yes.some((t) => texts.includes(t)) ? 'on' : 'off';
+  return `in the call, mic ${on(['Mute', 'Mic on'])}, camera ${on(['Turn camera off', 'Camera on'])}`;
 };
 
 // ---- commands ----------------------------------------------------------
@@ -285,9 +291,9 @@ try {
   if (command === 'join' && rest.length) {
     await joinAll(rest[0], rest.length > 1 ? rest.slice(1) : ['Anna', 'Lee', 'Mia']);
   } else if (command === 'mic' && rest.length) {
-    await each(rest, (p) => p.run(PRESS, ['Mic on', 'Mic off']));
+    await each(rest, (p) => p.run(PRESS, MIC));
   } else if (command === 'camera' && rest.length) {
-    await each(rest, (p) => p.run(PRESS, ['Camera on', 'Camera off']));
+    await each(rest, (p) => p.run(PRESS, CAMERA));
   } else if (command === 'status') {
     await each([], (p) => p.run(STATUS));
   } else if (command === 'leave') {

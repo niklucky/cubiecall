@@ -17,6 +17,13 @@ export const validEmail = (value: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v
 export function problem(e: unknown): string {
   return e instanceof ApiError ? e.message : 'Can’t reach Cubie. Check your connection and try again.';
 }
+/** A room's address to send people, on the current domain (not the old one). */
+export function roomLink(id: string): string {
+  const origin = location.origin === import.meta.env.VITE_CUBIE_LEGACY_URL
+    ? import.meta.env.VITE_CUBIE_PUBLIC_URL || location.origin
+    : location.origin;
+  return `${origin}/?room=${encodeURIComponent(id)}`;
+}
 export async function copy(text: string): Promise<boolean> {
   try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
 }
