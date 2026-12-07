@@ -1,5 +1,9 @@
 <script lang="ts">
+  import Face from './Face.svelte';
+  import Icon from './Icon.svelte';
   import Lobby from './Lobby.svelte';
+  import { arrange } from './layout';
+  import { copy, firstName, hue, roomLink } from './ui';
   import type { JoinOptions } from './media';
   import { videoTrack } from './video';
   import {
@@ -56,7 +60,18 @@
   let recordedBy = $state<{ name: string; screen: boolean } | null>(null);
   let transcribedBy = $state<{ identity: string; name: string } | null>(null);
   let lines = $state<Line[]>([]);
-  let transcriptOpen = $state(false);
+  // The side panel (a sheet on a phone), and the share button's menu.
+  let panel = $state<'' | 'people' | 'transcript'>('');
+  let shareMenu = $state(false);
+  let copied = $state(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  // Who spoke last, other than you: past six people they get the stage.
+  let lastSpeaker = $state('');
+  let stageW = $state(0);
+  let stageH = $state(0);
+  let joinedAt = $state(0);
+  let now = $state(0);
+  const canShare = typeof navigator !== 'undefined' && !!navigator.mediaDevices?.getDisplayMedia;
   let transcriptEl = $state<HTMLElement | undefined>();
   let transcribers = new Transcribers();
   // Someone wants you in another call: until you answer, or it ends.
@@ -73,7 +88,6 @@
   // what became of your pokes.
   let people = $state<Person[]>([]);
   let absent = $state<(Person & { away: boolean })[]>([]);
-  let pokeOpen = $state(false);
   let poked = $state<Record<string, string>>({});
   // When each of those goes off screen again.
   const pokedTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -81,6 +95,8 @@
   const refresh = () => {
     if (!room) return;
     tiles = collectTiles(room);
+    const speaker = tiles.find((t) => t.speaking && !t.isLocal && !t.away);
+    if (speaker) lastSpeaker = speaker.identity;
     absent = notHere(
       people,
       [...room.remoteParticipants.values()].map((p) => ({ identity: p.identity, away: !!p.attributes[AWAY_ATTRIBUTE] })),
@@ -92,8 +108,9 @@
     transcribers.update(room);
     const before = transcribedBy;
     transcribedBy = transcriber(room);
-    // The transcript opens for everyone when it starts.
-    if (transcribedBy && !before) transcriptOpen = true;
+    // The transcript opens for everyone when it starts (beside the call;
+    // a phone has no room beside it, so there it waits for a tap).
+    if (transcribedBy && !before && !panel && matchMedia('(min-width: 721px)').matches) panel = 'transcript';
   };
 
   // Follows the newest line while you're at the bottom.
@@ -143,7 +160,9 @@
           room = undefined;
           tiles = [];
           lines = [];
-          transcriptOpen = false;
+          panel = '';
+          shareMenu = false;
+          lastSpeaker = '';
           showPoke(null);
           // The next call starts with nothing of this one's pokes.
           people = [];
@@ -151,7 +170,6 @@
           poked = {};
           pokedTimers.forEach((timer) => clearTimeout(timer));
           pokedTimers.clear();
-          pokeOpen = false;
           status = 'idle';
         })
         .on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
@@ -189,6 +207,7 @@
       await r.connect(url, token);
       room = r;
       status = 'connected';
+      joinedAt = now = Date.now();
       refresh();
       void loadPeople();
       // The preview has released its tracks. Reopen only the selected devices,
@@ -327,6 +346,7 @@
   }
 
   async function share(preset: ScreenSharePreset) {
+    shareMenu = false;
     if (!room) return;
     try {
       if (sharing) await room.localParticipant.setScreenShareEnabled(false);
@@ -340,6 +360,7 @@
   }
 
   async function stopShare() {
+    shareMenu = false;
     await room?.localParticipant.setScreenShareEnabled(false);
     sharing = null;
     refresh();
@@ -359,10 +380,55 @@
     else video?.webkitEnterFullscreen?.();
   }
 
-  const cols = $derived(Math.max(1, Math.ceil(Math.sqrt(tiles.length))));
 
+  // Room under your tile for the invitation while you're alone.
+  const ALONE_FOOTER = 132;
+  const layout = $derived(arrange(tiles, lastSpeaker, stageW, stageH, ALONE_FOOTER));
+  const aloneBox = $derived(layout.mode === 'alone' ? layout.boxes.values().next().value : undefined);
+  const inCall = $derived(tiles.filter((t) => !t.isScreen));
+  const hasTranscript = $derived(!!transcribedBy || lines.length > 0);
 
+  // The call's time, ticking only while there is a call.
+  $effect(() => {
+    if (status !== 'connected') return;
+    const timer = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(timer);
+  });
+  const elapsed = $derived.by(() => {
+    const s = Math.max(0, Math.floor((now - joinedAt) / 1000));
+    const h = Math.floor(s / 3600);
+    const mm = String(Math.floor(s / 60) % 60).padStart(h ? 2 : 1, '0');
+    return `${h ? `${h}:` : ''}${mm}:${String(s % 60).padStart(2, '0')}`;
+  });
+
+  function togglePanel(which: 'people' | 'transcript') {
+    panel = panel === which ? '' : which;
+    if (panel === 'people') void loadPeople();
+  }
+
+  async function invite() {
+    if (!(await copy(roomLink(roomName)))) return;
+    copied = true;
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copied = false), 2000);
+  }
+
+  function keydown(e: KeyboardEvent) {
+    if (e.key !== 'Escape' || document.fullscreenElement) return;
+    if (shareMenu) shareMenu = false;
+    else if (panel) panel = '';
+  }
+  // A click anywhere else closes the share menu.
+  function closeMenus(e: MouseEvent) {
+    if (shareMenu && !(e.target as Element).closest?.('.share')) shareMenu = false;
+  }
+
+  const px = (box: { x: number; y: number; w: number; h: number }) =>
+    `transform:translate(${box.x}px,${box.y}px);width:${box.w}px;height:${box.h}px`;
+  const faceSize = (box: { w: number; h: number }) => Math.round(Math.max(32, Math.min(112, Math.min(box.w, box.h) * 0.34)));
 </script>
+
+<svelte:window onkeydown={keydown} onclick={closeMenus} />
 
 <main class:call={status === 'connected'}>
   {#if switching}
@@ -370,168 +436,367 @@
   {:else if status !== 'connected'}
     <Lobby callError={error} {left} joining={status === 'joining'} onjoin={async (id, displayName, options, title) => { roomName = id; roomTitle = title; name = displayName; await join(options); }} />
   {:else}
-    <header>
-      <span class="call-title">In “{roomTitle}” as {name}</span>
-      {#if recordedBy}
-        <span class="rec">
-          ● {recordedBy.name} is recording this call{recordedBy.screen ? ' and their screen' : ''}
-        </span>
-      {/if}
-      {#if transcribedBy}
-        <span class="rec">● {transcribedBy.name}'s Mac is transcribing this call</span>
-      {/if}
-      {#if error}<span class="error">{error}</span>{/if}
+    <header class="titlebar">
+      <div class="title">
+        <b>{roomTitle}</b>
+        <span class="time">{elapsed}</span>
+      </div>
+      <div class="pills">
+        {#if recordedBy}
+          <span class="pill rec"><i></i>{firstName(recordedBy.name)} is recording{recordedBy.screen ? ' with screen' : ''}</span>
+        {/if}
+        {#if transcribedBy}
+          <button class="pill" onclick={() => togglePanel('transcript')}><Icon name="captions" size={13} />Transcribing</button>
+        {/if}
+        {#if sharing}
+          <span class="pill acc"><Icon name="share" size={13} />You're sharing</span>
+        {/if}
+      </div>
+      <button class="ghost invite" onclick={invite} title="Copy the call's link">
+        <Icon name={copied ? 'check' : 'user-plus'} size={15} /><span>{copied ? 'Link copied' : 'Invite'}</span>
+      </button>
     </header>
-    {#if poke}
-      <div class="poke" role="alert">
-        <span>{poke.from.split(' ')[0]} wants you in “{poke.roomName}”</span>
-        <button class="active" onclick={joinPoked}>Leave and join</button>
-        <button onclick={() => showPoke(null)}>Not now</button>
+
+    {#if error}
+      <div class="note bad" role="alert">
+        <span>{error}</span>
+        <button class="icon-btn" aria-label="Dismiss" onclick={() => (error = '')}><Icon name="x" size={15} /></button>
       </div>
     {/if}
+
     <div class="body">
-    <section class="grid" style:grid-template-columns="repeat({cols}, 1fr)">
-      {#each tiles as tile (tile.id)}
-        <div
-          class="tile"
-          class:speaking={tile.speaking && !tile.away}
-          class:away={tile.away}
-          role="figure"
-          ondblclick={tile.isScreen ? (e) => fullscreen(e.currentTarget) : undefined}
-        >
-          {#if tile.track}
-            <video
-              use:videoTrack={tile.track}
-              autoplay
-              playsinline
-              muted
-              class:mirror={tile.isLocal && !tile.isScreen}
-              class:contain={tile.isScreen}
-            ></video>
-          {/if}
-          <span class="label">{tile.name}{tile.isLocal ? ' (you)' : ''}{tile.isScreen ? ' · screen' : ''}{tile.away ? ' · away' : ''}</span>
-          {#if tile.isScreen && !tile.isLocal}
-            <button
-              class="expand"
-              title="Fullscreen"
-              aria-label="Fullscreen"
-              onclick={(e) => fullscreen(e.currentTarget.parentElement!)}>⤢</button>
-          {/if}
-        </div>
-      {/each}
-    </section>
-    {#if transcriptOpen}
-      <aside class="transcript">
-        <div class="transcript-head">
-          <strong>Transcript</strong>
-          <span class="muted">
-            {transcribedBy ? `On ${transcribedBy.name}'s Mac` : 'Stopped'}
-          </span>
-          {#if transcribedBy}
-            <button onclick={stopTranscript}>Stop for everyone</button>
-          {/if}
-          <button aria-label="Close" onclick={() => (transcriptOpen = false)}>×</button>
-        </div>
-        <div class="lines" bind:this={transcriptEl}>
-          {#if lines.length === 0}
-            <p class="muted empty">
-              {transcribedBy ? 'What anyone says shows up here.' : 'Nobody transcribes this call. Start it from the Cubie app for Mac.'}
-            </p>
-          {/if}
-          {#each lines as line, i (line.key)}
-            <div class="said" class:mine={line.mine}>
-              {#if i === 0 || lines[i - 1].speaker !== line.speaker}
-                <span class="who">{line.mine ? '' : `${line.name.split(' ')[0]} · `}{clock(line.atMs)}</span>
-              {/if}
-              <span class="bubble" class:draft={!line.done}>{line.text}</span>
-            </div>
-          {/each}
-        </div>
-      </aside>
-    {/if}
-    </div>
-    {#if pokeOpen && absent.length > 0}
-      <div class="pokes">
-        <span class="muted">Not in the call. A poke reaches someone who is in another call.</span>
-        {#each absent as person (person.id)}
-          <div class="person">
-            <span>{person.name}{person.away ? ' · away' : ''}</span>
-            {#if poked[person.id]}
-              <span class="muted" aria-live="polite">{poked[person.id]}</span>
-            {:else}
-              <button onclick={() => pokeSomeone(person)}>Poke</button>
+      <section class="stage" bind:clientWidth={stageW} bind:clientHeight={stageH} aria-label="Call">
+        {#each tiles as tile (tile.id)}
+          {@const box = layout.boxes.get(tile.id)}
+          <div
+            class="tile"
+            class:screen={tile.isScreen}
+            class:speaking={tile.speaking && !tile.away && !tile.isScreen}
+            class:away={tile.away}
+            class:small={!!box && box.w < 200}
+            hidden={!box}
+            style={box ? px(box) : undefined}
+            role="figure"
+            aria-label={tile.isScreen ? `${tile.name}'s screen` : tile.name}
+            ondblclick={tile.isScreen ? (e) => fullscreen(e.currentTarget) : undefined}
+          >
+            {#if tile.track}
+              <video
+                use:videoTrack={tile.track}
+                autoplay
+                playsinline
+                muted
+                class:mirror={tile.isLocal && !tile.isScreen}
+                class:contain={tile.isScreen}
+              ></video>
+            {:else if box}
+              <div class="avatar" style:--h={hue(tile.name.trim())}><Face name={tile.name} size={faceSize(box)} /></div>
+            {/if}
+            <span class="label">
+              {#if tile.isScreen}<Icon name="share" size={12} />
+              {:else if tile.away}<Icon name="moon" size={12} />
+              {:else if tile.muted}<span class="off"><Icon name="mic-off" size={12} /></span>{/if}
+              <span class="who">{tile.isLocal ? (tile.isScreen ? 'Your screen' : 'You') : tile.isScreen ? `${firstName(tile.name)}'s screen` : tile.name}</span>
+              {#if tile.away}<span class="dim">away</span>{/if}
+            </span>
+            {#if tile.isScreen && !tile.isLocal}
+              <button class="expand icon-btn" title="Fullscreen" aria-label="Fullscreen"
+                onclick={(e) => fullscreen(e.currentTarget.parentElement!)}><Icon name="expand" size={15} /></button>
             {/if}
           </div>
         {/each}
+        {#if layout.more}
+          <button class="tile more" style={px(layout.more)} onclick={() => togglePanel('people')}>+{layout.more.n}</button>
+        {/if}
+        {#if aloneBox}
+          <div class="alone" style:top="{aloneBox.y + aloneBox.h + 20}px">
+            <b>Waiting for others</b>
+            <span>Send them the link to this call.</span>
+            <button class="primary" onclick={invite}>
+              <Icon name={copied ? 'check' : 'copy'} size={15} />{copied ? 'Link copied' : 'Copy link'}
+            </button>
+          </div>
+        {/if}
+        {#if poke}
+          <div class="poke" role="alert">
+            <Face name={poke.from} size={32} />
+            <span><b>{firstName(poke.from)}</b> wants you in “{poke.roomName}”</span>
+            <div class="row">
+              <button class="ghost" onclick={() => showPoke(null)}>Not now</button>
+              <button class="primary" onclick={joinPoked}>Leave and join</button>
+            </div>
+          </div>
+        {/if}
+      </section>
+
+      {#if panel}
+        <button class="scrim" aria-label="Close" tabindex="-1" onclick={() => (panel = '')}></button>
+        <aside class="panel">
+          <div class="tabs" role="tablist">
+            <button role="tab" aria-selected={panel === 'people'} onclick={() => (panel = 'people')}>
+              People <span class="n">{inCall.length}</span>
+            </button>
+            {#if hasTranscript}
+              <button role="tab" aria-selected={panel === 'transcript'} onclick={() => (panel = 'transcript')}>Transcript</button>
+            {/if}
+            <span class="sp"></span>
+            <button class="icon-btn" aria-label="Close" onclick={() => (panel = '')}><Icon name="x" size={16} /></button>
+          </div>
+          {#if panel === 'people'}
+            <div class="scroll">
+              {#each inCall as person (person.id)}
+                <div class="person" class:away={person.away}>
+                  <Face name={person.name} size={28} />
+                  <span class="name">{person.name}{person.isLocal ? ' (you)' : ''}{person.away ? ' · away' : ''}</span>
+                  <span class="mic" class:off={person.muted}><Icon name={person.muted ? 'mic-off' : 'mic'} size={15} /></span>
+                </div>
+              {/each}
+              {#if absent.length > 0}
+                <h4>Not in the call</h4>
+                <p class="hint">A poke reaches someone who is in another call.</p>
+                {#each absent as person (person.id)}
+                  <div class="person">
+                    <Face name={person.name} size={28} />
+                    <span class="name">{person.name}{person.away ? ' · away' : ''}</span>
+                    {#if poked[person.id]}
+                      <span class="status" aria-live="polite">{poked[person.id]}</span>
+                    {:else}
+                      <button class="small-btn" onclick={() => pokeSomeone(person)}>Poke</button>
+                    {/if}
+                  </div>
+                {/each}
+              {/if}
+            </div>
+            <div class="panel-foot">
+              <button class="copylink" onclick={invite} title="Copy">
+                <span>{roomLink(roomName).replace(/^https?:\/\//, '')}</span>
+                <Icon name={copied ? 'check' : 'copy'} size={14} />
+              </button>
+              <a href={`/?manage=${encodeURIComponent(roomName)}`} target="_blank" rel="noopener noreferrer">Room access</a>
+            </div>
+          {:else}
+            <div class="transcript-head">
+              {#if transcribedBy}<i class="live"></i>{/if}
+              <span>{transcribedBy ? `On ${firstName(transcribedBy.name)}'s Mac` : 'Stopped'}</span>
+              {#if transcribedBy}
+                <button class="small-btn" onclick={stopTranscript}>Stop for everyone</button>
+              {/if}
+            </div>
+            <div class="scroll lines" bind:this={transcriptEl}>
+              {#if lines.length === 0}
+                <p class="hint empty">
+                  {transcribedBy ? 'What anyone says shows up here.' : 'Nobody transcribes this call. Start it from the Cubie app for Mac.'}
+                </p>
+              {/if}
+              {#each lines as line, i (line.key)}
+                <div class="said" class:mine={line.mine}>
+                  {#if i === 0 || lines[i - 1].speaker !== line.speaker}
+                    <span class="when">{line.mine ? '' : `${firstName(line.name)} · `}{clock(line.atMs)}</span>
+                  {/if}
+                  <span class="bubble" class:draft={!line.done}>{line.text}</span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </aside>
+      {/if}
+    </div>
+
+    <footer class="bar">
+      <div class="group">
+        <button class="tb" class:off={!micOn} onclick={toggleMic}
+          aria-label={micOn ? 'Mute' : 'Unmute'} title={micOn ? 'Mute' : 'Unmute'} aria-pressed={!micOn}>
+          <Icon name={micOn ? 'mic' : 'mic-off'} size={20} />
+        </button>
+        <button class="tb" class:off={!camOn} onclick={toggleCam}
+          aria-label={camOn ? 'Turn camera off' : 'Turn camera on'} title={camOn ? 'Turn camera off' : 'Turn camera on'} aria-pressed={!camOn}>
+          <Icon name={camOn ? 'video' : 'video-off'} size={20} />
+        </button>
+        {#if canShare}
+          <div class="share">
+            <button class="tb" class:acc={!!sharing} onclick={() => (shareMenu = !shareMenu)}
+              aria-label="Share screen" title={sharing ? 'Sharing your screen' : 'Share screen'} aria-haspopup="menu" aria-expanded={shareMenu}>
+              <Icon name="share" size={20} />
+            </button>
+            {#if shareMenu}
+              <div class="popup" role="menu">
+                <div class="popup-h">Share your screen for</div>
+                {#each PRESETS as preset (preset.fps)}
+                  <button role="menuitemradio" aria-checked={sharing?.fps === preset.fps} onclick={() => share(preset)}>
+                    <span class="ck">{#if sharing?.fps === preset.fps}<Icon name="check" size={14} />{/if}</span>
+                    <span>{preset.mode === 'text' ? 'Text and slides' : 'Video and motion'}</span>
+                    <span class="sp"></span><span class="dim">{preset.fps} fps</span>
+                  </button>
+                {/each}
+                {#if sharing}
+                  <div class="popup-sep"></div>
+                  <button role="menuitem" class="stop" onclick={stopShare}><span class="ck"></span>Stop sharing</button>
+                {/if}
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
-    {/if}
-    <footer>
-      <button class:active={micOn} onclick={toggleMic}>{micOn ? 'Mic on' : 'Mic off'}</button>
-      <button class:active={camOn} onclick={toggleCam}>{camOn ? 'Camera on' : 'Camera off'}</button>
-      <span class="muted">Share:</span>
-      {#each PRESETS as preset (preset.fps)}
-        <button class:active={sharing?.fps === preset.fps} onclick={() => share(preset)}>
-          {presetLabel(preset)}
+      <div class="group">
+        <button class="tb" class:sel={panel === 'people'} onclick={() => togglePanel('people')}
+          aria-label="People" title="People" aria-pressed={panel === 'people'}>
+          <Icon name="users" size={20} />
         </button>
-      {/each}
-      {#if sharing}<button onclick={stopShare}>Stop sharing</button>{/if}
-      {#if transcribedBy || lines.length > 0}
-        <button class:active={transcriptOpen} onclick={() => (transcriptOpen = !transcriptOpen)}>
-          Transcript
-        </button>
-      {/if}
-      {#if absent.length > 0}
-        <button class:active={pokeOpen} onclick={() => { pokeOpen = !pokeOpen; if (pokeOpen) void loadPeople(); }}>
-          Poke…
-        </button>
-      {/if}
-      <a href={`/?manage=${roomName}`} target="_blank" rel="noopener noreferrer">Room access</a>
-      <button class="danger" onclick={leave}>Leave</button>
+        {#if hasTranscript}
+          <button class="tb" class:sel={panel === 'transcript'} onclick={() => togglePanel('transcript')}
+            aria-label="Transcript" title="Transcript" aria-pressed={panel === 'transcript'}>
+            <Icon name="captions" size={20} />
+          </button>
+        {/if}
+      </div>
+      <button class="leave" onclick={leave} title="Leave the call">
+        <Icon name="phone-off" size={18} /><span>Leave</span>
+      </button>
     </footer>
   {/if}
 </main>
 
 <style>
+  /* The call is dark, as the Mac app's call window is (docs/UI.md). Nothing
+     here blurs or animates over video: every frame would pay for it. */
   main { height: 100%; display: flex; flex-direction: column; }
-  header { display: flex; justify-content: space-between; padding: 8px 16px; border-bottom: 1px solid #262a33; }
-  .call-title { min-width: 0; overflow-wrap: anywhere; }
-  .body { flex: 1; display: flex; min-height: 0; }
-  .grid { flex: 1; display: grid; gap: 8px; padding: 8px; min-height: 0; grid-auto-rows: 1fr; }
-  .transcript { width: 320px; display: flex; flex-direction: column; border-left: 1px solid #262a33; min-height: 0; }
-  .transcript-head { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #262a33; }
-  .transcript-head .muted { margin-left: 0; flex: 1; min-width: 0; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .transcript-head button { white-space: nowrap; }
-  .transcript-head button { padding: 2px 8px; font-size: 12px; }
-  .lines { flex: 1; overflow-y: auto; padding: 4px 12px 12px; }
-  .empty { text-align: center; font-size: 12px; margin-top: 24px; }
-  .said { display: flex; flex-direction: column; align-items: flex-start; margin-top: 3px; }
-  .said.mine { align-items: flex-end; }
-  .who { font-size: 11px; color: #676d78; margin: 8px 4px 3px; }
-  .bubble { max-width: 86%; padding: 6px 10px; border-radius: 12px; background: #22242b; line-height: 18px; font-size: 13px; }
-  .mine .bubble { background: rgb(79 140 255 / 28%); }
-  .bubble.draft { color: #9ba1ac; }
-  .tile { position: relative; background: #1b1e25; border-radius: 8px; overflow: hidden; border: 2px solid transparent; min-height: 0; }
-  .tile.speaking { border-color: #3fb950; }
-  .tile.away { opacity: 0.45; }
+  .call {
+    --stage: #0e0f12; --raised: #1d1f25; --raised2: #2a2d35; --hover: rgb(255 255 255 / 7%);
+    --line: rgb(255 255 255 / 8%); --text: #f2f3f5; --dim: #9ba1ac; --faint: #676d78;
+    --accent: #4f8cff; --live: #3fd07a; --danger: #e5484d; --rec: #ff453a;
+    color-scheme: dark; background: var(--stage); color: var(--text); font-size: 14px;
+    padding: 0 0 env(safe-area-inset-bottom);
+  }
+  :where(.call) button { font: inherit; color: inherit; border: 0; background: none; padding: 0; cursor: pointer; }
+  :where(.call) button:focus-visible, :where(.call) a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .switching { margin: auto; color: #9aa3b2; }
-  .poke { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 8px 16px; background: rgb(79 140 255 / 16%); }
-  .pokes { display: flex; flex-direction: column; gap: 6px; align-items: center; padding: 8px 16px; border-top: 1px solid #262a33; }
-  .pokes .muted { margin-left: 0; font-size: 12px; }
-  .person { display: flex; gap: 12px; align-items: center; }
+
+  /* Title bar */
+  .titlebar { flex: none; display: flex; align-items: center; gap: 12px; height: 52px; padding: 0 12px 0 18px; }
+  .title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+  .title b { font-size: 15px; font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .time { color: var(--dim); font-size: 13px; font-variant-numeric: tabular-nums; }
+  .pills { flex: 1; display: flex; gap: 6px; min-width: 0; overflow: hidden; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; background: var(--raised); color: var(--dim); }
+  .pill.rec { color: var(--rec); background: color-mix(in srgb, var(--rec) 14%, transparent); }
+  .pill.rec i { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+  .pill.acc { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
+  .ghost { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border-radius: 10px; background: var(--raised); font-weight: 600; font-size: 13px; white-space: nowrap; }
+  .ghost:hover { background: var(--raised2); }
+  .primary { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 36px; padding: 0 16px; border-radius: 10px; background: var(--accent); color: #fff; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+  .primary:hover { filter: brightness(1.08); }
+  .icon-btn { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--dim); }
+  .icon-btn:hover { background: var(--hover); color: var(--text); }
+  .note { flex: none; display: flex; align-items: center; gap: 8px; margin: 0 12px 8px; padding: 6px 6px 6px 14px; border-radius: 10px; font-size: 13px; }
+  .note span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .note.bad { background: color-mix(in srgb, var(--danger) 16%, transparent); color: #ffb4ae; }
+
+  /* Stage: tiles are placed by `arrange` and only ever moved. */
+  .body { flex: 1; display: flex; min-height: 0; position: relative; }
+  .stage { flex: 1; position: relative; min-width: 0; margin: 0 12px; overflow: hidden; }
+  .tile { position: absolute; left: 0; top: 0; border-radius: 14px; overflow: hidden; background: var(--raised); contain: strict; }
+  .tile[hidden] { display: none; }
+  .tile::after { content: ''; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 3px var(--live); opacity: 0; transition: opacity 0.2s; pointer-events: none; }
+  .tile.speaking::after { opacity: 1; }
+  .tile.away { opacity: 0.45; }
+  .tile.screen { background: #000; }
+  .avatar { position: absolute; inset: 0; display: grid; place-items: center; background: radial-gradient(circle at 50% 45%, hsl(var(--h) 30% 30% / 0.6), transparent 70%); }
   video { width: 100%; height: 100%; object-fit: cover; display: block; }
   video.contain { object-fit: contain; }
   video.mirror { transform: scaleX(-1); }
-  .label { position: absolute; left: 8px; bottom: 8px; padding: 2px 8px; border-radius: 4px; background: rgb(0 0 0 / 55%); }
-  .expand { position: absolute; top: 8px; right: 8px; padding: 2px 8px; border: 0; border-radius: 4px; background: rgb(0 0 0 / 55%); color: #fff; font-size: 16px; }
-  .tile:fullscreen { border: 0; border-radius: 0; background: #000; }
+  .label { position: absolute; left: 8px; bottom: 8px; max-width: calc(100% - 16px); display: flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 8px; background: rgb(10 11 14 / 70%); color: #fff; font-size: 12px; font-weight: 600; }
+  .label .who { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .label .off { display: grid; color: #ff8a80; }
+  .label .dim { color: var(--dim); font-weight: 500; }
+  .small .label { left: 6px; bottom: 6px; height: 20px; padding: 0 7px; font-size: 11px; }
+  .expand { position: absolute; top: 8px; right: 8px; background: rgb(10 11 14 / 70%); color: #fff; opacity: 0; transition: opacity 0.15s; }
+  .tile:hover .expand, .expand:focus-visible { opacity: 1; }
+  @media (hover: none) { .expand { opacity: 1; } }
+  .tile:fullscreen { border-radius: 0; background: #000; }
   .tile:fullscreen video { object-fit: contain; }
-  footer { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: center; padding: 12px; }
-  .muted { color: #9aa3b2; margin-left: 12px; }
-  .error { color: #ff7b72; }
-  .rec { color: #ff6b61; font-weight: 600; }
-  @media (max-width: 640px) {
-    .grid { grid-template-columns: 1fr !important; }
-    .body { flex-direction: column; }
-    .transcript { width: auto; max-height: 40vh; border-left: 0; border-top: 1px solid #262a33; }
+  .more { display: grid; place-items: center; font-size: 20px; font-weight: 650; color: var(--dim); background: var(--raised); }
+  .more:hover { background: var(--raised2); color: var(--text); }
+  .alone { position: absolute; left: 0; right: 0; display: flex; flex-direction: column; align-items: center; gap: 4px; text-align: center; }
+  .alone b { font-size: 16px; font-weight: 650; }
+  .alone span { color: var(--dim); font-size: 13.5px; margin-bottom: 10px; }
+  .poke { position: absolute; top: 8px; left: 50%; transform: translateX(-50%); z-index: 3; width: max-content; max-width: calc(100% - 16px); display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 10px 12px; padding: 10px 10px 10px 12px; border-radius: 16px; background: var(--raised2); box-shadow: 0 12px 32px rgb(0 0 0 / 45%), inset 0 0 0 0.5px rgb(255 255 255 / 12%); }
+  .poke > span { min-width: 0; overflow-wrap: anywhere; }
+  .poke .row { display: flex; gap: 8px; }
+  .poke .ghost { background: rgb(255 255 255 / 8%); }
+
+  /* Side panel */
+  .panel { flex: none; width: 320px; display: flex; flex-direction: column; min-height: 0; margin: 0 12px 0 0; border-radius: 14px; background: var(--raised); }
+  .scrim { display: none; }
+  .tabs { flex: none; display: flex; align-items: center; gap: 4px; height: 48px; padding: 0 8px 0 10px; border-bottom: 1px solid var(--line); }
+  .tabs [role='tab'] { height: 32px; padding: 0 10px; border-radius: 8px; color: var(--dim); font-weight: 600; font-size: 13px; }
+  .tabs [role='tab']:hover { color: var(--text); }
+  .tabs [role='tab'][aria-selected='true'] { background: var(--hover); color: var(--text); }
+  .n { color: var(--faint); font-weight: 500; margin-left: 2px; }
+  .sp { flex: 1; }
+  .scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 8px 14px 12px; }
+  .person { display: flex; align-items: center; gap: 10px; min-height: 44px; }
+  .person.away { opacity: 0.5; }
+  .person .name { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .person .mic { display: grid; color: var(--faint); }
+  .person .mic.off { color: #ff8a80; }
+  .person .status { max-width: 50%; font-size: 12px; color: var(--dim); text-align: right; }
+  h4 { margin: 18px 0 2px; font-size: 12px; font-weight: 600; color: var(--faint); letter-spacing: 0.02em; }
+  .hint { margin: 0 0 4px; color: var(--faint); font-size: 12.5px; line-height: 1.4; }
+  .small-btn { flex: none; height: 28px; padding: 0 12px; border-radius: 999px; background: var(--raised2); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+  .small-btn:hover { background: #363a44; }
+  .panel-foot { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 12px 14px 14px; border-top: 1px solid var(--line); font-size: 13px; }
+  .copylink { display: flex; align-items: center; gap: 8px; height: 36px; padding: 0 12px; border-radius: 10px; background: var(--stage); color: var(--dim); text-align: left; }
+  .copylink span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .copylink:hover { color: var(--text); }
+  .panel-foot a { color: var(--accent); text-decoration: none; font-weight: 550; align-self: flex-start; }
+  .panel-foot a:hover { text-decoration: underline; }
+  .transcript-head { flex: none; display: flex; align-items: center; gap: 8px; padding: 10px 14px 4px; color: var(--dim); font-size: 12.5px; }
+  .transcript-head span { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .live { width: 7px; height: 7px; border-radius: 50%; background: var(--rec); flex: none; }
+  .empty { text-align: center; margin-top: 24px; }
+  .said { display: flex; flex-direction: column; align-items: flex-start; margin-top: 3px; }
+  .said.mine { align-items: flex-end; }
+  .when { font-size: 11px; color: var(--faint); margin: 10px 4px 3px; }
+  .bubble { max-width: 86%; padding: 6px 11px; border-radius: 14px; background: var(--raised2); line-height: 19px; font-size: 13.5px; overflow-wrap: anywhere; }
+  .mine .bubble { background: color-mix(in srgb, var(--accent) 30%, var(--raised)); }
+  .bubble.draft { color: var(--dim); }
+
+  /* Toolbar */
+  .bar { flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 12px; }
+  .group { display: flex; gap: 6px; padding: 5px; border-radius: 999px; background: var(--raised); }
+  .tb { position: relative; width: 44px; height: 44px; border-radius: 50%; display: grid; place-items: center; background: var(--raised2); }
+  .tb:hover { background: #363a44; }
+  .tb.off { background: var(--text); color: #c22a2f; }
+  .tb.off:hover { background: #fff; }
+  .tb.acc { background: var(--accent); color: #fff; }
+  .tb.sel { background: var(--text); color: var(--stage); }
+  .leave { display: inline-flex; align-items: center; gap: 8px; height: 54px; padding: 0 22px 0 18px; border-radius: 999px; background: var(--danger); color: #fff; font-weight: 650; }
+  .leave:hover { filter: brightness(1.1); }
+  .share { position: relative; }
+  .popup { position: absolute; bottom: calc(100% + 14px); left: 50%; transform: translateX(-50%); z-index: 4; width: 250px; padding: 6px; border-radius: 14px; background: var(--raised2); box-shadow: 0 16px 40px rgb(0 0 0 / 50%), inset 0 0 0 0.5px rgb(255 255 255 / 12%); font-size: 13px; }
+  .popup-h { padding: 6px 8px 4px; font-size: 11.5px; font-weight: 600; color: var(--dim); }
+  .popup button { display: flex; align-items: center; gap: 8px; width: 100%; height: 34px; padding: 0 10px 0 6px; border-radius: 8px; text-align: left; }
+  .popup button:hover { background: var(--accent); color: #fff; }
+  .popup button:hover .dim { color: rgb(255 255 255 / 80%); }
+  .popup .ck { width: 16px; display: grid; place-items: center; }
+  .popup .dim { color: var(--dim); font-variant-numeric: tabular-nums; }
+  .popup-sep { height: 1px; margin: 5px 4px; background: var(--line); }
+  .popup .stop { color: #ff8a80; }
+
+  @media (max-width: 720px) {
+    .titlebar { height: 48px; padding: 0 8px 0 14px; gap: 8px; }
+    .invite span, .pill:not(.rec) { display: none; }
+    .invite { width: 36px; padding: 0; justify-content: center; }
+    .stage { margin: 0 8px; }
+    .bar { gap: 8px; padding: 10px 8px; }
+    .group { gap: 4px; padding: 4px; }
+    .tb { width: 46px; height: 46px; }
+    .leave { width: 54px; padding: 0; justify-content: center; }
+    .leave span { display: none; }
+    /* The panel is a sheet over the call. */
+    .scrim { display: block; position: absolute; inset: 0; z-index: 5; background: rgb(0 0 0 / 50%); cursor: default; }
+    .panel { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; width: auto; height: min(70%, 520px); margin: 0; border-radius: 18px 18px 0 0; box-shadow: 0 -12px 40px rgb(0 0 0 / 40%); }
+    .tabs { height: 52px; }
   }
+  @media (prefers-reduced-motion: reduce) { .tile::after, .expand { transition: none; } }
 </style>

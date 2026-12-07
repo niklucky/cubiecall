@@ -54,10 +54,12 @@ export async function requestJoin(room: string) {
 
 export interface Tile {
   id: string;
+  identity: string;
   name: string;
   isLocal: boolean;
   isScreen: boolean;
   speaking: boolean;
+  muted: boolean;
   /** Stepped away into another call, without leaving this one. */
   away: boolean;
   track?: VideoTrack;
@@ -68,13 +70,18 @@ export function collectTiles(room: Room): Tile[] {
   const tiles: Tile[] = [];
   for (const p of people) {
     const base = {
+      identity: p.identity,
       name: p.name || p.identity,
       isLocal: p === room.localParticipant,
       speaking: p.isSpeaking,
+      muted: !p.isMicrophoneEnabled,
       away: !!p.attributes[AWAY_ATTRIBUTE],
     };
     const videos = [...p.videoTrackPublications.values()].filter((pub) => pub.track && !pub.isMuted);
-    if (videos.length === 0) tiles.push({ ...base, id: `p:${p.identity}`, isScreen: false });
+    // Someone sharing without a camera still has their face on the stage.
+    if (!videos.some((pub) => pub.source !== Track.Source.ScreenShare)) {
+      tiles.push({ ...base, id: `p:${p.identity}`, isScreen: false });
+    }
     for (const pub of videos) {
       tiles.push({
         ...base,

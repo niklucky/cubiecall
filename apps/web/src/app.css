@@ -21,13 +21,6 @@
 * { box-sizing: border-box; }
 html, body, #app { height: 100%; margin: 0; }
 
-/* The call screen (not part of the join and sign-in redesign). */
-.call { color-scheme: dark; background: #111318; color: #e6e6e6; font-size: 14px; }
-.call button { font: inherit; color: inherit; background: #2a2e37; border: 0; border-radius: 6px; padding: 6px 12px; cursor: pointer; }
-.call button:hover { opacity: 0.85; }
-.call button.active { background: #2f6feb; }
-.call button.danger { background: #8b2a2a; }
-
 /* Joining and signing in: one column, one question, one button. */
 .cw { flex: 1; min-height: 0; display: flex; flex-direction: column; align-items: center; padding: 18px 24px 28px; overflow-y: auto; }
 .brand { flex: none; display: flex; align-items: center; gap: 7px; font-size: 16px; font-weight: 650; letter-spacing: -0.02em; }

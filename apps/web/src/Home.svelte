@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, type CallRoom, type Principal, type RoomDetail } from './api';
-  import { copy, firstName, problem, validEmail } from './ui';
+  import { copy, firstName, problem, roomLink as link, validEmail } from './ui';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import RoomSettings from './RoomSettings.svelte';
@@ -12,10 +12,6 @@
       /** To a room's door. */ onroom: (id: string) => void;
       /** Straight into a call just made. */ onstart: (room: CallRoom) => void;
       onsignout: () => Promise<void> } = $props();
-  const origin = location.origin === import.meta.env.VITE_CUBIE_LEGACY_URL
-    ? import.meta.env.VITE_CUBIE_PUBLIC_URL || location.origin
-    : location.origin;
-  const link = (id: string) => `${origin}/?room=${id}`;
   let rooms = $state<CallRoom[]>([]);
   let detail = $state<RoomDetail | null>(null);
   let started = $state<CallRoom | null>(null);
