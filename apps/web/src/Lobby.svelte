@@ -12,6 +12,7 @@
   import { api, ApiError, type Principal, type CallRoom } from './api';
   import { takePending } from './pending';
   import { problem } from './ui';
+  import { keep, opensHome, rememberSignedIn, showSite, signedInMark } from './site';
 
   // Everything before and after a call: which screen this address, this
   // browser's sign-in and the call that just ended add up to.
@@ -44,6 +45,22 @@
   function cancelJoin() { joinFlow.cancel(); ++entryVersion; }
   const account = $derived(me?.kind === 'user' ? me : null);
   const atHome = $derived(ready && !magic && !after && !desktop && !roomInvite && !linkedRoom && !!account?.name);
+  // Nothing to sign in for: a visitor at "/" gets the public page, not a form.
+  const asked = $derived(!!(magic || after || desktop || roomInvite || linkedRoom || accountInvite || manage));
+  const visitor = $derived(ready && !offline && !account && !asked && location.pathname === '/');
+  // What the mark said when the server was asked who `me` is; undefined when
+  // `me` is this tab's own doing. Another tab may sign in while that answer
+  // is on its way: a late "nobody" must not be written over its mark.
+  let asOf: string | null | undefined;
+  $effect(() => {
+    if (!ready || offline) return;
+    if (visitor) { showSite(undefined, undefined, asOf); return; }
+    rememberSignedIn(!!account, undefined, asOf);
+  });
+  // Home's address is "/", however it was reached (the site's Sign in link
+  // leads a signed-in browser to /signin): signing out there shows the site.
+  // This runs after the effect above has written the mark "/" depends on.
+  $effect(() => { if (atHome && location.pathname !== '/') address(); });
 
   function remember() {
     const state = { ...history.state, cubie: { magic, accountInvite, roomInvite } };
@@ -55,7 +72,10 @@
   function address() {
     const url = new URL(location.href);
     url.hash = '';
-    if (!magic) url.pathname = '/';
+    // With nothing asked for, "/" is Home only in a browser that remembers
+    // signing in, and the public page otherwise: the form is at /signin, and
+    // so is Home where the mark couldn't be kept, to be there after a reload.
+    if (!magic) url.pathname = roomInvite || linkedRoom || desktop || accountInvite || manage || (account && opensHome()) ? '/' : '/signin';
     for (const [key, value] of [['room', linkedRoom], ['desktop', desktop], ['device', desktop && phone ? 'phone' : ''], ['manage', manage]]) {
       if (value) url.searchParams.set(key, value); else url.searchParams.delete(key);
     }
@@ -72,8 +92,9 @@
   function accepted(room: CallRoom) { roomInvite = ''; linkedRoom = room.id; address(); }
   async function refresh() {
     const previousId = me?.id;
-    try { me = await api<Principal>('/auth/me'); offline = false; }
-    catch (e) { if (e instanceof ApiError && e.status === 401) { me = null; offline = false; } else throw e; }
+    const before = signedInMark();
+    try { const found = await api<Principal>('/auth/me'); asOf = before; me = found; offline = false; }
+    catch (e) { if (e instanceof ApiError && e.status === 401) { asOf = before; me = null; offline = false; } else throw e; }
     if (previousId && me?.id !== previousId) cancelJoin();
   }
   async function run(action: () => Promise<void>) {
@@ -86,15 +107,17 @@
     let principal = me ?? await api<Principal>('/auth/guest', { name: wanted });
     if (!current()) return principal;
     if (principal.name !== wanted) principal = await api<Principal>('/auth/me', { name: wanted }, 'PATCH');
-    if (current()) { me = principal; localStorage.setItem('cubie.name', principal.name); }
+    if (current()) { me = principal; keep('cubie.name', principal.name); }
     return principal;
   }
-  function signedIn(principal: Principal) { me = principal; accountInvite = ''; remember(); }
-  async function signOut() { await api('/auth/logout', {}); cancelJoin(); me = null; }
+  // Signing in at /signin ends at "/", where the next visit finds Home.
+  function signedIn(principal: Principal) { asOf = undefined; me = principal; rememberSignedIn(principal.kind === 'user'); accountInvite = ''; address(); }
+  async function signOut() { await api('/auth/logout', {}); cancelJoin(); asOf = undefined; me = null; }
   /** The email's link, in whichever tab it opened: sign in, then go on to
    * wherever the tab that asked for it was going. */
   const useLink = () => run(async () => {
-    me = await api<Principal>('/auth/verify', { token: magic });
+    const found = await api<Principal>('/auth/verify', { token: magic });
+    asOf = undefined; me = found; rememberSignedIn(found.kind === 'user');
     magic = ''; accountInvite = '';
     if (!roomInvite && !linkedRoom && !desktop) {
       const going = takePending();
@@ -113,9 +136,10 @@
     void refresh().catch(() => { offline = true; }).finally(() => { ready = true; });
     const focus = () => { if (!busy && !joining) void refresh().catch(() => {}); };
     const hashChange = () => {
-      if (!location.hash) return;
-      cancelJoin();
       const next = new URLSearchParams(location.hash.slice(1));
+      // "#features" is a part of the site: index.html loads it, from this address.
+      if (!next.get('magic') && !next.get('accountInvite') && !next.get('roomInvite')) return;
+      cancelJoin();
       magic = next.get('magic') ?? magic; accountInvite = next.get('accountInvite') ?? accountInvite;
       roomInvite = next.get('roomInvite') ?? roomInvite; remember();
     };
@@ -125,8 +149,11 @@
 </script>
 
 <div class="cw">
-  {#if !atHome}<header class="brand"><img src="/favicon.svg" width="26" height="26" alt="" />Cubie</header>{/if}
-  {#if !ready}
+  {#if !atHome}
+    {#if asked || account}<header class="brand"><img src="/favicon.svg" width="28" height="28" alt="" />Cubie</header>
+    {:else}<a class="brand" href="/#top"><img src="/favicon.svg" width="28" height="28" alt="" />Cubie</a>{/if}
+  {/if}
+  {#if !ready || visitor}
     <section class="col notice" aria-live="polite"><div class="mark spin"></div><h1>One moment…</h1></section>
   {:else if offline && !me}
     <Notice icon="offline" title="Can’t reach Cubie"><p class="sub">Check your internet connection and try again.</p>
@@ -159,7 +186,7 @@
   {:else if account?.name}
     <Home me={account} opened={manage} onme={signedIn} onroom={choose} onstart={start} onsignout={signOut} />
   {:else if account}
-    <form class="col" onsubmit={(e) => { e.preventDefault(); void run(async () => { me = await api<Principal>('/auth/me', { name: name.trim() }, 'PATCH'); localStorage.setItem('cubie.name', me.name); }); }}>
+    <form class="col" onsubmit={(e) => { e.preventDefault(); void run(async () => { me = await api<Principal>('/auth/me', { name: name.trim() }, 'PATCH'); keep('cubie.name', me.name); }); }}>
       <Face {name} size={104} />
       <h1>What should people call you?</h1>
       <p class="sub">Shown on your face in calls.</p>

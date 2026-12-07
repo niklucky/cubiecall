@@ -5,6 +5,7 @@
   import { loadJoinEntry, type JoinFlow } from './join-flow';
   import { MediaPreview, type PreviewState, type JoinOptions } from './media';
   import { copy, firstName, problem } from './ui';
+  import { kept } from './site';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import Notice from './Notice.svelte';
@@ -23,7 +24,7 @@
   let busy = $state(false);
   let wantsAccount = $state(false);
   let copied = $state(false);
-  let name = $state(localStorage.getItem('cubie.name') ?? '');
+  let name = $state(kept('cubie.name') ?? '');
   let identityId: string | undefined;
   // The microphone is asked for when the call starts; the camera shows here first.
   let microphone = $state(true);

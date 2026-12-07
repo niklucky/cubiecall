@@ -5,6 +5,7 @@
   import { arrange, pinKey } from './layout';
   import { tick } from 'svelte';
   import { copy, firstName, hue, roomLink } from './ui';
+  import { keep, kept } from './site';
   import type { JoinOptions } from './media';
   import { videoTrack } from './video';
   import {
@@ -45,7 +46,7 @@
   const codec = (params.get('codec') ?? 'h264') as VideoCodec;
   let roomName = $state('');
   let roomTitle = $state('');
-  let name = $state(params.get('name') ?? localStorage.getItem('cubie.name') ?? '');
+  let name = $state(params.get('name') ?? kept('cubie.name') ?? '');
 
   let room: Room | undefined;
   let status = $state<'idle' | 'joining' | 'connected'>('idle');
@@ -173,7 +174,7 @@
     status = 'joining';
     try {
       name = name.trim() || 'Guest';
-      localStorage.setItem('cubie.name', name);
+      keep('cubie.name', name);
       const { url, token, poke_key: pokeKey } = await requestJoin(roomName.trim());
       const r = new Room({
         adaptiveStream: true,

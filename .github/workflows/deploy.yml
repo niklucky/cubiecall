@@ -4,6 +4,7 @@ run-name: Server and web · ${{ github.sha }} · attempt ${{ github.run_attempt 
 # Every push to main that changes the server or the web client is tested,
 # built and put on the configured site. The two go together: the web client
 # and the API it talks to change in one step on the box (docs/DEPLOY.md).
+# A release's notes (releases/X.Y.Z.md, not next.md) are a page of the site.
 on:
   push:
     branches: [main]
@@ -11,6 +12,8 @@ on:
       - apps/server/**
       - apps/web/**
       - crates/protocol/**
+      - releases/[0-9]*
+      - releases/[0-9]*/**
       - Cargo.toml
       - Cargo.lock
       - .github/workflows/deploy.yml

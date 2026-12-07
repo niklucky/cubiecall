@@ -1,0 +1,204 @@
+/* Cubie's design system: one set of colours, type and controls for the public
+   site (home, download, docs, releases) and the signed-in web app.
+   Light or dark as the visitor's system is set. No web fonts, no images.
+   The app's own rules are in src/app.css; the landing page's in home.css. */
+
+:root {
+  color-scheme: light dark;
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  font-size: 16px;
+  line-height: 1.5;
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+
+  /* Surfaces and text. */
+  --bg: #f7f6f3; --field: #fff; --raised: #eceae5; --line: #e2dfd8; --line2: #c9c5bc; --edge: #878b93;
+  --text: #17181c; --dim: #585c66; --faint: #6b6f79;
+  /* One accent, the app's blue; green only ever means "live". */
+  --accent: #2f6feb; --accent-fill: #2a66e0; --link: #2259c9; --on-accent: #fff;
+  --good: #1a7f47; --bad: #b3261e; --badbg: rgb(229 72 77 / 10%); --live: #1f9d57;
+  /* Quby's pastels: the only decoration. */
+  --q-blue: #cbdcff; --q-lilac: #e2e3f4; --q-pink: #ffe7f5; --q-peach: #ffe0cf; --q-ivory: #ffffe9;
+  --wash: radial-gradient(60% 80% at 12% 0%, var(--q-blue) 0%, transparent 60%),
+    radial-gradient(55% 70% at 95% 100%, var(--q-peach) 0%, transparent 62%),
+    radial-gradient(50% 60% at 78% 8%, var(--q-pink) 0%, transparent 60%), var(--q-lilac);
+  /* Shape and depth. */
+  --r-sm: 10px; --r: 14px; --r-lg: 22px; --r-xl: 30px;
+  --shadow: 0 1px 2px rgb(20 22 30 / 6%), 0 12px 32px rgb(20 22 30 / 8%);
+  --mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
+  --wide: 1120px; --gutter: 24px;
+
+  background: var(--bg);
+  color: var(--text);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111216; --field: #191a1f; --raised: #22242b; --line: #272930; --line2: #3a3d47; --edge: #6b6f79;
+    --text: #f2f3f5; --dim: #a4aab6; --faint: #8a909c; --accent: #3d7df2; --link: #8ab4ff;
+    --good: #3fd07a; --bad: #ff8a80; --badbg: rgb(229 72 77 / 14%); --live: #3fd07a;
+    --wash: radial-gradient(60% 80% at 12% 0%, #33427e 0%, transparent 60%),
+      radial-gradient(55% 70% at 95% 100%, #6b3f52 0%, transparent 62%),
+      radial-gradient(50% 60% at 78% 8%, #4a3a72 0%, transparent 60%), #1c1e33;
+    --shadow: 0 1px 2px rgb(0 0 0 / 30%), 0 16px 40px rgb(0 0 0 / 36%);
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; }
+
+/* ---- The public site. Everything below is inside .site. ---- */
+.site { min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; overflow-wrap: break-word; }
+.site main { flex: 1; }
+.site a { color: var(--link); text-decoration: none; }
+.site a:hover { text-decoration: underline; }
+/* In running text a link is underlined: colour alone doesn't set it apart. */
+.site :is(.prose, .lede, .fine, .how, .system, .final) :is(p, li, td, blockquote) a:not(.b), .site :is(p.lede, p.fine) a { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
+.site :is(a, button, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 6px; }
+.site :is(h1, h2, h3) { margin: 0; letter-spacing: -0.028em; line-height: 1.12; text-wrap: balance; }
+.site p { margin: 0; text-wrap: pretty; }
+.wrap { width: 100%; max-width: calc(var(--wide) + 2 * var(--gutter)); margin: 0 auto; padding: 0 var(--gutter); }
+
+/* Buttons: one shape, three weights. */
+.b { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 44px; padding: 0 18px; border: 0; border-radius: 12px; font: inherit; font-size: 15.5px; font-weight: 620; white-space: nowrap; cursor: pointer; background: var(--raised); color: var(--text) !important; text-decoration: none !important; transition: filter 0.15s, background 0.15s; }
+.b:hover { filter: brightness(0.96); }
+/* White on --accent-fill is 5.1:1 in both themes; hover darkens it, so it never drops under 4.5. */
+.b.pri { background: var(--accent-fill); color: var(--on-accent) !important; }
+.b.pri:hover { filter: brightness(0.92); }
+.b.line { background: none; box-shadow: inset 0 0 0 1.5px var(--line2); }
+.b.lg { height: 54px; padding: 0 24px; border-radius: 16px; font-size: 17px; }
+.b.sm { height: 36px; padding: 0 14px; border-radius: 10px; font-size: 14px; }
+.b svg { flex: none; }
+@media (prefers-color-scheme: dark) { .b:hover { filter: brightness(1.12); } }
+
+/* Small labels. */
+.tag { display: inline-flex; align-items: center; gap: 7px; height: 26px; padding: 0 11px; border-radius: 999px; background: var(--raised); color: var(--dim); font-size: 12.5px; font-weight: 600; white-space: nowrap; }
+.tag.soon { background: none; box-shadow: inset 0 0 0 1px var(--line2); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--live); flex: none; }
+.eyebrow { font-size: 13px; font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; color: var(--faint); }
+
+/* Top bar. */
+.nav { position: sticky; top: 0; z-index: 20; background: color-mix(in srgb, var(--bg) 82%, transparent); -webkit-backdrop-filter: saturate(1.4) blur(14px); backdrop-filter: saturate(1.4) blur(14px); border-bottom: 1px solid transparent; }
+.nav.stuck { border-bottom-color: var(--line); }
+.nav .wrap { display: flex; align-items: center; gap: 8px; height: 62px; }
+.nav .brand { display: flex; align-items: center; gap: 8px; margin-right: 18px; font-size: 18px; font-weight: 700; letter-spacing: -0.03em; color: var(--text); text-decoration: none; }
+.nav .links { display: flex; align-items: center; gap: 2px; }
+.nav .links a { padding: 7px 12px; border-radius: 9px; font-size: 14.5px; font-weight: 550; color: var(--dim); text-decoration: none; }
+.nav .links a:hover { color: var(--text); background: var(--raised); }
+[data-page='download'] .nav [data-nav='download'], [data-page='docs'] .nav [data-nav='docs'], [data-page='releases'] .nav [data-nav='releases'] { color: var(--text); }
+.nav .end { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.nav .signin { padding: 7px 12px; font-size: 14.5px; font-weight: 550; color: var(--dim); }
+.nav .signin:hover { color: var(--text); text-decoration: none; }
+.nav .more { display: none; position: relative; }
+.nav .more summary { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px; color: var(--text); cursor: pointer; list-style: none; }
+.nav .more summary::-webkit-details-marker { display: none; }
+.nav .more[open] summary { background: var(--raised); }
+.nav .more div { position: absolute; right: 0; top: 46px; min-width: 200px; padding: 8px; border-radius: var(--r); background: var(--field); box-shadow: var(--shadow), 0 0 0 1px var(--line); display: grid; }
+.nav .more div a { padding: 10px 12px; border-radius: 9px; font-weight: 550; color: var(--text); }
+.nav .more div a:hover { background: var(--raised); text-decoration: none; }
+@media (max-width: 760px) {
+  .nav .links, .nav .signin { display: none; }
+  .nav .more { display: block; }
+}
+
+/* Footer. */
+.foot-site { margin-top: 96px; border-top: 1px solid var(--line); padding: 40px 0 48px; font-size: 14px; color: var(--dim); }
+.foot-site .wrap { display: flex; flex-wrap: wrap; gap: 28px 56px; }
+.foot-site .about { flex: 1 1 260px; max-width: 360px; }
+.foot-site .about b { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; font-size: 16px; color: var(--text); letter-spacing: -0.02em; }
+.foot-site nav { display: grid; gap: 7px; align-content: start; }
+.foot-site nav b { font-size: 12.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--faint); margin-bottom: 3px; }
+.foot-site nav a { color: var(--dim); }
+.foot-site nav a:hover { color: var(--text); }
+
+/* A page with a title on top: download, docs, releases. */
+.page-head { padding: 64px 0 36px; }
+.page-head h1 { font-size: clamp(34px, 5vw, 52px); font-weight: 720; letter-spacing: -0.035em; }
+.page-head .lede { margin-top: 14px; max-width: 62ch; font-size: 18px; color: var(--dim); }
+
+/* Written pages: docs and release notes. */
+.prose { max-width: 70ch; font-size: 16.5px; line-height: 1.62; }
+.prose > :first-child { margin-top: 0; }
+.prose :is(h2, h3) { margin: 2em 0 0.5em; scroll-margin-top: 84px; }
+.prose h2 { font-size: 25px; font-weight: 690; }
+.prose h3 { font-size: 19px; font-weight: 660; letter-spacing: -0.02em; }
+.prose :is(p, ul, ol, pre, table, blockquote, figure) { margin: 0.9em 0; }
+.prose :is(ul, ol) { padding-left: 1.3em; }
+.prose li { margin: 0.35em 0; }
+.prose li::marker { color: var(--faint); }
+.prose img { display: block; max-width: 100%; height: auto; border-radius: var(--r); box-shadow: 0 0 0 1px var(--line); }
+.prose code, .mono { font-family: var(--mono); font-size: 0.88em; }
+.prose :not(pre) > code { padding: 0.12em 0.36em; border-radius: 6px; background: var(--raised); }
+.prose pre, pre.cmd { padding: 14px 16px; border-radius: var(--r); background: #17181d; color: #f2f3f5; overflow-x: auto; font-family: var(--mono); font-size: 13.5px; line-height: 1.55; }
+.prose pre code { font-size: inherit; }
+.prose blockquote { margin-left: 0; padding: 12px 16px; border-radius: var(--r); background: var(--raised); color: var(--dim); }
+.prose blockquote > :first-child { margin-top: 0; } .prose blockquote > :last-child { margin-bottom: 0; }
+.prose table { width: 100%; border-collapse: collapse; font-size: 15px; }
+.prose :is(th, td) { padding: 9px 12px 9px 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
+.prose th { font-size: 12.5px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--faint); font-weight: 650; }
+.prose hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
+.prose kbd { font: inherit; font-size: 0.88em; padding: 0.1em 0.42em; border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line2), 0 1px 0 var(--line2); background: var(--field); }
+
+/* Docs: a list of pages beside the page. */
+.docs { display: grid; grid-template-columns: 232px minmax(0, 1fr); gap: 56px; padding-top: 44px; align-items: start; }
+.docs-nav { position: sticky; top: 86px; display: grid; gap: 22px; font-size: 14.5px; }
+.docs-nav b { display: block; margin-bottom: 6px; font-size: 12.5px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--faint); }
+.docs-nav a { display: block; margin-left: -10px; padding: 6px 10px; border-radius: 8px; color: var(--dim); }
+.docs-nav a:hover { color: var(--text); background: var(--raised); text-decoration: none; }
+.docs-nav a[aria-current] { color: var(--text); font-weight: 620; background: var(--raised); }
+.doc h1 { font-size: clamp(30px, 4vw, 40px); font-weight: 720; letter-spacing: -0.034em; }
+.doc .lede { margin: 12px 0 30px; font-size: 18.5px; color: var(--dim); max-width: 62ch; }
+.doc-pager { display: flex; justify-content: space-between; gap: 16px; margin-top: 56px; padding-top: 22px; border-top: 1px solid var(--line); max-width: 70ch; font-size: 15px; }
+.doc-pager small { display: block; color: var(--faint); font-size: 12.5px; }
+.doc-pager a:last-child { text-align: right; margin-left: auto; }
+.doc-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; margin-top: 8px; }
+.doc-cards a { display: block; padding: 18px 18px 20px; border-radius: var(--r-lg); background: var(--field); box-shadow: 0 0 0 1px var(--line); color: var(--text); }
+.doc-cards a:hover { box-shadow: 0 0 0 1.5px var(--accent); text-decoration: none; }
+.doc-cards b { display: block; font-size: 16.5px; letter-spacing: -0.015em; }
+.doc-cards span { display: block; margin-top: 5px; font-size: 14px; color: var(--dim); }
+@media (max-width: 860px) {
+  .docs { grid-template-columns: 1fr; gap: 26px; padding-top: 24px; }
+  .docs-nav { position: static; display: flex; flex-wrap: wrap; gap: 4px 6px; padding-bottom: 18px; border-bottom: 1px solid var(--line); }
+  .docs-nav div { display: contents; }
+  .docs-nav b { display: none; }
+  .docs-nav a { margin: 0; background: var(--raised); }
+  .docs-nav a[aria-current] { background: var(--text); color: var(--bg); }
+}
+
+/* Releases: the version on the left, what changed on the right. */
+.release { display: grid; grid-template-columns: 200px minmax(0, 1fr); gap: 40px; padding: 44px 0; border-top: 1px solid var(--line); scroll-margin-top: 70px; }
+.release aside { position: sticky; top: 86px; align-self: start; }
+.release .ver { font-family: var(--mono); font-size: 22px; font-weight: 650; letter-spacing: -0.02em; color: var(--text); }
+.release time { display: block; margin-top: 4px; font-size: 14px; color: var(--faint); }
+.release .tag { margin-top: 12px; }
+.release h2.title { font-size: clamp(24px, 3vw, 31px); font-weight: 710; margin-bottom: 20px; }
+.release .prose h2 { font-size: 20px; }
+@media (max-width: 760px) {
+  .release { grid-template-columns: 1fr; gap: 14px; padding: 32px 0; }
+  .release aside { position: static; display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 12px; }
+  .release .tag { margin: 0; }
+}
+
+/* Download: a card per system. */
+.systems { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; }
+.system { display: flex; flex-direction: column; padding: 24px; border-radius: var(--r-lg); background: var(--field); box-shadow: 0 0 0 1px var(--line); scroll-margin-top: 84px; }
+.system.here { box-shadow: 0 0 0 2px var(--accent), var(--shadow); }
+.system .os { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 700; letter-spacing: -0.025em; }
+.system .os svg { color: var(--dim); }
+.system .os .tag { margin-left: auto; }
+.system .req { margin-top: 8px; font-size: 14px; color: var(--dim); min-height: 3em; }
+.system .get { display: grid; gap: 8px; margin-top: 18px; }
+.system .get .b { width: 100%; }
+.system .note { margin-top: 14px; font-size: 13.5px; color: var(--faint); }
+.system.soon { background: none; box-shadow: inset 0 0 0 1.5px var(--line); }
+.system[hidden] { display: none; }
+.how { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 56px; margin-top: 64px; }
+.how > section { scroll-margin-top: 84px; }
+.how h2 { font-size: 22px; font-weight: 690; margin-bottom: 10px; }
+.how :is(p, li) { color: var(--dim); font-size: 15.5px; }
+.how :is(ol, ul) { margin: 10px 0 0; padding-left: 1.25em; }
+.how li { margin: 6px 0; }
+.how li b, .how p b { color: var(--text); font-weight: 620; }
+.how p + p, .how pre + p, .how p + pre { margin-top: 10px; }
+.how code { font-family: var(--mono); font-size: 0.88em; padding: 0.12em 0.36em; border-radius: 6px; background: var(--raised); color: var(--text); }
+.how pre.cmd code { padding: 0; background: none; color: inherit; }
+.how [hidden] { display: none; }
+@media (max-width: 900px) { .systems { grid-template-columns: 1fr; } .system .req { min-height: 0; } .how { grid-template-columns: 1fr; margin-top: 44px; } }
