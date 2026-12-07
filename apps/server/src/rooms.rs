@@ -117,7 +117,7 @@ pub struct Presence {
     /// who ever joined stays in it, so they see how many, not who.
     #[serde(skip_serializing_if = "Option::is_none")]
     names: Option<Vec<String>>,
-    /// When the call began, unix seconds.
+    /// When the call began, unix seconds; with the names, or not at all.
     #[serde(skip_serializing_if = "Option::is_none")]
     since: Option<i64>,
 }
@@ -244,7 +244,7 @@ pub async fn live(
             id,
             Presence {
                 count: people.len(),
-                since: since.filter(|_| !people.is_empty()),
+                since: since.filter(|_| names && !people.is_empty()),
                 names: names.then_some(people),
             },
         );

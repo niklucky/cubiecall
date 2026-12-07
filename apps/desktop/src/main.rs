@@ -261,6 +261,8 @@ pub struct Shell {
     /// and the latest one whose answer was used. An older answer arriving
     /// after a newer one isn't.
     presence_asks: (u64, u64),
+    /// The same for room lists (`refresh_rooms`, `refresh_account`).
+    room_lists: (u64, u64),
     /// A save of the store a moment from now (see [`Shell::save_soon`]).
     save_soon: Option<Task<()>>,
     /// Signed in with an account that has no name yet: Home waits for
@@ -853,6 +855,7 @@ fn main() {
             leaving: Vec::new(),
             pokes_over: Default::default(),
             presence_asks: (0, 0),
+            room_lists: (0, 0),
             home: None,
             home_pending: false,
             naming: false,

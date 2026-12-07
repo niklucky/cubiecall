@@ -3,8 +3,8 @@
 //! `~/Library/Application Support/Cubie/local.json` (`%APPDATA%\Cubie\local.json`
 //! on Windows), or `$CUBIE_DATA_DIR/local.json` (tests and parallel dev copies).
 
-#[cfg(not(windows))]
 use std::collections::HashMap;
+#[cfg(not(windows))]
 use std::path::Path;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -408,8 +408,9 @@ pub struct Store {
     #[serde(default)]
     pub name: Option<String>,
     pub rooms: Vec<SavedRoom>,
-    /// Counts changes to `rooms`: a room list asked for before the last
-    /// change is out of date when it comes back.
+    /// Counts changes made to `rooms` here (not a room list from the
+    /// server): a list asked for before the last one is out of date when
+    /// it comes back.
     #[serde(skip)]
     pub rooms_changed: u64,
     /// Identity whose server room list is cached here; local history is separate.
@@ -534,7 +535,7 @@ impl Store {
             .and_then(|b| b.get(id))
     }
     pub fn refresh_rooms(&mut self, rooms: Vec<SavedRoom>) {
-        self.rooms_changed += 1;
+        let changed = self.rooms_changed;
         // The list says nothing of calls: what presence said holds.
         let mut live: HashMap<String, Live> = self
             .rooms
@@ -566,6 +567,7 @@ impl Store {
                 });
             }
         }
+        self.rooms_changed = changed;
     }
     /// Who's in the calls of the rooms in the list. A room the server left
     /// out keeps what it said before, until that's too old to show; one not
@@ -603,6 +605,7 @@ impl Store {
         }
         let rooms = std::mem::take(&mut self.rooms);
         self.refresh_rooms(rooms);
+        self.rooms_changed += 1;
     }
     pub fn cache_room(&mut self, mut room: SavedRoom) {
         self.rooms_changed += 1;

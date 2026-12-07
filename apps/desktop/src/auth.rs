@@ -491,6 +491,8 @@ impl Shell {
         }
         let expected = args.session.clone();
         let asked = self.store.rooms_changed;
+        self.room_lists.0 += 1;
+        let ask = self.room_lists.0;
         cx.spawn(async move |this, cx| {
             let result = load_account(&args.server, args.session.as_deref()).await;
             let _ = this.update(cx, |s, cx| {
@@ -499,8 +501,9 @@ impl Shell {
                 }
                 match result {
                     Ok((p, rooms)) => {
-                        // The rooms changed here since: this list is older.
-                        let fresh = s.store.rooms_changed == asked
+                        // A newer list came back first, or the rooms
+                        // changed here since: this one is older.
+                        let fresh = (s.store.rooms_changed == asked && ask > s.room_lists.1)
                             || s.store.rooms_principal.as_deref() != Some(p.id.as_str());
                         s.store.bind_rooms(Some(&p.id));
                         // An account that never got its name (the app was
@@ -512,6 +515,7 @@ impl Shell {
                         s.args.name = p.name.clone();
                         s.principal = Some(p);
                         if fresh {
+                            s.room_lists.1 = ask;
                             s.store.refresh_rooms(rooms);
                         }
                         s.store.save();
@@ -543,6 +547,8 @@ impl Shell {
         }
         let expected = args.session.clone();
         let asked = self.store.rooms_changed;
+        self.room_lists.0 += 1;
+        let ask = self.room_lists.0;
         cx.spawn(async move |this, cx| {
             let rooms = request(&args.server, args.session.as_deref(), "/rooms", None, "GET")
                 .await
@@ -552,9 +558,11 @@ impl Shell {
                     return;
                 }
                 match rooms {
-                    // The rooms changed here since: this list is older.
-                    Ok(_) if s.store.rooms_changed != asked => {}
+                    // A newer list came back first, or the rooms changed
+                    // here since: this one is older.
+                    Ok(_) if s.store.rooms_changed != asked || ask < s.room_lists.1 => {}
                     Ok(rooms) => {
+                        s.room_lists.1 = ask;
                         s.store.refresh_rooms(rooms);
                         cx.notify();
                     }

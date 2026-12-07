@@ -59,7 +59,7 @@ impl Test {
                                 .unwrap()
                                 .iter()
                                 .map(|(name, people)| {
-                                    json!({"name":name,"num_participants":people.len()})
+                                    json!({"name":name,"num_participants":people.len(),"creation_time":"1700000000"})
                                 })
                                 .collect();
                             return (StatusCode::OK, Json(json!({"rooms":rooms})));
@@ -3519,7 +3519,10 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     assert_eq!(listed["people"], 2);
     assert_eq!(listed["invited"], 2);
     let (_, live, _) = t.req("GET", "/api/rooms/live", &admin, json!({})).await;
-    assert_eq!(live[&room], json!({"count":2,"names":["Anna","Guest"]}));
+    assert_eq!(
+        live[&room],
+        json!({"count":2,"names":["Anna","Guest"],"since":1700000000})
+    );
     // A member sees how many people and who's in the call, not the owner's
     // invitations.
     let (_, list, _) = t.req("GET", "/api/rooms", &g, json!({})).await;
