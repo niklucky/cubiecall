@@ -32,13 +32,18 @@
           return;
         }
         var KEY = 'cubie.signedin';
+        // Read as the app reads them: "%72oom=" is "room=" there too.
+        function asks(text, names) {
+          var given = new URLSearchParams(text);
+          return names.some(function (name) { return given.getAll(name).some(Boolean); });
+        }
         function mode() {
           var app = false;
           try {
             var kept = (history.state && (history.state.cubie || history.state.quipcall)) || {};
             app = location.pathname !== '/'
-              || /[?&](room|desktop|manage)=/.test(location.search)
-              || /[#&](magic|accountInvite|roomInvite)=/.test(location.hash)
+              || asks(location.search, ['room', 'desktop', 'manage'])
+              || asks(location.hash.slice(1), ['magic', 'accountInvite', 'roomInvite'])
               || !!(kept.magic || kept.accountInvite || kept.roomInvite)
               // "/#features" is the site's, whoever asks.
               || (location.hash.length < 2 && localStorage.getItem(KEY) === '1');
@@ -298,11 +303,11 @@
           <article class="feature flip">
             <div class="say">
               <p class="eyebrow">After the call</p>
-              <h2>Remember what was said, without sending it anywhere.</h2>
+              <h2>Remember what was said, on your own Mac.</h2>
               <p>Turn on <b>Transcribe</b> and one Mac in the call writes down everything said, with a speech model running on that Mac. Each voice arrives on its own, so the transcript always knows who said what, and everyone reads it live.</p>
               <ul>
                 <li><b>Record</b> everyone’s voice, or the voices and a screen, to a file on your Mac. Everyone sees that a recording is on.</li>
-                <li><b>Summarize</b> a past call: decisions, action items and open questions, written by Claude, OpenAI, Gemini or another model, with your own key.</li>
+                <li><b>Summarize</b> a past call: decisions, action items and open questions, written by Claude, OpenAI, Gemini or another model, with your own key. Only then does the transcript leave your Mac, for the provider you chose.</li>
               </ul>
             </div>
             <figure class="shot" role="img" aria-label="A summary of a call with its decisions and action items, over the call’s transcript.">

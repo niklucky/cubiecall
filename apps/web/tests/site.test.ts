@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
-import { curl, day, destination, docPage, docsIndex, downloadTemplate, fill, frontMatter, loadDocs, loadReleases, markdown, pages, partials, releasesPage, slug } from '../site/build.ts';
-import { keep, kept, rememberSignedIn, showSite, signedInMark } from '../src/site.ts';
+import { curl, day, destination, docPage, docsIndex, downloadTemplate, fill, frontMatter, loadDocs, loadReleases, markdown, pages, partials, plain, releasesPage, slug } from '../site/build.ts';
+import { keep, kept, opensHome, rememberSignedIn, showSite, signedInMark } from '../src/site.ts';
 
 const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
 const boot = index.match(/<script>([\s\S]*?)<\/script>/)![1];
@@ -28,7 +28,7 @@ function mode(address: string, { signedIn = false, mark = signedIn ? '1' : '0', 
     const answer = me ? (me.hold ? held : Promise.resolve()).then(() => ({ ok: me.status === 200, status: me.status, json: async () => me.body })) : Promise.reject(new Error('offline'));
     return { then: (...args: Parameters<Promise<unknown>['then']>) => { const next = answer.then(...args); out.settled = next.catch(() => {}); return next; } };
   };
-  runInNewContext(boot, { document, location, history: { state: kept ? { cubie: kept } : null }, localStorage, fetch, addEventListener: (name: string, listener: () => void) => { listeners[name] = listener; } });
+  runInNewContext(boot, { URLSearchParams, document, location, history: { state: kept ? { cubie: kept } : null }, localStorage, fetch, addEventListener: (name: string, listener: () => void) => { listeners[name] = listener; } });
   return {
     get mode() { return attributes['data-mode']; }, get title() { return document.title; }, get styles() { return written.join(''); },
     get went() { return out.went; }, get reloads() { return out.reloads; }, get asked() { return out.asked; }, get mark() { return marks.get('cubie.signedin') ?? null; },
@@ -50,7 +50,7 @@ test('a visitor gets the public page and nothing of the app', () => {
 
 test('links into Cubie open the app, whoever opens them', () => {
   for (const address of ['/?room=abc', '/?desktop=challenge&device=phone', '/?manage=abc', '/signin', '/signin#magic=token',
-    '/#roomInvite=token', '/#accountInvite=token', '/#magic=old']) {
+    '/#roomInvite=token', '/#accountInvite=token', '/#magic=old', '/?%72oom=abc', '/#%72oomInvite=token', '/?utm=1&room=abc', '/#x=1&magic=old']) {
     const opened = mode(address);
     assert.equal(opened.mode, 'app', address);
     assert.equal(opened.title, 'Cubie');
@@ -59,6 +59,8 @@ test('links into Cubie open the app, whoever opens them', () => {
   // A reload after the token has moved out of the address.
   assert.equal(mode('/', { kept: { magic: '', accountInvite: '', roomInvite: 'token' } }).mode, 'app');
   assert.equal(mode('/', { kept: { magic: '', accountInvite: '', roomInvite: '' } }).mode, 'site');
+  // A name that only looks like one of the app's, or one with nothing in it, asks for nothing.
+  for (const address of ['/?showroom=abc', '/?room=', '/#notmagic=1', '/?x=room=abc']) assert.equal(mode(address).mode, 'site', address);
 });
 
 test('a written page answered with the home document asks for its file', () => {
@@ -160,54 +162,86 @@ test('a session from before the site existed is found once', async () => {
   assert.deepEqual(mode('/', { mark: null, storage: false }).asked, []);
 });
 
-test('signing in is remembered, and forgetting it leads back to the site', () => {
+const shelf = () => {
   const marks = new Map<string, string>();
-  const storage = { getItem: (key: string) => marks.get(key) ?? null, setItem: (key: string, value: string) => void marks.set(key, value) };
+  return { marks, storage: { getItem: (key: string) => marks.get(key) ?? null, setItem: (key: string, value: string) => void marks.set(key, value) } };
+};
+
+test('signing in is remembered, and forgetting it leads back to the site', () => {
+  const { marks, storage } = shelf();
+  assert.equal(opensHome(storage), false);
   rememberSignedIn(true, storage);
   assert.equal(marks.get('cubie.signedin'), '1');
+  assert.equal(opensHome(storage), true);
   let went = '';
-  assert.equal(showSite(storage, url => { went = url; }), true);
+  showSite(storage, url => { went = url; });
   assert.equal(went, '/');
   assert.equal(marks.get('cubie.signedin'), '0');
   rememberSignedIn(false, storage);
   assert.equal(marks.get('cubie.signedin'), '0');
-  // Storage that keeps the mark would bring the app straight back: stay.
-  went = '';
-  assert.equal(showSite({ getItem: () => '1', setItem: () => {} }, url => { went = url; }), false);
-  assert.equal(showSite({ getItem: () => { throw new Error('blocked'); }, setItem: () => {} }, url => { went = url; }), false);
-  assert.equal(went, '');
-  rememberSignedIn(true, { getItem: () => null, setItem: () => { throw new Error('full'); } });
 });
 
-test('a late "nobody is signed in" is not written over another tab\'s sign-in', () => {
-  const marks = new Map<string, string>();
-  const storage = { getItem: (key: string) => marks.get(key) ?? null, setItem: (key: string, value: string) => void marks.set(key, value) };
+test('storage that can\'t be written still leads somewhere that reloads', () => {
+  const full = () => { throw new Error('full'); };
+  const blocked = () => { throw new Error('blocked'); };
+  let went = '';
+  const go = (url: string) => { went = url; };
+  // A mark that can't be cleared would bring the app back at "/": the site is asked for by name.
+  showSite({ getItem: () => '1', setItem: () => {} }, go);
+  assert.equal(went, '/#top');
+  showSite({ getItem: () => '1', setItem: full }, go);
+  assert.equal(went, '/#top');
+  showSite({ getItem: () => '1', setItem: full }, go, '1 1');
+  assert.equal(went, '/#top');
+  // No mark, or nothing readable: "/" is the public page already.
+  showSite({ getItem: () => null, setItem: full }, go);
+  assert.equal(went, '/');
+  showSite({ getItem: blocked, setItem: blocked }, go);
+  assert.equal(went, '/');
+  // A sign-in that can't be kept: "/" won't open Home, and Lobby keeps Home's address at /signin.
+  const readOnly = { getItem: () => null, setItem: full };
+  rememberSignedIn(true, readOnly);
+  assert.equal(opensHome(readOnly), false);
+  assert.equal(opensHome({ getItem: blocked, setItem: blocked }), false);
+});
+
+test('a late "nobody is signed in" is not written over another tab\'s sign-in', async () => {
+  const { marks, storage } = shelf();
+  const other = shelf().storage;
+  other.getItem = storage.getItem; other.setItem = storage.setItem;
   // This tab asks who is signed in; meanwhile another tab signs in; then the 401 arrives.
+  // From "1" too: the session ran out, and the other tab's sign-in writes the same "1" again.
   for (const start of [null, '0', '1']) {
-    marks.clear(); if (start !== null) marks.set('cubie.signedin', start);
+    marks.clear();
+    if (start === '1') rememberSignedIn(true, other);
+    else if (start !== null) marks.set('cubie.signedin', start);
     const before = signedInMark(storage);
-    assert.equal(before, start);
-    if (start !== '1') {
-      marks.set('cubie.signedin', '1');
-      rememberSignedIn(false, storage, before);
-      assert.equal(marks.get('cubie.signedin'), '1', `from ${start}`);
-      // The public page isn't forced either: the address is loaded again under the newer mark.
-      let went = '';
-      assert.equal(showSite(storage, url => { went = url; }, before), true);
-      assert.equal(went, '/');
-      assert.equal(marks.get('cubie.signedin'), '1');
-    }
+    await new Promise(later => setTimeout(later, 2));
+    rememberSignedIn(true, other);
+    assert.notEqual(signedInMark(storage), before, `from ${start}`);
+    rememberSignedIn(false, storage, before);
+    assert.equal(marks.get('cubie.signedin'), '1', `from ${start}`);
+    // The public page isn't forced either: the address is loaded again under the newer mark.
+    let went = '';
+    showSite(storage, url => { went = url; }, before);
+    assert.equal(went, '/');
+    assert.equal(marks.get('cubie.signedin'), '1', `from ${start}`);
     // Nothing changed meanwhile: the answer is recorded.
-    marks.clear(); if (start !== null) marks.set('cubie.signedin', start);
-    rememberSignedIn(false, storage, start);
+    const unchanged = signedInMark(storage);
+    rememberSignedIn(false, storage, unchanged);
     assert.equal(marks.get('cubie.signedin'), '0', `from ${start}`);
   }
   // Signing in is always recorded, and so is what this tab did itself.
   marks.set('cubie.signedin', '0');
-  rememberSignedIn(true, storage, null);
+  rememberSignedIn(true, storage, signedInMark(storage));
   assert.equal(marks.get('cubie.signedin'), '1');
   rememberSignedIn(false, storage);
   assert.equal(marks.get('cubie.signedin'), '0');
+  // An answer from the server is no sign-in: only this tab's own doing moves the date.
+  const dated = marks.get('cubie.signedin.at');
+  await new Promise(later => setTimeout(later, 2));
+  rememberSignedIn(true, storage, signedInMark(storage));
+  assert.equal(marks.get('cubie.signedin.at'), dated);
   assert.equal(signedInMark({ getItem: () => { throw new Error('blocked'); }, setItem: () => {} }), null);
 });
 
@@ -218,9 +252,10 @@ test('a browser that refuses storage altogether still gets the app', () => {
   try {
     rememberSignedIn(true);
     rememberSignedIn(false);
+    assert.equal(opensHome(), false);
     let went = '';
-    assert.equal(showSite(undefined, url => { went = url; }), false);
-    assert.equal(went, '');
+    showSite(undefined, url => { went = url; });
+    assert.equal(went, '/');
     assert.equal(kept('cubie.name'), null);
     keep('cubie.name', 'Anna');
   } finally {
@@ -246,12 +281,20 @@ test('markdown pages: front matter, headings to link to, typographic quotes', ()
   // A checked address is the address that was written.
   assert.match(markdown('[PDF](</docs/a file.pdf>)'), /href="\/docs\/a%20file\.pdf"/);
   assert.equal(destination(' https://example.com/a b '), 'https://example.com/a%20b');
+  // Entities in an address or a title are read once and written once, and can't spell a scheme the check doesn't see.
+  assert.match(markdown('[x](https://example.test/?a=1&amp;b=2 "A &quot;title&quot; &mdash; &#169;")'), /href="https:\/\/example\.test\/\?a=1&amp;b=2" title="A &quot;title&quot; &amp;mdash; ©"/);
+  for (const bad of ['[x](javascript&#58;alert(1))', '[x](javascript&#x3A;alert(1))', '[x](&#106;avascript:alert(1))', '![x](&#x6A;avascript&#58;x)'])
+    assert.throws(() => markdown(bad), /only http, https and mailto/, bad);
+  assert.equal(destination('javascript&colon;alert(1)'), 'javascript&colon;alert(1)');
+  assert.match(markdown('[x](javascript&colon;alert(1))'), /href="javascript&amp;colon;alert\(1\)"/);
+  assert.equal(plain('&amp;#58; &#0; &#9999999;'), '&#58; \ufffd \ufffd');
   // Headings that would share an id each get one of their own.
   assert.deepEqual([...markdown('## Example\n\n## Example\n\n## Example 2\n\n## Example').matchAll(/id="([^"]+)"/g)].map(found => found[1]),
     ['example', 'example-2', 'example-2-2', 'example-3']);
   // A release's screenshots are linked from the site's root: the page is served at more than one address.
   assert.match(markdown('![The menu](0.6.0/menu.png)', { images: '/releases/' }), /<img src="\/releases\/0\.6\.0\/menu\.png" alt="The menu"/);
   assert.match(markdown('![Far](https://example.com/a.png)', { images: '/releases/' }), /src="https:\/\/example\.com\/a\.png"/);
+  assert.match(markdown('![Far](HTTPS://example.com/a.png)', { images: '/releases/' }), /src="HTTPS:\/\/example\.com\/a\.png"/);
   assert.deepEqual(frontMatter('---\ntitle: "The pill"\norder: 3\n---\n\nText'), { meta: { title: 'The pill', order: '3' }, body: '\nText' });
   assert.deepEqual(frontMatter('No front matter'), { meta: {}, body: 'No front matter' });
   assert.equal(slug('Rooms & invitations'), 'rooms-invitations');

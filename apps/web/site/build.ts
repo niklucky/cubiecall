@@ -43,13 +43,25 @@ export function frontMatter(source: string): { meta: Record<string, string>; bod
   return { meta, body: match[2] };
 }
 
+/** `&amp;` and `&#58;` in a link's address or title, as the characters they
+ *  stand for: Markdown allows them there, and they are escaped again, once,
+ *  on the way out. Other named entities stay as they were typed. */
+const NAMED: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+export const plain = (text: string): string =>
+  text.replace(/&(?:#(\d{1,7})|#x([0-9a-f]{1,6})|(amp|lt|gt|quot|apos));/gi, (_, decimal?: string, hex?: string, name?: string) => {
+    if (name) return NAMED[name.toLowerCase()];
+    const point = decimal ? Number(decimal) : parseInt(hex!, 16);
+    return point > 0 && point <= 0x10ffff ? String.fromCodePoint(point) : '\ufffd';
+  });
+
 /** Where a link or picture may point: this site, the web, or an email
  *  address. Anything else (`javascript:`, `data:`…) stops the build: these
  *  pages are served from the origin the signed-in app runs on. */
 export function destination(href: string): string {
-  // The address as it will be published: no control characters, nothing
-  // around it (any Unicode space), and "/docs/a file.pdf" still that file.
-  const address = href.replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/ /g, '%20');
+  // The address as it will be published: entities read as a browser would
+  // read them, no control characters, nothing around it (any Unicode space),
+  // and "/docs/a file.pdf" still that file.
+  const address = plain(href).replace(/[\u0000-\u001f\u007f]/g, '').trim().replace(/ /g, '%20');
   // What is judged is what is published, less any space left inside it, so
   // nothing removed above or ignored by a browser can hide a scheme.
   const bare = address.replace(/\s/g, '');
@@ -81,11 +93,12 @@ export function markdown(text: string, { shift = 0, prefix = '', images = '' } =
       // A release links its screenshots beside its file: on the page they
       // are under `images`, whatever address the page was asked for by.
       image({ href, text: alt }) {
-        const src = /^[a-z]+:|^\//.test(destination(href)) ? destination(href) : images + destination(href);
+        const address = destination(href);
+        const src = /^[a-z][a-z0-9+.-]*:|^\//i.test(address) ? address : images + address;
         return `<img src="${escape(src)}" alt="${escape(alt)}" loading="lazy" />`;
       },
       link({ href, title, tokens }) {
-        return `<a href="${escape(destination(href))}"${title ? ` title="${escape(title)}"` : ''}>${this.parser.parseInline(tokens)}</a>`;
+        return `<a href="${escape(destination(href))}"${title ? ` title="${escape(plain(title))}"` : ''}>${this.parser.parseInline(tokens)}</a>`;
       },
       html({ text: raw }) { return escape(raw); },
     },

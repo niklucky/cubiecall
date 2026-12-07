@@ -12,7 +12,7 @@
   import { api, ApiError, type Principal, type CallRoom } from './api';
   import { takePending } from './pending';
   import { problem } from './ui';
-  import { keep, rememberSignedIn, showSite, signedInMark } from './site';
+  import { keep, opensHome, rememberSignedIn, showSite, signedInMark } from './site';
 
   // Everything before and after a call: which screen this address, this
   // browser's sign-in and the call that just ended add up to.
@@ -48,19 +48,18 @@
   // Nothing to sign in for: a visitor at "/" gets the public page, not a form.
   const asked = $derived(!!(magic || after || desktop || roomInvite || linkedRoom || accountInvite || manage));
   const visitor = $derived(ready && !offline && !account && !asked && location.pathname === '/');
-  // Storage that can't forget the sign-in would only bring the app back.
-  let noSite = $state(false);
   // What the mark said when the server was asked who `me` is; undefined when
   // `me` is this tab's own doing. Another tab may sign in while that answer
   // is on its way: a late "nobody" must not be written over its mark.
   let asOf: string | null | undefined;
   $effect(() => {
     if (!ready || offline) return;
-    if (visitor && !noSite) { if (showSite(undefined, undefined, asOf)) return; noSite = true; }
+    if (visitor) { showSite(undefined, undefined, asOf); return; }
     rememberSignedIn(!!account, undefined, asOf);
   });
   // Home's address is "/", however it was reached (the site's Sign in link
   // leads a signed-in browser to /signin): signing out there shows the site.
+  // This runs after the effect above has written the mark "/" depends on.
   $effect(() => { if (atHome && location.pathname !== '/') address(); });
 
   function remember() {
@@ -73,8 +72,10 @@
   function address() {
     const url = new URL(location.href);
     url.hash = '';
-    // Signed out with nothing asked for, "/" is the public page: the form is at /signin.
-    if (!magic) url.pathname = account || roomInvite || linkedRoom || desktop || accountInvite || manage ? '/' : '/signin';
+    // With nothing asked for, "/" is Home only in a browser that remembers
+    // signing in, and the public page otherwise: the form is at /signin, and
+    // so is Home where the mark couldn't be kept, to be there after a reload.
+    if (!magic) url.pathname = roomInvite || linkedRoom || desktop || accountInvite || manage || (account && opensHome()) ? '/' : '/signin';
     for (const [key, value] of [['room', linkedRoom], ['desktop', desktop], ['device', desktop && phone ? 'phone' : ''], ['manage', manage]]) {
       if (value) url.searchParams.set(key, value); else url.searchParams.delete(key);
     }
@@ -110,13 +111,13 @@
     return principal;
   }
   // Signing in at /signin ends at "/", where the next visit finds Home.
-  function signedIn(principal: Principal) { asOf = undefined; me = principal; accountInvite = ''; address(); }
+  function signedIn(principal: Principal) { asOf = undefined; me = principal; rememberSignedIn(principal.kind === 'user'); accountInvite = ''; address(); }
   async function signOut() { await api('/auth/logout', {}); cancelJoin(); asOf = undefined; me = null; }
   /** The email's link, in whichever tab it opened: sign in, then go on to
    * wherever the tab that asked for it was going. */
   const useLink = () => run(async () => {
     const found = await api<Principal>('/auth/verify', { token: magic });
-    asOf = undefined; me = found;
+    asOf = undefined; me = found; rememberSignedIn(found.kind === 'user');
     magic = ''; accountInvite = '';
     if (!roomInvite && !linkedRoom && !desktop) {
       const going = takePending();
@@ -135,9 +136,10 @@
     void refresh().catch(() => { offline = true; }).finally(() => { ready = true; });
     const focus = () => { if (!busy && !joining) void refresh().catch(() => {}); };
     const hashChange = () => {
-      if (!location.hash) return;
-      cancelJoin();
       const next = new URLSearchParams(location.hash.slice(1));
+      // "#features" is a part of the site: index.html loads it, from this address.
+      if (!next.get('magic') && !next.get('accountInvite') && !next.get('roomInvite')) return;
+      cancelJoin();
       magic = next.get('magic') ?? magic; accountInvite = next.get('accountInvite') ?? accountInvite;
       roomInvite = next.get('roomInvite') ?? roomInvite; remember();
     };
@@ -151,7 +153,7 @@
     {#if asked || account}<header class="brand"><img src="/favicon.svg" width="28" height="28" alt="" />Cubie</header>
     {:else}<a class="brand" href="/#top"><img src="/favicon.svg" width="28" height="28" alt="" />Cubie</a>{/if}
   {/if}
-  {#if !ready || (visitor && !noSite)}
+  {#if !ready || visitor}
     <section class="col notice" aria-live="polite"><div class="mark spin"></div><h1>One moment…</h1></section>
   {:else if offline && !me}
     <Notice icon="offline" title="Can’t reach Cubie"><p class="sub">Check your internet connection and try again.</p>
