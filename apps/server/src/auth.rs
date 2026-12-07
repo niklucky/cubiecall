@@ -267,6 +267,17 @@ pub fn email(value: &str) -> Result<String> {
 pub async fn rate(s: &AppState, key: &str, limit: i64, period: i64) -> Result<()> {
     rate_connection(&mut *s.db.acquire().await?, key, limit, period).await
 }
+/// Count one against each of `limits` (key, limit) for this `period`, or
+/// against none of them: a request one limit refuses doesn't use up the
+/// others.
+pub async fn rate_all(s: &AppState, limits: &[(String, i64)], period: i64) -> Result<()> {
+    let mut tx = s.db.begin().await?;
+    for (key, limit) in limits {
+        spend(&mut tx, key, 1, *limit, period).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
 async fn rate_connection(
     db: &mut SqliteConnection,
     key: &str,
@@ -672,6 +683,61 @@ async fn send(s: &AppState, email: &str, code: &str, url: Option<&str>) -> anyho
     }
     s.http.post("https://api.resend.com/emails").bearer_auth(s.config.resend_api_key.as_deref().unwrap_or_default())
         .json(&json!({"from":s.config.mail_from,"to":[email],"subject":format!("{code} is your Cubie code"),"text":mail_text(code, url),"html":mail_html(code, url)}))
+        .send().await?.error_for_status()?;
+    Ok(())
+}
+/// Text that goes into an email's HTML, as text.
+fn html_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+/// An invitation to a private room, by email: who asks, to which room,
+/// and the link that lets them in (once, within seven days).
+/// `invite` is the invitation's hash: a send tried again after a timeout
+/// that had in fact gone out is the same email to Resend, not a second one.
+pub async fn send_room_invite(
+    s: &AppState,
+    invite: &str,
+    email: &str,
+    inviter: &str,
+    room: &str,
+    url: &str,
+) -> anyhow::Result<()> {
+    if let Some(dir) = &s.config.mail_dir {
+        use std::io::Write;
+        std::fs::create_dir_all(dir)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        // Beside the sign-in code's file, not over it. The link stays last.
+        let mut file = options.open(dir.join(format!("{}.invite.txt", hash(email))))?;
+        writeln!(file, "{inviter} invited you to {room} on Cubie:\n{url}")?;
+        return Ok(());
+    }
+    let text = format!(
+        "{inviter} invited you to {room}, a private room on Cubie.\n\nOpen this link to join:\n{url}\n\nIt works once, for 7 days, and only for this email address. New to Cubie? It makes your account too."
+    );
+    let (inviter_html, room_html) = (html_text(inviter), html_text(room));
+    let html = format!(
+        "<div style=\"font:16px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#16181d;max-width:420px\"><p style=\"margin:0 0 20px\"><b>{inviter_html}</b> invited you to <b>{room_html}</b>, a private room on Cubie.</p><p style=\"margin:0 0 20px\"><a href=\"{url}\" style=\"display:inline-block;background:#2f6feb;color:#ffffff;text-decoration:none;font-weight:600;padding:11px 20px;border-radius:10px\">Join {room_html}</a></p><p style=\"margin:0;color:#6b7280;font-size:13px\">The link works once, for 7 days, and only for this email address. New to Cubie? It makes your account too.</p></div>"
+    );
+    s.http.post("https://api.resend.com/emails").bearer_auth(s.config.resend_api_key.as_deref().unwrap_or_default())
+        .header("Idempotency-Key", format!("room-invite/{invite}"))
+        .json(&json!({"from":s.config.mail_from,"to":[email],"subject":format!("{inviter} invited you to {room} on Cubie"),"text":text,"html":html}))
         .send().await?.error_for_status()?;
     Ok(())
 }

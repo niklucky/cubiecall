@@ -490,6 +490,9 @@ impl Shell {
             return;
         }
         let expected = args.session.clone();
+        let asked = self.store.rooms_changed;
+        self.room_lists.0 += 1;
+        let ask = self.room_lists.0;
         cx.spawn(async move |this, cx| {
             let result = load_account(&args.server, args.session.as_deref()).await;
             let _ = this.update(cx, |s, cx| {
@@ -498,6 +501,10 @@ impl Shell {
                 }
                 match result {
                     Ok((p, rooms)) => {
+                        // A newer list came back first, or the rooms
+                        // changed here since: this one is older.
+                        let fresh = (s.store.rooms_changed == asked && ask > s.room_lists.1)
+                            || s.store.rooms_principal.as_deref() != Some(p.id.as_str());
                         s.store.bind_rooms(Some(&p.id));
                         // An account that never got its name (the app was
                         // quit at the question) is asked again at launch.
@@ -507,9 +514,13 @@ impl Shell {
                         }
                         s.args.name = p.name.clone();
                         s.principal = Some(p);
-                        s.store.refresh_rooms(rooms);
+                        if fresh {
+                            s.room_lists.1 = ask;
+                            s.store.refresh_rooms(rooms);
+                        }
                         s.store.save();
                         s.auth_message.clear();
+                        s.refresh_presence(cx);
                     }
                     Err(e) if unauthorized(&e) => {
                         // Home has nothing to show without an account.
@@ -522,6 +533,83 @@ impl Shell {
                     }
                 }
                 cx.notify();
+            });
+        })
+        .detach();
+    }
+    /// Ask for the rooms again, for who's in their calls now, while Home is
+    /// open. Quiet: a failure waits for the next time, and an expired
+    /// session for the next full refresh.
+    pub fn refresh_rooms(&mut self, cx: &mut Context<Self>) {
+        let args = self.args.clone();
+        if args.session.is_none() || self.principal.is_none() {
+            return;
+        }
+        let expected = args.session.clone();
+        let asked = self.store.rooms_changed;
+        self.room_lists.0 += 1;
+        let ask = self.room_lists.0;
+        cx.spawn(async move |this, cx| {
+            let rooms = request(&args.server, args.session.as_deref(), "/rooms", None, "GET")
+                .await
+                .and_then(|v| Ok(serde_json::from_value::<Vec<SavedRoom>>(v)?));
+            let _ = this.update(cx, |s, cx| {
+                if s.args.session != expected {
+                    return;
+                }
+                match rooms {
+                    // A newer list came back first, or the rooms changed
+                    // here since: this one is older.
+                    Ok(_) if s.store.rooms_changed != asked || ask < s.room_lists.1 => {}
+                    Ok(rooms) => {
+                        s.room_lists.1 = ask;
+                        s.store.refresh_rooms(rooms);
+                        cx.notify();
+                    }
+                    Err(e) => tracing::debug!("rooms: {e:#}"),
+                }
+            });
+        })
+        .detach();
+    }
+    /// Who's in the calls of your rooms, for Home's badges. Quiet when the
+    /// server can't say: what it said last holds a while.
+    pub fn refresh_presence(&mut self, cx: &mut Context<Self>) {
+        let args = self.args.clone();
+        if args.session.is_none() || self.principal.is_none() {
+            return;
+        }
+        let expected = args.session.clone();
+        self.presence_asks += 1;
+        let ask = self.presence_asks;
+        cx.spawn(async move |this, cx| {
+            let live = request(
+                &args.server,
+                args.session.as_deref(),
+                "/rooms/live",
+                None,
+                "GET",
+            )
+            .await
+            .and_then(|v| Ok(serde_json::from_value(v)?));
+            let _ = this.update(cx, |s, cx| {
+                if s.args.session != expected {
+                    return;
+                }
+                match live {
+                    Ok(live) => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        s.store.set_live(live, now, ask);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        tracing::debug!("who's in calls: {e:#}");
+                        // What it said last may be too old to show now.
+                        cx.notify();
+                    }
+                }
             });
         })
         .detach();

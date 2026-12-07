@@ -72,6 +72,7 @@ fn router(state: AppState) -> Router {
         .route("/api/auth/desktop/approve", post(auth::desktop_approve))
         .route("/api/auth/desktop/poll", post(auth::desktop_poll))
         .route("/api/rooms", get(rooms::list).post(rooms::create))
+        .route("/api/rooms/live", get(rooms::live))
         .route(
             "/api/rooms/{id}",
             get(rooms::detail)
