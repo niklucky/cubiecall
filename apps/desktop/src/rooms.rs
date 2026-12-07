@@ -436,6 +436,18 @@ impl RoomAccess {
                                 s.store.save();
                                 cx.notify();
                             });
+                            // An invitation accepted, or revoked elsewhere,
+                            // has no link to copy any more.
+                            let open =
+                                |hash: &String| detail.invites.iter().any(|i| &i.hash == hash);
+                            v.links.retain(|hash, _| open(hash));
+                            if v.issued
+                                .as_ref()
+                                .and_then(|i| i.hash.as_ref())
+                                .is_some_and(|h| !open(h))
+                            {
+                                v.issued = None;
+                            }
                             // Loaded in the call, it says who can be poked;
                             // if not, what was known of that still holds.
                             let mut detail = detail;

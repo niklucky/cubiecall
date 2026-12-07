@@ -112,6 +112,9 @@ pub struct Home {
     account: AccountView,
     account_open: bool,
     _activation: Subscription,
+    /// In front: Home asks the server for news only then, and as it comes
+    /// to the front.
+    active: bool,
     confirm_remove: Option<String>,
     /// The call you're in, if Home was opened during one.
     in_call: Option<InCall>,
@@ -361,7 +364,10 @@ impl Home {
             room_tab: RoomTab::History,
             _poll: cx.spawn(async move |this, cx| {
                 for tick in 0u32.. {
-                    let alive = this.update(cx, |_, cx| {
+                    let alive = this.update(cx, |this, cx| {
+                        if !this.active {
+                            return;
+                        }
                         Shell::global(cx).update(cx, |shell, cx| {
                             if tick > 0 && tick % ROOMS_EVERY == 0 {
                                 shell.refresh_rooms(cx);
@@ -384,8 +390,10 @@ impl Home {
             confirm_remove: None,
             in_call: None,
             account_open: false,
-            _activation: cx.observe_window_activation(window, |_, window, cx| {
-                if window.is_window_active() {
+            active: true,
+            _activation: cx.observe_window_activation(window, |this, window, cx| {
+                this.active = window.is_window_active();
+                if this.active {
                     Shell::global(cx).update(cx, |shell, cx| shell.refresh_account(cx));
                 }
             }),
@@ -855,7 +863,7 @@ impl Home {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .children(room.people.map(|n| {
+                            .children(room.people().map(|n| {
                                 count_badge(("people", ix), Icon::Users, n as usize, false)
                                     .tooltip(tooltip(people_tooltip(n, room.invited)))
                             }))
@@ -904,10 +912,12 @@ impl Home {
                                             .top_0()
                                             .invisible()
                                             .group_hover("row", |s| s.visible())
-                                            .tooltip(tooltip(if live > 0 {
-                                                "Join the call"
-                                            } else {
-                                                "Start a call"
+                                            // It covers the counts: say who's there.
+                                            .tooltip(tooltip(match room.live_now(now_secs()) {
+                                                Some(l) => {
+                                                    format!("Join {}", live_line(l))
+                                                }
+                                                None => "Start a call".to_owned(),
                                             }))
                                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                 cx.stop_propagation()
@@ -1438,7 +1448,7 @@ impl Home {
             Some(r) if r.owner.is_empty() => "Saved link".to_owned(),
             Some(r) => {
                 let mut facts = vec![r.kind.label().to_owned()];
-                match r.people {
+                match r.people() {
                     Some(1) => facts.push("Just you".into()),
                     Some(n) => facts.push(format!("{n} people")),
                     None => {}
@@ -1640,7 +1650,7 @@ impl Home {
             .map(|data| div().flex_none().child(format!("Your data · {data}")));
         let older = n + 1 < room_calls.len();
         let newer = n > 0;
-        let title = title_of(saved.as_ref(), room_calls.first().copied());
+        let title = title_of(saved.as_ref(), Some(&item));
 
         // Back to the room, then which call this is.
         let back = saved.as_ref().map(|room| {

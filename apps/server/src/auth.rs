@@ -267,6 +267,17 @@ pub fn email(value: &str) -> Result<String> {
 pub async fn rate(s: &AppState, key: &str, limit: i64, period: i64) -> Result<()> {
     rate_connection(&mut *s.db.acquire().await?, key, limit, period).await
 }
+/// Count one against each of `limits` (key, limit) for this `period`, or
+/// against none of them: a request one limit refuses doesn't use up the
+/// others.
+pub async fn rate_all(s: &AppState, limits: &[(String, i64)], period: i64) -> Result<()> {
+    let mut tx = s.db.begin().await?;
+    for (key, limit) in limits {
+        spend(&mut tx, key, 1, *limit, period).await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
 async fn rate_connection(
     db: &mut SqliteConnection,
     key: &str,

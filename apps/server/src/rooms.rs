@@ -91,9 +91,10 @@ pub struct Listed {
     #[sqlx(flatten)]
     #[serde(flatten)]
     room: Room,
-    /// Everyone who can join it now: its owner and each member (anyone who
-    /// accepted an invitation or joined, in a public room) still let in.
-    people: i64,
+    /// Everyone who can join it now: its owner and each member who accepted
+    /// an invitation, still let in. None for a public room, which anyone
+    /// with its link can join.
+    people: Option<i64>,
     /// Invitations nobody has used yet; the owner's alone to see.
     invited: i64,
 }
@@ -101,7 +102,7 @@ pub struct Listed {
 const LISTED: &str = "r.closed=0 AND r.expires IS NULL AND (r.owner=?1 OR EXISTS(SELECT 1 FROM memberships m WHERE m.room=r.id AND m.principal=?1 AND m.revoked=0))";
 pub async fn list(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Vec<Listed>>> {
     let p = auth::current(&s, &h).await?;
-    Ok(Json(sqlx::query_as(&format!("SELECT r.*, 1+(SELECT COUNT(*) FROM memberships m WHERE m.room=r.id AND m.revoked=0 AND m.principal<>r.owner) AS people, CASE WHEN r.owner=?1 THEN (SELECT COUNT(*) FROM room_invites i WHERE i.room=r.id AND i.used_by IS NULL AND i.expires>?2) ELSE 0 END AS invited FROM rooms r WHERE {LISTED} ORDER BY r.rowid DESC"))
+    Ok(Json(sqlx::query_as(&format!("SELECT r.*, CASE WHEN r.kind='public' THEN NULL ELSE 1+(SELECT COUNT(*) FROM memberships m WHERE m.room=r.id AND m.revoked=0 AND m.principal<>r.owner) END AS people, CASE WHEN r.owner=?1 THEN (SELECT COUNT(*) FROM room_invites i WHERE i.room=r.id AND i.used_by IS NULL AND i.expires>?2) ELSE 0 END AS invited FROM rooms r WHERE {LISTED} ORDER BY r.rowid DESC"))
         .bind(&p.id)
         .bind(now())
         .fetch_all(&s.db)
@@ -171,7 +172,7 @@ pub async fn live(
         let names = owner == p.id || kind != "public";
         let call = listed
             .get(id.as_str())
-            .filter(|room| number(&room["num_participants"]) != Some(0));
+            .filter(|room| number(&room["num_participants"]).unwrap_or(0) > 0);
         let Some(call) = call else {
             out.insert(
                 id,
@@ -211,11 +212,16 @@ pub async fn live(
                 continue;
             }
         };
+        // Each person once, however many devices they're on, and not
+        // whoever stepped away into another call.
+        let mut seen = HashSet::new();
         let people: Vec<String> = here
             .as_ref()
             .and_then(|here| here["participants"].as_array())
             .into_iter()
             .flatten()
+            .filter(|p| p["attributes"][AWAY].as_str().is_none_or(str::is_empty))
+            .filter(|p| seen.insert(media_principal(p["identity"].as_str().unwrap_or_default())))
             .map(|p| {
                 p["name"]
                     .as_str()
@@ -468,10 +474,8 @@ async fn mail_invite(
         ),
         (format!("invite-mail-to:{to}"), INVITE_MAILS_TO_ONE_A_DAY),
     ];
-    for (key, limit) in limits {
-        if auth::rate(s, &key, limit, 86400).await.is_err() {
-            return false;
-        }
+    if auth::rate_all(s, &limits, 86400).await.is_err() {
+        return false;
     }
     let inviter = auth::shown_name(&p.name, p.email.as_deref());
     let room = r.name.clone();
@@ -483,6 +487,10 @@ async fn mail_invite(
     .await;
     match first {
         Ok(Ok(())) => return true,
+        Ok(Err(e)) if refused(&e) => {
+            tracing::warn!("room invitation email refused: {e:#}");
+            return false;
+        }
         Ok(Err(e)) => tracing::warn!("room invitation email: {e:#}"),
         Err(_) => tracing::warn!("room invitation email: timed out"),
     }
@@ -503,12 +511,23 @@ async fn mail_invite(
             }
             match auth::send_room_invite(&s, &invite, &email, &inviter, &room, &url).await {
                 Ok(()) => return,
+                Err(e) if refused(&e) => {
+                    tracing::warn!("room invitation email refused: {e:#}");
+                    return;
+                }
                 Err(e) => tracing::warn!(attempt, "room invitation email: {e:#}"),
             }
         }
         tracing::error!("room invitation email: retries exhausted");
     });
     false
+}
+/// The mail service turned the email down for good (a bad address, say):
+/// trying again won't send it. Too many requests is worth waiting out.
+fn refused(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<reqwest::Error>()
+        .and_then(reqwest::Error::status)
+        .is_some_and(|s| s.is_client_error() && s != StatusCode::TOO_MANY_REQUESTS)
 }
 pub async fn revoke_invite(
     State(s): State<AppState>,

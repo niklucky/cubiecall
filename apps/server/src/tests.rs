@@ -57,8 +57,10 @@ impl Test {
                             let rooms: Vec<_> = rooms
                                 .lock()
                                 .unwrap()
-                                .keys()
-                                .map(|name| json!({"name":name}))
+                                .iter()
+                                .map(|(name, people)| {
+                                    json!({"name":name,"num_participants":people.len()})
+                                })
                                 .collect();
                             return (StatusCode::OK, Json(json!({"rooms":rooms})));
                         }
@@ -3507,6 +3509,9 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
         vec![
             json!({"identity":"x:1","name":"Anna"}),
             json!({"identity":"y:1"}),
+            // Anna on her phone too, and someone who stepped away.
+            json!({"identity":"x:2","name":"Anna"}),
+            json!({"identity":"z:1","name":"Lee","attributes":{(cubie_protocol::AWAY):"other"}}),
         ],
     );
     let (_, list, _) = t.req("GET", "/api/rooms", &admin, json!({})).await;
@@ -3533,6 +3538,15 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     );
     let (_, live, _) = t.req("GET", "/api/rooms/live", &g, json!({})).await;
     assert_eq!(live[&public], json!({"count":1}));
+    // Anyone with its link can join: no count of who may.
+    let (_, list, _) = t.req("GET", "/api/rooms", &g, json!({})).await;
+    let listed = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == public)
+        .unwrap();
+    assert_eq!(listed["people"], Value::Null);
     let (_, live, _) = t.req("GET", "/api/rooms/live", &admin, json!({})).await;
     assert_eq!(live[&public]["names"], json!(["Anna"]));
 }

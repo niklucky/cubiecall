@@ -83,6 +83,11 @@ pub struct Live {
 const LIVE_HOLDS_SECS: u64 = 90;
 
 impl SavedRoom {
+    /// How many people can join it; not counted for a public room, which
+    /// anyone with its link can join.
+    pub fn people(&self) -> Option<u32> {
+        self.people.filter(|_| self.kind != RoomKind::Public)
+    }
     /// Its call, if one is going on as far as anyone knows.
     pub fn live_now(&self, now: u64) -> Option<&Live> {
         self.live
@@ -403,6 +408,10 @@ pub struct Store {
     #[serde(default)]
     pub name: Option<String>,
     pub rooms: Vec<SavedRoom>,
+    /// Counts changes to `rooms`: a room list asked for before the last
+    /// change is out of date when it comes back.
+    #[serde(skip)]
+    pub rooms_changed: u64,
     /// Identity whose server room list is cached here; local history is separate.
     #[serde(default)]
     pub rooms_principal: Option<String>,
@@ -504,6 +513,7 @@ impl Store {
     /// An offline/failed refresh must never leave the previous account's cache.
     pub fn bind_rooms(&mut self, principal: Option<&str>) {
         if self.rooms_principal.as_deref() != principal {
+            self.rooms_changed += 1;
             self.rooms.clear();
             self.rooms_principal = principal.map(str::to_owned);
         }
@@ -524,6 +534,7 @@ impl Store {
             .and_then(|b| b.get(id))
     }
     pub fn refresh_rooms(&mut self, rooms: Vec<SavedRoom>) {
+        self.rooms_changed += 1;
         // The list says nothing of calls: what presence said holds.
         let mut live: HashMap<String, Live> = self
             .rooms
@@ -594,6 +605,7 @@ impl Store {
         self.refresh_rooms(rooms);
     }
     pub fn cache_room(&mut self, mut room: SavedRoom) {
+        self.rooms_changed += 1;
         if self.is_hidden(&room.id) {
             return;
         }
@@ -643,6 +655,7 @@ impl Store {
 
     /// Closing is permanent; it must never create a restorable local bookmark.
     pub fn close_room(&mut self, id: &str) {
+        self.rooms_changed += 1;
         self.rooms.retain(|r| r.id != id);
         for bookmarks in self.bookmarks.values_mut() {
             bookmarks.remove(id);
@@ -653,6 +666,7 @@ impl Store {
     }
 
     pub fn remove_room(&mut self, id: &str) {
+        self.rooms_changed += 1;
         if let Some(p) = &self.rooms_principal {
             self.hidden_rooms
                 .entry(p.clone())
@@ -667,6 +681,7 @@ impl Store {
         if name.is_empty() {
             return;
         }
+        self.rooms_changed += 1;
         if self.owns_room(id)
             && let Some(alias) = self
                 .rooms_principal
@@ -683,6 +698,7 @@ impl Store {
 
     /// Keep a one-time room: it joins the rooms list under `name`.
     pub fn keep_room(&mut self, id: &str, name: &str) -> bool {
+        self.rooms_changed += 1;
         let Some(principal) = &self.rooms_principal else {
             return false;
         };
