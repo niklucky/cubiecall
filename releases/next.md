@@ -5,3 +5,4 @@ The button in a Cubie invitation email takes you straight to the call’s joinin
 ## Smaller improvements
 
 - If a web call can’t connect, Cubie tells you how to retry and confirms when you’re already signed in.
+- Calls can fall back to a secure relay when a network blocks the direct media connection.

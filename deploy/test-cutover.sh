@@ -149,6 +149,14 @@ with sqlite3.connect('/var/lib/cubie/cubie.db') as db:
 PY
 
 # Simulate an interruption after writing the new config and before restarting.
+mkdir /opt/cubie/turn
+cat >/opt/cubie/turn/livekit.yaml <<'YAML'
+  turn_servers:
+    - host: turn.example.test
+      port: 5349
+      protocol: tls
+      secret_file: /opt/cubie/turn/secret
+YAML
 echo '# changed' >>/bundle/deploy/livekit.yaml
 touch /mock/fail-daemon-reload
 must_fail
@@ -156,6 +164,8 @@ rm /mock/fail-daemon-reload
 : >/mock/service-log
 install_app
 grep -qx 'restart cubie-livekit' /mock/service-log
+grep -A1 '^rtc:$' /opt/cubie/livekit.yaml | grep -qx '  turn_servers:'
+grep -qx '      secret_file: /opt/cubie/turn/secret' /opt/cubie/livekit.yaml
 : >/mock/service-log
 install_app
 grep -qx 'start cubie-livekit' /mock/service-log

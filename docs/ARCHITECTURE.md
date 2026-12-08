@@ -166,6 +166,6 @@ Stages and the budget: [PLAN.md](PLAN.md#mobile-ios-first-then-android). Screens
 
 Only me and friends, self-hosted on one VPS. About 10 people per call at most. Android users join through the mobile web client.
 
-Production origin: https://cubiecall.com ([DEPLOY.md](DEPLOY.md)). The VPS is shared with other projects and already runs nginx with certbot, so we use those rather than Caddy. LiveKit takes all media on one UDP port (7882) with a TCP fallback (7881), so the firewall story is two ports. The Mac app ships as one build per architecture, signed with a self-signed certificate (so updates keep their permissions) until it's worth paying for notarization.
+Production origin: https://cubiecall.com ([DEPLOY.md](DEPLOY.md)). The VPS is shared with other projects and already runs nginx with certbot, so we use those rather than Caddy. LiveKit accepts direct media over UDP 7882 or TCP 7881. Cubie can also route media through a TURN/TLS relay on TCP 5349. LiveKit gives joining clients time-limited relay credentials. The Mac app ships as one build per architecture, signed with a self-signed certificate (so updates keep their permissions) until it's worth paying for notarization.
 
 Mac room links preserve the current native identity; missing or expired credentials open the sign-in window, and the call is joined once signed in. Admission includes a backward-compatible room display name for unsaved links. Home refreshes the room list on activation and keeps account actions behind its profile row.

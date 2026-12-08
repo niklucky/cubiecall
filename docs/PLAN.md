@@ -162,7 +162,8 @@ Design: [UI.md](UI.md).
 Started early (2026-11-03), ahead of Stages 3–6, with open room links. Invite-only auth and room policies shipped on 2026-11-11 with the web/API update and signed Mac build 54 (Apple Silicon and Intel). Production checks passed for secure guest sessions, admission rules, retired open joins and the nginx signaling gate; the Resend sender domain is verified. Signed Mac build 55 adds native room creation, invitations and access management; isolated native/API checks cover guest redemption, return, removal, invitation revocation, public admission, non-owner controls and room closure. The focused web join flow and read-only access preflight shipped on 2026-11-12; signed Mac build 56 adds the explicit browser-identity handoff. Runbook: [DEPLOY.md](DEPLOY.md).
 
 - [x] ~~LiveKit on a single node: one UDP port (7882), TCP fallback (7881)~~ — calls from outside connect over UDP
-- [ ] Built-in TURN/TLS for strict networks (only 443 open)
+- [x] ~~TURN/TLS fallback on TCP 5349 for clients that cannot reach the direct media ports~~
+- [ ] TURN/TLS on a dedicated 443 endpoint for networks that only allow outbound HTTPS ports
 - [x] ~~HTTPS, systemd units, server, and static web files~~ — nginx + Let's Encrypt (the box already runs them for other projects, so not Caddy); `make deploy`
 - [x] ~~Russian HTTPS proxy and Mac API failover~~ — `cubiecall.ru` serves the same site, API and signaling. Mac failover is ready for the next release. [Deployment notes](DEPLOY.md#optional-reserve-domain)
 - [ ] SQLite backups

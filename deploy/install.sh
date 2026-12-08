@@ -190,7 +190,12 @@ if [ -z "$upgrade" ] && [ -x "$ROOT/bin/cubie-server" ] && [ -L "$ENABLED_SITE" 
     site_active=1
 fi
 
-put "$STAGE/deploy/livekit.yaml" $ROOT/livekit.yaml 644
+if [ -f "$ROOT/turn/livekit.yaml" ]; then
+    sed "/^rtc:\$/r $ROOT/turn/livekit.yaml" "$STAGE/deploy/livekit.yaml" > "$STAGE/livekit.yaml"
+    put "$STAGE/livekit.yaml" "$ROOT/livekit.yaml" 644
+else
+    put "$STAGE/deploy/livekit.yaml" "$ROOT/livekit.yaml" 644
+fi
 put "$STAGE/deploy/systemd/cubie-livekit.service" /etc/systemd/system/cubie-livekit.service 644
 put "$STAGE/deploy/systemd/cubie-server.service" /etc/systemd/system/cubie-server.service 644
 put "$RENDERED/public.env" "$ROOT/public.env" 644
