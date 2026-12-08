@@ -37,6 +37,7 @@ Under the video: your microphone, your camera and screen sharing, then **People*
 
 | The page says | What it means |
 |---|---|
+| Cubie couldn’t connect to the call | Press **Join call** to retry from the joining page. If it keeps happening, try another browser or network |
 | This call has ended | The room was closed, or a quick call’s link ran out. Ask for a new link |
 | This invitation was already used | Each invitation works for one person. If that was you, sign in; if not, ask for a new one |
 | This invitation has expired | Ask the person who invited you for a new link |

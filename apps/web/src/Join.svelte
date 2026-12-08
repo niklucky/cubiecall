@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, type Entry, type Principal, type CallRoom } from './api';
+  import { CallConnectionError } from './call';
   import type { TestEntry } from './test-entry';
   import { loadJoinEntry, type JoinFlow } from './join-flow';
   import { MediaPreview, type PreviewState, type JoinOptions } from './media';
@@ -143,7 +144,9 @@
       });
     } catch (e) {
       if (current()) await loadEntry();
-      if (current()) error = problem(e);
+      if (current()) error = e instanceof CallConnectionError
+        ? `${account ? 'You’re signed in. ' : ''}${e.message}`
+        : problem(e);
     } finally { if (current()) busy = false; }
   }
   async function copyInvitation() {

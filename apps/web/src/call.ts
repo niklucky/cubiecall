@@ -50,6 +50,12 @@ export async function requestJoin(room: string) {
   return api<{url: string; token: string; identity: string; poke_key?: string}>('/join', {room});
 }
 
+export class CallConnectionError extends Error {
+  constructor(cause: unknown) {
+    super('Cubie couldn’t connect to the call. Try joining again, or try another browser or network.', { cause });
+  }
+}
+
 export interface Tile {
   id: string;
   identity: string;
