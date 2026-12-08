@@ -685,6 +685,7 @@ pub async fn entry(
                 return Ok(Json(json!({"state":"expired"})));
             }
             let email_proved = used.is_none()
+                && p.as_ref().is_none_or(|p| p.kind != "user")
                 && kind == "member"
                 && email.is_some()
                 && email_proof_hash.is_some()
@@ -758,7 +759,7 @@ pub async fn entry(
         if let Some((kind, email, _, email_proved)) = invitation {
             value["inviteKind"] = json!(kind);
             if let Some(email) = email {
-                if email_proved {
+                if email_proved && state == "invite" {
                     let name: Option<String> = sqlx::query_scalar(
                         "SELECT p.name FROM principals p JOIN identities i ON i.principal=p.id
                          WHERE i.provider='email' AND i.subject=?",

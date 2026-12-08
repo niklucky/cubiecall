@@ -84,7 +84,7 @@ sh turn/stage.sh quipcall.com cubiecall.com
 sh turn/activate.sh
 ```
 
-Staging starts the relay. Activation checks for active calls before restarting LiveKit. Exit status 75 means there are still participants. Once activated, the installer preserves `/opt/cubie/turn/livekit.yaml` across full deploys. Verify the certificate from outside the VPS and join a test room with ICE set to relay-only to check that media flows through TURN.
+Staging starts the relay. Run activation at a quiet time because a LiveKit restart disconnects any calls in progress. Activation checks for participants immediately before restarting. Exit status 75 means there are still participants. Once activated, the installer preserves `/opt/cubie/turn/livekit.yaml` across full deploys. Verify the certificate from outside the VPS and join a test room with ICE set to relay-only to check that media flows through TURN.
 
 Some networks allow outbound TLS only on 443. Serving TURN there requires a dedicated IPv4 address or a separate TLS frontend, since the current VPS shares its 443 listener across HTTPS sites.
 

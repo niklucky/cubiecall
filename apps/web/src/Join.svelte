@@ -241,8 +241,10 @@
         <p class="foot"><button type="button" class="lk" onclick={() => (choosing = true)}>Change microphone or camera</button></p>
       {/if}
     {/if}
-    <p class="foot">
-      {#if account}Signed in as {account.email}{:else}Have a Cubie account? <button type="button" class="lk" disabled={working} onclick={() => (wantsAccount = true)}>Sign in</button>{/if}
-    </p>
+    {#if !emailJoin}
+      <p class="foot">
+        {#if account}Signed in as {account.email}{:else}Have a Cubie account? <button type="button" class="lk" disabled={working} onclick={() => (wantsAccount = true)}>Sign in</button>{/if}
+      </p>
+    {/if}
   </form>
 {/if}

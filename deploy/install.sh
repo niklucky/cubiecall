@@ -22,6 +22,17 @@ SITE=/etc/nginx/sites-available/$DOMAIN.conf
 ENABLED_SITE=/etc/nginx/sites-enabled/$DOMAIN.conf
 LIVEKIT_VERSION=1.13.11
 
+livekit_config=$STAGE/deploy/livekit.yaml
+turn_config=$ROOT/turn/livekit.yaml
+if [ -e "$turn_config" ]; then
+    if [ "$(grep -cx 'rtc:' "$livekit_config")" != 1 ] || ! grep -qx '  turn_servers:' "$turn_config"; then
+        echo 'Cannot merge the active TURN settings into the LiveKit configuration.' >&2
+        exit 1
+    fi
+    sed "/^rtc:\$/r $turn_config" "$livekit_config" > "$STAGE/livekit.yaml"
+    livekit_config=$STAGE/livekit.yaml
+fi
+
 # Install $1 as $2 with mode $3 unless identical.
 put() {
 	cmp -s "$1" "$2" && return 0
@@ -190,12 +201,7 @@ if [ -z "$upgrade" ] && [ -x "$ROOT/bin/cubie-server" ] && [ -L "$ENABLED_SITE" 
     site_active=1
 fi
 
-if [ -f "$ROOT/turn/livekit.yaml" ]; then
-    sed "/^rtc:\$/r $ROOT/turn/livekit.yaml" "$STAGE/deploy/livekit.yaml" > "$STAGE/livekit.yaml"
-    put "$STAGE/livekit.yaml" "$ROOT/livekit.yaml" 644
-else
-    put "$STAGE/deploy/livekit.yaml" "$ROOT/livekit.yaml" 644
-fi
+put "$livekit_config" "$ROOT/livekit.yaml" 644
 put "$STAGE/deploy/systemd/cubie-livekit.service" /etc/systemd/system/cubie-livekit.service 644
 put "$STAGE/deploy/systemd/cubie-server.service" /etc/systemd/system/cubie-server.service 644
 put "$RENDERED/public.env" "$ROOT/public.env" 644

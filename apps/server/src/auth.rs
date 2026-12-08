@@ -942,8 +942,18 @@ pub struct EmailInvite {
 /// membership commit together so even concurrent requests can use it once.
 pub async fn accept_email_invite(
     State(s): State<AppState>,
+    h: HeaderMap,
     Json(req): Json<EmailInvite>,
 ) -> Result<Response> {
+    match current(&s, &h).await {
+        Ok(p) if p.kind == "user" => {
+            return Err(AppError::forbidden(
+                "You’re already signed in. Join with this account or sign out first.",
+            ));
+        }
+        Err(e) if e.status != StatusCode::UNAUTHORIZED => return Err(e),
+        _ => {}
+    }
     let name = clean_name(&req.name);
     if name.is_empty() {
         return Err(AppError::bad("Enter a display name"));

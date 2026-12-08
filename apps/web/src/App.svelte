@@ -264,7 +264,10 @@
       try {
         await r.connect(url, token);
       } catch (e) {
-        if (e instanceof ConnectionError && (e.reason === ConnectionErrorReason.InternalError || e.reason === ConnectionErrorReason.Timeout)) {
+        if (e instanceof ConnectionError && [
+          ConnectionErrorReason.InternalError, ConnectionErrorReason.Timeout,
+          ConnectionErrorReason.WebSocket, ConnectionErrorReason.ServerUnreachable,
+        ].includes(e.reason)) {
           throw new CallConnectionError(e);
         }
         throw e;

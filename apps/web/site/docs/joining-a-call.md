@@ -23,6 +23,8 @@ Your microphone starts on and your camera off. The browser asks for the micropho
 
 A private room lets in only the people its owner invited. If Cubie emailed you the invitation, use the button in that email to open the joining page. Press **Join call** when you're ready.
 
+If you're signed in to a different account that can't access the room, use **Use another email** to sign out and continue with the invitation.
+
 If the owner shared the invitation link with you separately, Cubie asks you to verify your email with a six-digit code. When the invitation names an address, Cubie fills it in for you. Both kinds of invitation can create a Cubie account for you when you first join.
 
 Opening a private room's link without an invitation shows "You need an invitation". Ask the room's owner for one.

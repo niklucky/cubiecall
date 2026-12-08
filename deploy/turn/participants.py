@@ -15,7 +15,8 @@ def encoded(value):
 
 
 keys = next(line for line in Path("/opt/cubie/secrets.env").read_text().splitlines() if line.startswith("LIVEKIT_KEYS="))
-key, secret = (value.strip() for value in shlex.split(keys.split("=", 1)[1])[0].split(":", 1))
+value = " ".join(shlex.split(keys.split("=", 1)[1], comments=False))
+key, secret = (part.strip() for part in value.split(":", 1))
 header = {"alg": "HS256", "typ": "JWT"}
 claims = {"iss": key, "exp": int(time.time()) + 30, "video": {"roomList": True}}
 signed = b".".join(encoded(json.dumps(value).encode()) for value in (header, claims))
