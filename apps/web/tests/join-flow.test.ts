@@ -47,13 +47,25 @@ test('a failed join reaches the page that asked for it', async () => {
   effects.join = async () => { throw new Error('This call is full or unavailable'); };
   await assert.rejects(flow.run(input, effects), /full or unavailable/);
 });
+test('joining with email proof uses the account and room from the same acceptance', async () => {
+  const { input, effects, calls, flow } = setup();
+  effects.identify = async () => { throw new Error('Already signed in by the invitation'); };
+  effects.redeem = async () => { throw new Error('Already accepted the invitation'); };
+  effects.acceptEmail = async name => {
+    calls.push(`accept:${name}`);
+    return { principal: { ...principal, name: 'Friend', kind: 'user' }, room };
+  };
+  await flow.run(input, effects);
+  assert.deepEqual(calls, ['accept:Guest', 'accepted:claimed-room', 'stop', 'join:claimed-room:Friend:camera-one']);
+});
 test('an invitation is checked before joining, and a room link by its room', async () => {
   const { input } = setup();
   const seen: unknown[] = [];
   const entry = await loadJoinEntry(input, async body => { seen.push(body); return { state: 'private' }; });
   assert.equal(entry.state, 'private');
+  await loadJoinEntry({ ...input, emailProof: 'proof' }, async body => { seen.push(body); return { state: 'invite' }; });
   assert.equal((await loadJoinEntry({ roomId: 'room', invitation: '' }, async body => { seen.push(body); return { state: 'ready' }; })).state, 'ready');
-  assert.deepEqual(seen, [{ invite: 'invite' }, { room: 'room' }]);
+  assert.deepEqual(seen, [{ invite: 'invite' }, { invite: 'invite', email_proof: 'proof' }, { room: 'room' }]);
   assert.equal((await loadJoinEntry({ roomId: '', invitation: '' }, async () => { throw new Error('not asked'); })).state, 'unavailable');
 });
 test('the email link finds where its reader was going, once, for half an hour', () => {

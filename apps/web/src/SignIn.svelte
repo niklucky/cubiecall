@@ -10,11 +10,12 @@
   // Email, then the six digits from it. Signing in and signing up are the
   // same two screens: an invitation decides which it is, not the person.
   // An address with no account and no invitation is told so on the first.
-  let { title, sub, foot = 'No password needed.', invite = '', pending = {}, hero, onsignedin }:
-    { title: string; sub: string; foot?: string; invite?: string; pending?: Pending; hero?: Snippet;
+  let { title, sub, foot = 'No password needed.', invite = '', inviteEmail = '', pending = {}, hero, onsignedin }:
+    { title: string; sub: string; foot?: string; invite?: string; inviteEmail?: string; pending?: Pending; hero?: Snippet;
       onsignedin: (principal: Principal) => void } = $props();
   let step = $state<'email' | 'code'>('email');
-  let email = $state('');
+  let enteredEmail = $state('');
+  const email = $derived(inviteEmail || enteredEmail);
   let challenge = '';
   let code = $state('');
   let error = $state('');
@@ -72,8 +73,8 @@
     <h1>{title}</h1>
     <p class="sub">{sub}</p>
     <!-- svelte-ignore a11y_autofocus -->
-    <input class="in" type="email" name="email" bind:value={email} placeholder="Your email" autocomplete="email" autocapitalize="off" spellcheck="false" aria-label="Your email" disabled={busy} autofocus required />
-    <button class="btn" disabled={busy || !valid}>{busy ? 'Sending…' : 'Continue'}</button>
+    <input class="in" type="email" name="email" value={email} oninput={(e) => { enteredEmail = e.currentTarget.value; }} readonly={!!inviteEmail} placeholder="Your email" autocomplete="email" autocapitalize="off" spellcheck="false" aria-label="Your email" disabled={busy} autofocus required />
+    <button class="btn" disabled={busy || !valid}>{busy ? 'Sending…' : inviteEmail ? 'Send code' : 'Continue'}</button>
     {#if error}<p class="err" role="alert">{error}</p>{/if}
     <p class="foot">{foot}</p>
   </form>
@@ -86,7 +87,7 @@
     {#if error}<p class="err" role="alert">{error}</p>{/if}
     <p class="foot">
       <button class="lk" type="button" disabled={busy || wait > 0} onclick={send}>{wait > 0 ? `Send a new code in ${wait} s` : 'Send a new code'}</button>
-      · <button class="lk" type="button" disabled={busy} onclick={() => { step = 'email'; error = ''; }}>Use a different email</button>
+      {#if !inviteEmail}· <button class="lk" type="button" disabled={busy} onclick={() => { step = 'email'; error = ''; }}>Use a different email</button>{/if}
     </p>
     <details class="help"><summary>Didn’t get it?</summary>
       <p>Look in spam, and check the address above. If several codes came, the newest is the one that works.</p>

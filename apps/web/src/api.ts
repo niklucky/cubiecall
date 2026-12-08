@@ -34,6 +34,8 @@ export type Entry = {
   /** `host`: whose room it is. `mine`: yours. */
   room?: Pick<CallRoom, 'id' | 'name' | 'kind' | 'icon'> & { host?: string | null; mine?: boolean };
   inviteKind?: 'guest' | 'member';
+  inviteEmail?: string;
+  emailJoin?: { email: string; name: string };
 };
 export class ApiError extends Error {
   status: number;
