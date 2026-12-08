@@ -3483,8 +3483,8 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     let t = Test::new().await;
     let admin = t.admin().await;
     let room = t.room(&admin, "private").await;
-    // An invitation for an email goes to it, with the same link the owner
-    // gets to send some other way.
+    // The owner gets the shareable link. The recipient's email also carries
+    // a one-time sign-in proof.
     let (status, v, _) = t
         .req(
             "POST",
@@ -3504,9 +3504,39 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     };
     let mail = std::fs::read_to_string(outbox("friend@example.com")).unwrap();
     assert!(mail.contains("invited you to Project"), "{mail}");
-    assert!(mail.trim_end().ends_with(url), "{mail}");
+    let email_url = mail.lines().last().unwrap();
+    let email_proof = email_url
+        .strip_prefix(url)
+        .and_then(|suffix| suffix.strip_prefix("&emailProof="))
+        .unwrap();
+    assert_eq!(email_proof.len(), 64);
     let token = url.split('=').nth(1).unwrap();
+    assert_ne!(email_proof, token);
     assert_eq!(v["hash"], auth::hash(token));
+    let entry = async |body: Value| t.req("POST", "/api/entry", "", body).await.1;
+    let shared = entry(json!({"invite":token})).await;
+    assert_eq!(shared["state"], "signin");
+    assert_eq!(shared["inviteEmail"], "friend@example.com");
+    assert!(shared.get("emailJoin").is_none());
+    let emailed = entry(json!({"invite":token,"email_proof":email_proof})).await;
+    assert_eq!(emailed["state"], "invite");
+    assert_eq!(
+        emailed["emailJoin"],
+        json!({"email":"friend@example.com","name":""})
+    );
+    let email_entry = async |session: &str| {
+        t.req(
+            "POST",
+            "/api/entry",
+            session,
+            json!({"invite":token,"email_proof":email_proof}),
+        )
+        .await
+        .1
+    };
+    let owner_entry = email_entry(&admin).await;
+    assert_eq!(owner_entry["state"], "ready");
+    assert!(owner_entry.get("emailJoin").is_none());
     // Older apps don't ask for the email: they show the link themselves.
     let (_, v, _) = t
         .req(
@@ -3538,6 +3568,9 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     assert_eq!(live[&room], json!({"count":0,"names":[]}));
     // Someone takes the link for anyone, and there's a call.
     let (g, _) = t.user(&admin, "max@example.com").await;
+    let other_entry = email_entry(&g).await;
+    assert_eq!(other_entry["state"], "signin");
+    assert!(other_entry.get("emailJoin").is_none());
     let guest_token = v["url"].as_str().unwrap().split('=').nth(1).unwrap();
     assert_eq!(
         t.req(
@@ -3550,6 +3583,9 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
         .0,
         StatusCode::OK
     );
+    let member_entry = email_entry(&g).await;
+    assert_eq!(member_entry["state"], "ready");
+    assert!(member_entry.get("emailJoin").is_none());
     t.calls.lock().unwrap().insert(
         room.clone(),
         vec![
@@ -3598,4 +3634,40 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
     assert_eq!(listed["people"], Value::Null);
     let (_, live, _) = t.req("GET", "/api/rooms/live", &admin, json!({})).await;
     assert_eq!(live[&public]["names"], json!(["Anna"]));
+
+    let accept = async |proof: &str, session: &str| {
+        t.req(
+            "POST",
+            "/api/auth/invite",
+            session,
+            json!({"invite":token,"email_proof":proof,"name":"Friend"}),
+        )
+        .await
+    };
+    let (status, _, cookie) = accept(email_proof, &admin).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(cookie.is_none());
+    let (status, _, cookie) = accept(token, "").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(cookie.is_none());
+    // Previews leave the proof available, and two Join clicks can only
+    // create one session and one membership.
+    let (a, b) = tokio::join!(accept(email_proof, ""), accept(email_proof, ""));
+    let (ok, rejected) = if a.0 == StatusCode::OK {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    assert_eq!(ok.0, StatusCode::OK, "{}", ok.1);
+    assert_eq!(rejected.0, StatusCode::BAD_REQUEST);
+    assert!(rejected.2.is_none());
+    assert_eq!(ok.1["principal"]["email"], "friend@example.com");
+    assert_eq!(ok.1["principal"]["name"], "Friend");
+    assert_eq!(ok.1["room"]["id"], room);
+    let session = ok.2.unwrap();
+    assert_eq!(t.join(&session, &room).await.0, StatusCode::OK);
+    assert_eq!(
+        entry(json!({"invite":token,"email_proof":email_proof})).await,
+        json!({"state":"used"})
+    );
 }

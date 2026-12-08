@@ -1,11 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { api, type Entry, type Principal, type CallRoom } from './api';
+  import { CallConnectionError } from './call';
   import type { TestEntry } from './test-entry';
   import { loadJoinEntry, type JoinFlow } from './join-flow';
   import { MediaPreview, type PreviewState, type JoinOptions } from './media';
   import { copy, firstName, problem } from './ui';
-  import { kept } from './site';
+  import { keep, kept } from './site';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import Notice from './Notice.svelte';
@@ -13,8 +14,8 @@
 
   // The door to a call. A link asks for a name and nothing else; a private
   // room asks who you are first. It never offers an app and never opens one.
-  let { roomId, invitation, me, callError, joining, flow, testEntry, identify, accepted, onjoin, onme, onhome, onsignout }:
-    { roomId: string; invitation: string; me: Principal | null; callError: string; joining: boolean; flow: JoinFlow; testEntry?: TestEntry;
+  let { roomId, invitation, emailProof, me, callError, joining, flow, testEntry, identify, accepted, onjoin, onme, onhome, onsignout }:
+    { roomId: string; invitation: string; emailProof: string; me: Principal | null; callError: string; joining: boolean; flow: JoinFlow; testEntry?: TestEntry;
       identify: (name: string, current: () => boolean) => Promise<Principal>; accepted: (room: CallRoom) => void;
       onjoin: (id: string, name: string, options: JoinOptions, title: string) => Promise<void>;
       onme: (principal: Principal) => void; onhome: () => void; onsignout: () => Promise<void> } = $props();
@@ -26,6 +27,7 @@
   let copied = $state(false);
   let name = $state(kept('cubie.name') ?? '');
   let identityId: string | undefined;
+  let namedInvitation: string | undefined;
   // The microphone is asked for when the call starts; the camera shows here first.
   let microphone = $state(true);
   let media = $state.raw<PreviewState>({ audioBusy: false, videoBusy: false, audioError: '', videoError: '' });
@@ -43,6 +45,7 @@
   const working = $derived(busy || joining);
   const account = $derived(me?.kind === 'user' ? me : null);
   const room = $derived(entry?.room);
+  const emailJoin = $derived(entry?.emailJoin);
   const host = $derived(firstName(room?.host ?? ''));
   const microphones = $derived(devices.filter(d => d.kind === 'audioinput' && d.deviceId));
   const cameras = $derived(devices.filter(d => d.kind === 'videoinput' && d.deviceId));
@@ -62,12 +65,13 @@
   });
   const title = $derived(
     !room ? 'Join the call'
-    : account && !account.name ? 'You’re in. What’s your name?'
+    : !emailJoin && account && !account.name ? 'You’re in. What’s your name?'
     : room.mine ? (room.kind === 'direct' ? 'Your call' : room.name)
     : room.kind === 'direct' ? (host ? `${host} invited you to a call` : 'You’re invited to a call')
     : room.name);
   const sub = $derived(
     !room ? ''
+    : emailJoin ? `Joining as ${emailJoin.email}`
     : account && !account.name ? (host && !room.mine ? `${host} and the others will see it in ${room.kind === 'direct' ? 'the call' : room.name}.` : 'The others will see it in the call.')
     : room.mine ? (room.kind === 'direct' ? 'Send the link to someone, then join.' : '')
     : room.kind === 'direct' || !host ? '' : `${host}’s room`);
@@ -76,15 +80,20 @@
     const current = ++request;
     loading = true;
     try {
-      const result = await loadJoinEntry({ invitation, roomId }, body => api<Entry>('/entry', body));
+      const result = await loadJoinEntry({ invitation, roomId, emailProof }, body => api<Entry>('/entry', body));
       if (alive && current === request) { entry = result; error = ''; }
     } catch {
       if (alive && current === request) entry = null;
     } finally { if (alive && current === request) loading = false; }
   }
-  $effect(() => { void roomId; void invitation; void me?.id; void loadEntry(); });
+  $effect(() => { void roomId; void invitation; void emailProof; void me?.id; void loadEntry(); });
   $effect(() => {
-    if (me && identityId !== me.id) { identityId = me.id; if (me.name || me.kind === 'user') name = me.name; }
+    if (emailJoin) {
+      if (namedInvitation !== invitation) { namedInvitation = invitation; name = emailJoin.name; }
+    } else if (me && identityId !== me.id) {
+      identityId = me.id;
+      if (me.name || me.kind === 'user') name = me.name;
+    }
   });
   $effect(() => { if (video) video.srcObject = media.video ? new MediaStream([media.video]) : null; });
   // Only a call is worth a camera: any other screen lets go of it.
@@ -120,16 +129,34 @@
     const options: JoinOptions = testOptions ?? { microphone, camera: !!media.video,
       audioDeviceId: audioId || undefined,
       videoDeviceId: media.video?.getSettings().deviceId || videoId || undefined };
+    const proof = emailJoin ? { invite: invitation, email_proof: emailProof } : null;
     try {
       await flow.run({ roomId, invitation, name: name.trim(), title: room?.name ?? roomId, options }, {
         identify, accepted,
+        acceptEmail: proof ? async (name, current) => {
+          const result = await api<{ principal: Principal; room: CallRoom }>('/auth/invite', { ...proof, name });
+          if (current()) { onme(result.principal); keep('cubie.name', result.principal.name); }
+          return result;
+        } : undefined,
         redeem: token => api<CallRoom>('/invites/redeem', { token }),
         stopPreview: () => preview.stop(),
         join: onjoin,
       });
     } catch (e) {
-      if (current()) { error = problem(e); await loadEntry(); }
+      if (current()) await loadEntry();
+      if (current()) error = e instanceof CallConnectionError
+        ? `${account ? 'You’re signed in. ' : ''}${e.message}`
+        : problem(e);
     } finally { if (current()) busy = false; }
+  }
+  async function copyInvitation() {
+    const url = new URL(location.href);
+    if (invitation) {
+      const fragment = new URLSearchParams({ roomInvite: invitation });
+      if (emailProof) fragment.set('emailProof', emailProof);
+      url.hash = fragment.toString();
+    }
+    copied = await copy(url.href);
   }
   function signedIn(principal: Principal) { wantsAccount = false; onme(principal); }
   async function another() { await onsignout(); wantsAccount = true; }
@@ -145,12 +172,12 @@
   <Notice icon="offline" title="Can’t reach Cubie"><p class="sub">Check your internet connection and try again.</p><button class="btn" disabled={loading} onclick={() => void loadEntry()}>Try again</button></Notice>
 {:else if view === 'unsupported'}
   <Notice icon="globe" title="Open this link in Safari or Chrome"><p class="sub">This app’s built-in browser can’t make calls.</p>
-    <button class="btn" onclick={async () => { copied = await copy(location.href); }}>{copied ? 'Copied' : 'Copy link'}</button></Notice>
+    <button class="btn" onclick={copyInvitation}>{copied ? 'Copied' : 'Copy link'}</button></Notice>
 {:else if view === 'signin'}
   {#if room}
     <SignIn title={host ? `${host} invited you to ${room.name}` : `You’re invited to ${room.name}`}
-      sub={entry?.inviteKind === 'member' ? `This call is private. Enter the email ${host || 'the owner'} invited, and we’ll send you a code to get in.` : 'This call is private. Enter your email and we’ll send you a code to get in.'}
-      invite={invitation} pending={invitation ? { roomInvite: invitation } : { room: roomId }} onsignedin={signedIn}>
+      sub={entry?.inviteEmail ? 'This call is private. We’ll send you a code to get in.' : 'This call is private. Enter your email and we’ll send you a code to get in.'}
+      invite={invitation} inviteEmail={entry?.inviteEmail} pending={invitation ? { roomInvite: invitation } : { room: roomId }} onsignedin={signedIn}>
       {#snippet hero()}<Face name={room.name} icon={room.icon} size={88} />{/snippet}
     </SignIn>
   {:else}
@@ -214,8 +241,10 @@
         <p class="foot"><button type="button" class="lk" onclick={() => (choosing = true)}>Change microphone or camera</button></p>
       {/if}
     {/if}
-    <p class="foot">
-      {#if account}Signed in as {account.email}{:else}Have a Cubie account? <button type="button" class="lk" disabled={working} onclick={() => (wantsAccount = true)}>Sign in</button>{/if}
-    </p>
+    {#if !emailJoin}
+      <p class="foot">
+        {#if account}Signed in as {account.email}{:else}Have a Cubie account? <button type="button" class="lk" disabled={working} onclick={() => (wantsAccount = true)}>Sign in</button>{/if}
+      </p>
+    {/if}
   </form>
 {/if}

@@ -15,7 +15,7 @@ You don't need the app to join a call, and for a quick call or a room that's ope
 
 ## 1. Get an account
 
-Open your invitation link in a browser. Type your email and Cubie sends it a six-digit code; type the code and you're in. There is no password to choose or remember.
+Open your invitation link in a browser. If Cubie emailed you an invitation to a private room, you can create your account when you press **Join call**. For other invitations, Cubie sends a six-digit code to your email address. Enter the code to create your account.
 
 ## 2. Install the app
 

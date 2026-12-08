@@ -66,6 +66,7 @@ fn router(state: AppState) -> Router {
         .route("/api/auth/guest", post(auth::guest))
         .route("/api/auth/request", post(auth::request_link))
         .route("/api/auth/verify", post(auth::verify_link))
+        .route("/api/auth/invite", post(auth::accept_email_invite))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/auth/invites", post(auth::invite_account))
         .route("/api/auth/desktop/start", post(auth::desktop_start))

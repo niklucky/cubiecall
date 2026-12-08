@@ -31,7 +31,7 @@ pub struct Room {
 }
 // Cleanup commits the terminal closed state after confirming inactivity.
 // The inactivity deadline alone is not a separate admission boundary.
-async fn room(db: &mut SqliteConnection, id: &str) -> Result<Room> {
+pub(super) async fn room(db: &mut SqliteConnection, id: &str) -> Result<Room> {
     sqlx::query_as("SELECT * FROM rooms WHERE id=? AND closed=0")
         .bind(id)
         .fetch_optional(db)
@@ -427,9 +427,8 @@ const INVITE_MAILS_TO_ONE_A_DAY: i64 = 10;
 /// How long the owner's request waits for the email to go out before
 /// leaving it to the retries.
 const INVITE_MAIL_WAIT: Duration = Duration::from_secs(8);
-/// An invitation for one person. One bound to an email is emailed to it;
-/// either way the answer has the link, which works once, so the owner can
-/// send it some other way.
+/// An invitation for one person. Only its email carries the proof that
+/// lets the recipient sign in directly. The owner gets the shareable link.
 pub async fn invite(
     State(s): State<AppState>,
     h: HeaderMap,
@@ -447,17 +446,22 @@ pub async fn invite(
     };
     let token = random();
     let invite_hash = hash(&token);
-    sqlx::query("INSERT INTO room_invites(hash,room,kind,email,expires) VALUES (?,?,?,?,?)")
+    let email_proof = email.as_ref().filter(|_| req.send).map(|_| random());
+    sqlx::query("INSERT INTO room_invites(hash,room,kind,email,expires,email_proof_hash) VALUES (?,?,?,?,?,?)")
         .bind(&invite_hash)
         .bind(&id)
         .bind(&req.kind)
         .bind(&email)
         .bind(now() + 7 * 86400)
+        .bind(email_proof.as_deref().map(hash))
         .execute(&s.db)
         .await?;
     let url = format!("{}/#roomInvite={token}", s.config.link_origin(&h));
-    let emailed = match email.filter(|_| req.send) {
-        Some(email) => mail_invite(&s, &p, &r, &invite_hash, email, url.clone()).await,
+    let emailed = match email.zip(email_proof) {
+        Some((email, proof)) => {
+            let email_url = format!("{url}&emailProof={proof}");
+            mail_invite(&s, &p, &r, &invite_hash, email, email_url).await
+        }
         None => false,
     };
     Ok(Json(
@@ -552,6 +556,38 @@ pub async fn revoke_invite(
         .await?;
     Ok(Json(json!({"ok":true})))
 }
+/// Claim into durable room access in the caller's write transaction.
+pub(super) async fn claim_invite(
+    db: &mut SqliteConnection,
+    invite: Option<&str>,
+    p: &Principal,
+) -> Result<Option<String>> {
+    let room: Option<String> = sqlx::query_scalar(
+        "UPDATE room_invites SET used_by=?1, email_proof_hash=NULL
+         WHERE hash=?2 AND used_by IS NULL AND expires>?3 AND (email IS NULL OR email=?4)
+         AND EXISTS(SELECT 1 FROM rooms r WHERE r.id=room_invites.room AND r.closed=0)
+         RETURNING room",
+    )
+    .bind(&p.id)
+    .bind(invite)
+    .bind(now())
+    .bind(&p.email)
+    .fetch_optional(&mut *db)
+    .await?;
+    if let Some(room) = &room {
+        // The owner can redeem a personal link to sign in and already has access.
+        sqlx::query(
+            "INSERT INTO memberships(room,principal,revoked)
+             SELECT id,?2,0 FROM rooms WHERE id=?1 AND owner<>?2
+             ON CONFLICT(room,principal) DO UPDATE SET revoked=0",
+        )
+        .bind(room)
+        .bind(&p.id)
+        .execute(db)
+        .await?;
+    }
+    Ok(room)
+}
 pub async fn redeem(
     State(s): State<AppState>,
     h: HeaderMap,
@@ -559,10 +595,11 @@ pub async fn redeem(
 ) -> Result<Json<Room>> {
     let p = auth::current(&s, &h).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let invite = hash(&req.token);
     let (id, kind, email, used): (String, String, Option<String>, Option<String>) = sqlx::query_as(
         "SELECT room,kind,email,used_by FROM room_invites WHERE hash=? AND (used_by IS NOT NULL OR expires>?)",
     )
-    .bind(hash(&req.token))
+    .bind(&invite)
     .bind(now())
     .fetch_optional(&mut *tx)
     .await?
@@ -586,21 +623,11 @@ pub async fn redeem(
             "Sign in with the invited email to accept membership",
         ));
     }
-    let claimed = sqlx::query(
-        "UPDATE room_invites SET used_by=? WHERE hash=? AND used_by IS NULL AND expires>?",
-    )
-    .bind(&p.id)
-    .bind(hash(&req.token))
-    .bind(now())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if claimed != 1 {
+    if claim_invite(&mut tx, Some(&invite), &p).await?.is_none() {
         return Err(AppError::forbidden(
             "This invitation has already been used or expired",
         ));
     }
-    sqlx::query("INSERT INTO memberships VALUES (?,?,0) ON CONFLICT(room,principal) DO UPDATE SET revoked=0").bind(&id).bind(&p.id).execute(&mut *tx).await?;
     tx.commit().await?;
     Ok(Json(r))
 }
@@ -611,6 +638,7 @@ pub async fn redeem(
 pub struct Entry {
     pub room: Option<String>,
     pub invite: Option<String>,
+    pub email_proof: Option<String>,
 }
 pub async fn entry(
     State(s): State<AppState>,
@@ -630,13 +658,14 @@ pub async fn entry(
         email: Option<String>,
         used_by: Option<String>,
         expires: i64,
+        email_proof_hash: Option<String>,
     }
     let mut invitation = None;
     let id = match (req.room, req.invite) {
         (Some(id), None) => id,
         (None, Some(token)) => {
             let value: Option<InvitationPreview> = sqlx::query_as(
-                "SELECT room,kind,email,used_by,expires FROM room_invites WHERE hash=?",
+                "SELECT room,kind,email,used_by,expires,email_proof_hash FROM room_invites WHERE hash=?",
             )
             .bind(hash(&token))
             .fetch_optional(&mut *db)
@@ -647,6 +676,7 @@ pub async fn entry(
                 email,
                 used_by: used,
                 expires,
+                email_proof_hash,
             }) = value
             else {
                 return Ok(Json(json!({"state":"expired"})));
@@ -654,7 +684,13 @@ pub async fn entry(
             if used.is_none() && expires <= now() {
                 return Ok(Json(json!({"state":"expired"})));
             }
-            invitation = Some((kind, email, used));
+            let email_proved = used.is_none()
+                && p.as_ref().is_none_or(|p| p.kind != "user")
+                && kind == "member"
+                && email.is_some()
+                && email_proof_hash.is_some()
+                && email_proof_hash == req.email_proof.as_deref().map(hash);
+            invitation = Some((kind, email, used, email_proved));
             id
         }
         _ => return Err(AppError::bad("Provide a room or an invitation")),
@@ -675,7 +711,7 @@ pub async fn entry(
     let already_allowed = p.as_ref().is_some_and(|p| permits(&r, &p.id, membership));
     let state = if already_allowed {
         "ready"
-    } else if let Some((kind, email, used)) = &invitation {
+    } else if let Some((kind, email, used, email_proved)) = &invitation {
         // A fresh invitation intentionally allows the owner to re-invite a
         // removed guest. An already consumed link cannot restore access.
         if used.is_some() {
@@ -686,6 +722,8 @@ pub async fn entry(
             } else {
                 "private"
             }
+        } else if *email_proved {
+            "invite"
         } else if p
             .as_ref()
             .is_none_or(|p| p.kind != "user" || (kind == "member" && p.email != *email))
@@ -718,8 +756,22 @@ pub async fn entry(
         let mine = p.as_ref().is_some_and(|p| p.id == r.owner);
         value["room"] =
             json!({"id":r.id,"name":r.name,"kind":r.kind,"icon":r.icon,"host":host,"mine":mine});
-        if let Some((kind, _, _)) = invitation {
+        if let Some((kind, email, _, email_proved)) = invitation {
             value["inviteKind"] = json!(kind);
+            if let Some(email) = email {
+                if email_proved && state == "invite" {
+                    let name: Option<String> = sqlx::query_scalar(
+                        "SELECT p.name FROM principals p JOIN identities i ON i.principal=p.id
+                         WHERE i.provider='email' AND i.subject=?",
+                    )
+                    .bind(&email)
+                    .fetch_optional(&mut *db)
+                    .await?;
+                    value["emailJoin"] = json!({"email":email,"name":name.unwrap_or_default()});
+                } else if state == "signin" {
+                    value["inviteEmail"] = json!(email);
+                }
+            }
         }
     }
     Ok(Json(value))

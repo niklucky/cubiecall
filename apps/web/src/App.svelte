@@ -9,6 +9,8 @@
   import type { JoinOptions } from './media';
   import { videoTrack } from './video';
   import {
+    ConnectionError,
+    ConnectionErrorReason,
     DisconnectReason,
     Room,
     RoomEvent,
@@ -17,6 +19,7 @@
     type VideoCodec,
   } from 'livekit-client';
   import {
+    CallConnectionError,
     PRESETS,
     collectTiles,
     recorder,
@@ -258,7 +261,17 @@
       ]) {
         r.on(ev, refresh);
       }
-      await r.connect(url, token);
+      try {
+        await r.connect(url, token);
+      } catch (e) {
+        if (e instanceof ConnectionError && [
+          ConnectionErrorReason.InternalError, ConnectionErrorReason.Timeout,
+          ConnectionErrorReason.WebSocket, ConnectionErrorReason.ServerUnreachable,
+        ].includes(e.reason)) {
+          throw new CallConnectionError(e);
+        }
+        throw e;
+      }
       room = r;
       status = 'connected';
       joinedAt = now = Date.now();

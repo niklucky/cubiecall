@@ -10,6 +10,7 @@ export type JoinRequest = {
 };
 export type JoinEffects = {
   identify: (name: string, current: () => boolean) => Promise<Principal>;
+  acceptEmail?: (name: string, current: () => boolean) => Promise<{ principal: Principal; room: CallRoom }>;
   redeem: (token: string) => Promise<CallRoom>;
   accepted: (room: CallRoom) => void;
   stopPreview: () => void;
@@ -18,11 +19,12 @@ export type JoinEffects = {
 
 /** What the link leads to, asked without claiming anything. */
 export async function loadJoinEntry(
-  target: Pick<JoinRequest, 'roomId' | 'invitation'>,
-  check: (body: { invite: string } | { room: string }) => Promise<Entry>,
+  target: Pick<JoinRequest, 'roomId' | 'invitation'> & { emailProof?: string },
+  check: (body: { invite: string; email_proof?: string } | { room: string }) => Promise<Entry>,
 ): Promise<Entry> {
   if (!target.invitation && !target.roomId) return { state: 'unavailable' };
-  return check(target.invitation ? { invite: target.invitation } : { room: target.roomId });
+  if (!target.invitation) return check({ room: target.roomId });
+  return check(target.emailProof ? { invite: target.invitation, email_proof: target.emailProof } : { invite: target.invitation });
 }
 
 /** Navigation cancels the continuation of an action, including a response that
@@ -37,10 +39,12 @@ export class JoinFlow {
     // Capture the entry and media choices before the first asynchronous step.
     const request = { ...input, options: { ...input.options } };
     try {
-      const principal = await effects.identify(request.name, current);
+      const email = effects.acceptEmail ? await effects.acceptEmail(request.name, current) : undefined;
+      if (!current()) return;
+      const principal = email?.principal ?? await effects.identify(request.name, current);
       if (!current()) return;
       if (request.invitation) {
-        const room = await effects.redeem(request.invitation);
+        const room = email?.room ?? await effects.redeem(request.invitation);
         if (!current()) return;
         request.roomId = room.id;
         request.title = room.name;

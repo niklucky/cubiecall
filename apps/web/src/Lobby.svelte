@@ -28,6 +28,7 @@
   let magic = $state<string>(kept.magic ?? '');
   let accountInvite = $state<string>(kept.accountInvite ?? '');
   let roomInvite = $state<string>(kept.roomInvite ?? '');
+  let emailProof = $state<string>(kept.roomInvite ? kept.emailProof ?? '' : '');
   let desktop = $state(query.get('desktop') ?? '');
   let phone = $state(query.get('device') === 'phone');
   let linkedRoom = $state(query.get('room') ?? '');
@@ -63,7 +64,7 @@
   $effect(() => { if (atHome && location.pathname !== '/') address(); });
 
   function remember() {
-    const state = { ...history.state, cubie: { magic, accountInvite, roomInvite } };
+    const state = { ...history.state, cubie: { magic, accountInvite, roomInvite, emailProof } };
     delete state.quipcall;
     history.replaceState(state, '', location.pathname + location.search);
   }
@@ -84,12 +85,12 @@
   }
   function home() {
     cancelJoin();
-    linkedRoom = ''; roomInvite = ''; desktop = ''; magic = ''; accountInvite = ''; manage = ''; after = ''; error = '';
+    linkedRoom = ''; roomInvite = ''; emailProof = ''; desktop = ''; magic = ''; accountInvite = ''; manage = ''; after = ''; error = '';
     address();
     void refresh().catch(() => {});
   }
-  function choose(id: string) { cancelJoin(); linkedRoom = id; roomInvite = ''; manage = ''; after = ''; address(); }
-  function accepted(room: CallRoom) { roomInvite = ''; linkedRoom = room.id; address(); }
+  function choose(id: string) { cancelJoin(); linkedRoom = id; roomInvite = ''; emailProof = ''; manage = ''; after = ''; address(); }
+  function accepted(room: CallRoom) { roomInvite = ''; emailProof = ''; linkedRoom = room.id; address(); }
   async function refresh() {
     const previousId = me?.id;
     const before = signedInMark();
@@ -141,7 +142,9 @@
       if (!next.get('magic') && !next.get('accountInvite') && !next.get('roomInvite')) return;
       cancelJoin();
       magic = next.get('magic') ?? magic; accountInvite = next.get('accountInvite') ?? accountInvite;
-      roomInvite = next.get('roomInvite') ?? roomInvite; remember();
+      const invitation = next.get('roomInvite');
+      if (invitation) { roomInvite = invitation; emailProof = next.get('emailProof') ?? ''; }
+      remember();
     };
     window.addEventListener('focus', focus); window.addEventListener('hashchange', hashChange);
     return () => { joinFlow.cancel(); window.removeEventListener('focus', focus); window.removeEventListener('hashchange', hashChange); };
@@ -180,7 +183,7 @@
     <Connect desktopId={desktop} {phone} {me} onme={signedIn} onhome={home} />
   {:else if roomInvite || linkedRoom}
     {#key entryVersion}
-      <Join {testEntry} flow={joinFlow} roomId={linkedRoom} invitation={roomInvite} {me} {callError} {joining} {identify} {accepted} {onjoin}
+      <Join {testEntry} flow={joinFlow} roomId={linkedRoom} invitation={roomInvite} {emailProof} {me} {callError} {joining} {identify} {accepted} {onjoin}
         onme={signedIn} onhome={home} onsignout={signOut} />
     {/key}
   {:else if account?.name}

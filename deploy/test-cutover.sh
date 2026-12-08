@@ -44,6 +44,7 @@ if [ "$action" = daemon-reload ]; then test ! -e /mock/fail-daemon-reload; fi
 SH
 cat >/mock/bin/curl <<'SH'
 #!/bin/sh
+if [ -e /mock/fail-turn ] && grep -qx '    - host: new-turn.example.test' /opt/cubie/livekit.yaml; then exit 1; fi
 case "$*" in *4601/api/health*) test ! -e /mock/fail-api ;; *) exit 0 ;; esac
 SH
 cat >/mock/bin/mv <<'SH'
@@ -149,6 +150,14 @@ with sqlite3.connect('/var/lib/cubie/cubie.db') as db:
 PY
 
 # Simulate an interruption after writing the new config and before restarting.
+mkdir /opt/cubie/turn
+cat >/opt/cubie/turn/livekit.yaml <<'YAML'
+  turn_servers:
+    - host: turn.example.test
+      port: 5349
+      protocol: tls
+      secret_file: /opt/cubie/turn/secret
+YAML
 echo '# changed' >>/bundle/deploy/livekit.yaml
 touch /mock/fail-daemon-reload
 must_fail
@@ -156,6 +165,33 @@ rm /mock/fail-daemon-reload
 : >/mock/service-log
 install_app
 grep -qx 'restart cubie-livekit' /mock/service-log
+grep -A1 '^rtc:$' /opt/cubie/livekit.yaml | grep -qx '  turn_servers:'
+grep -qx '      secret_file: /opt/cubie/turn/secret' /opt/cubie/livekit.yaml
+cp /opt/cubie/livekit.yaml /tmp/active-livekit.yaml
+cp /bundle/deploy/livekit.yaml /tmp/base-livekit.yaml
+touch /mock/units/cubie-turn.service.active
+: >/mock/service-log
+if sh /bundle/deploy/turn/activate.sh; then echo 'Missing TURN staging unexpectedly activated' >&2; exit 1; fi
+: >/opt/cubie/turn/livekit.staged.yaml
+if sh /bundle/deploy/turn/activate.sh; then echo 'Empty TURN staging unexpectedly activated' >&2; exit 1; fi
+sed '/^rtc:$/d' /tmp/base-livekit.yaml >/bundle/deploy/livekit.yaml
+must_fail
+mv /tmp/base-livekit.yaml /bundle/deploy/livekit.yaml
+cmp /tmp/active-livekit.yaml /opt/cubie/livekit.yaml
+test ! -s /mock/service-log
+cp /opt/cubie/turn/livekit.yaml /tmp/active-turn.yaml
+cp /opt/cubie/.running-livekit /tmp/active-livekit-revision
+sed 's/turn\.example\.test/new-turn.example.test/' /tmp/active-turn.yaml >/opt/cubie/turn/livekit.staged.yaml
+printf 'print(0)\n' >/bundle/deploy/turn/participants.py
+touch /mock/fail-turn
+if sh /bundle/deploy/turn/activate.sh; then echo 'Unhealthy LiveKit unexpectedly activated' >&2; exit 1; fi
+rm /mock/fail-turn
+cmp /tmp/active-livekit.yaml /opt/cubie/livekit.yaml
+cmp /tmp/active-turn.yaml /opt/cubie/turn/livekit.yaml
+cmp /tmp/active-livekit-revision /opt/cubie/.running-livekit
+sh /bundle/deploy/turn/activate.sh
+grep -qx '    - host: new-turn.example.test' /opt/cubie/livekit.yaml
+cmp /opt/cubie/turn/livekit.staged.yaml /opt/cubie/turn/livekit.yaml
 : >/mock/service-log
 install_app
 grep -qx 'start cubie-livekit' /mock/service-log

@@ -149,11 +149,10 @@ pub async fn renewed_cookie(s: &AppState, token: &str) -> Result<Option<String>>
     Ok(expiry.map(|expires| cookie(s, token, expires - now())))
 }
 fn signed_in(s: &AppState, token: &str, p: &Principal) -> Response {
-    (
-        [(header::SET_COOKIE, cookie(s, token, lifetime(p)))],
-        Json(p),
-    )
-        .into_response()
+    with_session(s, token, p, Json(p))
+}
+fn with_session(s: &AppState, token: &str, p: &Principal, body: impl IntoResponse) -> Response {
+    ([(header::SET_COOKIE, cookie(s, token, lifetime(p)))], body).into_response()
 }
 pub async fn me(State(s): State<AppState>, h: HeaderMap) -> Result<Json<Principal>> {
     Ok(Json(current(&s, &h).await?))
@@ -193,13 +192,17 @@ pub async fn profile(
     if name.is_empty() {
         return Err(AppError::bad("Enter a display name"));
     }
+    set_name(&mut *s.db.acquire().await?, &mut p, name).await?;
+    Ok(Json(p))
+}
+async fn set_name(db: &mut SqliteConnection, p: &mut Principal, name: String) -> Result<()> {
     sqlx::query("UPDATE principals SET name=? WHERE id=?")
         .bind(&name)
         .bind(&p.id)
-        .execute(&s.db)
+        .execute(db)
         .await?;
     p.name = name;
-    Ok(Json(p))
+    Ok(())
 }
 pub async fn guest(
     State(s): State<AppState>,
@@ -729,11 +732,11 @@ pub async fn send_room_invite(
         return Ok(());
     }
     let text = format!(
-        "{inviter} invited you to {room}, a private room on Cubie.\n\nOpen this link to join:\n{url}\n\nIt works once, for 7 days, and only for this email address. New to Cubie? It makes your account too."
+        "{inviter} invited you to {room}, a private room on Cubie.\n\nOpen this link to join:\n{url}\n\nThis personal link works once for 7 days. Keep it private. New to Cubie? It makes your account too."
     );
-    let (inviter_html, room_html) = (html_text(inviter), html_text(room));
+    let (inviter_html, room_html, url_html) = (html_text(inviter), html_text(room), html_text(url));
     let html = format!(
-        "<div style=\"font:16px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#16181d;max-width:420px\"><p style=\"margin:0 0 20px\"><b>{inviter_html}</b> invited you to <b>{room_html}</b>, a private room on Cubie.</p><p style=\"margin:0 0 20px\"><a href=\"{url}\" style=\"display:inline-block;background:#2f6feb;color:#ffffff;text-decoration:none;font-weight:600;padding:11px 20px;border-radius:10px\">Join {room_html}</a></p><p style=\"margin:0;color:#6b7280;font-size:13px\">The link works once, for 7 days, and only for this email address. New to Cubie? It makes your account too.</p></div>"
+        "<div style=\"font:16px/1.5 -apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;color:#16181d;max-width:420px\"><p style=\"margin:0 0 20px\"><b>{inviter_html}</b> invited you to <b>{room_html}</b>, a private room on Cubie.</p><p style=\"margin:0 0 20px\"><a href=\"{url_html}\" style=\"display:inline-block;background:#2f6feb;color:#ffffff;text-decoration:none;font-weight:600;padding:11px 20px;border-radius:10px\">Join {room_html}</a></p><p style=\"margin:0;color:#6b7280;font-size:13px\">This personal link works once for 7 days. Keep it private. New to Cubie? It makes your account too.</p></div>"
     );
     s.http.post("https://api.resend.com/emails").bearer_auth(s.config.resend_api_key.as_deref().unwrap_or_default())
         .header("Idempotency-Key", format!("room-invite/{invite}"))
@@ -842,30 +845,13 @@ pub async fn verify_link(
         };
         proved
     };
-    let mut p = sqlx::query_as::<_, Principal>("SELECT p.* FROM principals p JOIN identities i ON i.principal=p.id WHERE i.provider='email' AND i.subject=?").bind(&email).fetch_optional(&mut *tx).await?;
-    if p.is_none() {
+    let p = if let Some(p) = email_account(&mut tx, &email).await? {
+        p
+    } else {
         let admin = s.config.bootstrap_email.as_deref() == Some(&email);
         // No name yet: the account's owner is asked for one, once.
-        let new = Principal {
-            id: random(),
-            name: String::new(),
-            kind: "user".into(),
-            email: Some(email.clone()),
-            admin,
-        };
-        sqlx::query("INSERT INTO principals VALUES (?, 'user', ?, ?, ?)")
-            .bind(&new.id)
-            .bind(&new.name)
-            .bind(&email)
-            .bind(admin)
-            .execute(&mut *tx)
-            .await?;
-        sqlx::query("INSERT INTO identities VALUES ('email', ?, ?)")
-            .bind(&email)
-            .bind(&new.id)
-            .execute(&mut *tx)
-            .await?;
-        let mut invited = admin
+        let new = create_email_account(&mut tx, &email, String::new(), admin).await?;
+        let invited = admin
             || sqlx::query("DELETE FROM account_invites WHERE hash=? AND email=? AND expires>?")
                 .bind(&invite)
                 .bind(&email)
@@ -874,39 +860,18 @@ pub async fn verify_link(
                 .await?
                 .rows_affected()
                 == 1;
-        if !invited {
-            // A private room's invitation. It is theirs from here on, so one
-            // link makes one account.
-            let room: Option<String> = sqlx::query_scalar(
-                "UPDATE room_invites SET used_by=?1 WHERE hash=?2 AND used_by IS NULL AND expires>?3
-                 AND (email IS NULL OR email=?4)
-                 AND EXISTS(SELECT 1 FROM rooms r WHERE r.id=room_invites.room AND r.closed=0)
-                 RETURNING room",
-            )
-            .bind(&new.id)
-            .bind(&invite)
-            .bind(now())
-            .bind(&email)
-            .fetch_optional(&mut *tx)
-            .await?;
-            if let Some(room) = room {
-                sqlx::query("INSERT INTO memberships VALUES (?,?,0) ON CONFLICT(room,principal) DO UPDATE SET revoked=0")
-                    .bind(room)
-                    .bind(&new.id)
-                    .execute(&mut *tx)
-                    .await?;
-                invited = true;
-            }
-        }
-        if !invited {
+        if !invited
+            && crate::rooms::claim_invite(&mut tx, invite.as_deref(), &new)
+                .await?
+                .is_none()
+        {
             // Dropping the transaction takes the half-made account with it.
             return Err(AppError::forbidden(
                 "Registration requires an unused invitation",
             ));
         }
-        p = Some(new);
-    }
-    let p = p.unwrap();
+        new
+    };
     let token = session(&mut tx, &p).await?;
     if req.app {
         // As for an approved device: provisional until the app has saved it
@@ -932,6 +897,102 @@ pub async fn verify_link(
         return Ok(Json(json!({"token":token,"principal":p})).into_response());
     }
     Ok(signed_in(&s, &token, &p))
+}
+async fn email_account(db: &mut SqliteConnection, email: &str) -> Result<Option<Principal>> {
+    Ok(sqlx::query_as("SELECT p.* FROM principals p JOIN identities i ON i.principal=p.id WHERE i.provider='email' AND i.subject=?")
+        .bind(email)
+        .fetch_optional(db)
+        .await?)
+}
+async fn create_email_account(
+    db: &mut SqliteConnection,
+    email: &str,
+    name: String,
+    admin: bool,
+) -> Result<Principal> {
+    let principal = Principal {
+        id: random(),
+        name,
+        kind: "user".into(),
+        email: Some(email.into()),
+        admin,
+    };
+    sqlx::query("INSERT INTO principals VALUES (?, 'user', ?, ?, ?)")
+        .bind(&principal.id)
+        .bind(&principal.name)
+        .bind(email)
+        .bind(admin)
+        .execute(&mut *db)
+        .await?;
+    sqlx::query("INSERT INTO identities VALUES ('email', ?, ?)")
+        .bind(email)
+        .bind(&principal.id)
+        .execute(db)
+        .await?;
+    Ok(principal)
+}
+
+#[derive(Deserialize)]
+pub struct EmailInvite {
+    invite: String,
+    email_proof: String,
+    name: String,
+}
+/// Join call is the explicit action that spends the proof. Sign-in and room
+/// membership commit together so even concurrent requests can use it once.
+pub async fn accept_email_invite(
+    State(s): State<AppState>,
+    h: HeaderMap,
+    Json(req): Json<EmailInvite>,
+) -> Result<Response> {
+    match current(&s, &h).await {
+        Ok(p) if p.kind == "user" => {
+            return Err(AppError::forbidden(
+                "You’re already signed in. Join with this account or sign out first.",
+            ));
+        }
+        Err(e) if e.status != StatusCode::UNAUTHORIZED => return Err(e),
+        _ => {}
+    }
+    let name = clean_name(&req.name);
+    if name.is_empty() {
+        return Err(AppError::bad("Enter a display name"));
+    }
+    let invite = hash(&req.invite);
+    let invalid = || AppError::bad("This email invitation no longer works");
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let email: String = sqlx::query_scalar(
+        "SELECT i.email FROM room_invites i JOIN rooms r ON r.id=i.room
+         WHERE i.hash=? AND i.email_proof_hash=? AND i.kind='member' AND i.email IS NOT NULL
+         AND i.used_by IS NULL AND i.expires>? AND r.closed=0",
+    )
+    .bind(&invite)
+    .bind(hash(&req.email_proof))
+    .bind(now())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(invalid)?;
+    let p = if let Some(mut p) = email_account(&mut tx, &email).await? {
+        if p.name != name {
+            set_name(&mut tx, &mut p, name).await?;
+        }
+        p
+    } else {
+        let admin = s.config.bootstrap_email.as_deref() == Some(&email);
+        create_email_account(&mut tx, &email, name, admin).await?
+    };
+    let id = crate::rooms::claim_invite(&mut tx, Some(&invite), &p)
+        .await?
+        .ok_or_else(invalid)?;
+    let room = crate::rooms::room(&mut tx, &id).await?;
+    let token = session(&mut tx, &p).await?;
+    tx.commit().await?;
+    Ok(with_session(
+        &s,
+        &token,
+        &p,
+        Json(json!({"principal":p,"room":room})),
+    ))
 }
 pub async fn desktop_start(State(s): State<AppState>) -> Result<Json<Value>> {
     let id = random();

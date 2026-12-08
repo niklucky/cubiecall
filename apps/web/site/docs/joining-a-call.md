@@ -21,7 +21,11 @@ Your microphone starts on and your camera off. The browser asks for the micropho
 
 ## Private rooms
 
-A private room lets in only the people its owner invited. Its invitation link asks for your email, sends it a six-digit code, and then opens the call. If you didn't have a Cubie account, this is also how you get one.
+A private room lets in only the people its owner invited. If Cubie emailed you the invitation, use the button in that email to open the joining page. Press **Join call** when you're ready.
+
+If you're signed in to a different account that can't access the room, use **Use another email** to sign out and continue with the invitation.
+
+If the owner shared the invitation link with you separately, Cubie asks you to verify your email with a six-digit code. When the invitation names an address, Cubie fills it in for you. Both kinds of invitation can create a Cubie account for you when you first join.
 
 Opening a private room's link without an invitation shows "You need an invitation". Ask the room's owner for one.
 
@@ -35,6 +39,7 @@ Under the video: your microphone, your camera and screen sharing, then **People*
 
 | The page says | What it means |
 |---|---|
+| Cubie couldn’t connect to the call | Press **Join call** to retry from the joining page. If it keeps happening, try another browser or network |
 | This call has ended | The room was closed, or a quick call’s link ran out. Ask for a new link |
 | This invitation was already used | Each invitation works for one person. If that was you, sign in; if not, ask for a new one |
 | This invitation has expired | Ask the person who invited you for a new link |

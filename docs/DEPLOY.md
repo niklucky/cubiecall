@@ -65,12 +65,28 @@ Browser handoffs use `quipcall://` to open installed apps from either release. T
 | `/download/` | Mac and Windows apps, install script, instructions page (`/opt/cubie/download`) |
 | UDP `7882` | LiveKit media, all participants on one port |
 | TCP `7881` | LiveKit media over TCP, for networks that block UDP |
+| `turns:quipcall.com:5349` | Authenticated TLS relay when direct media is blocked |
 
 - nginx terminates TLS: site `/etc/nginx/sites-available/cubiecall.com.conf` (source: `deploy/nginx/`). `www` redirects to the bare domain.
 - Let's Encrypt certificate via certbot's webroot (`/var/www/cubie-acme`), renewed by `certbot.timer`. A deploy hook already on the box reloads nginx after renewals.
 - systemd units `cubie-livekit` and `cubie-server`, both running as the `cubie` user.
 - `/opt/cubie/secrets.env` (root, 0600) holds the LiveKit API key and secret. `install.sh` generates it on the first deploy and it never leaves the box. It also holds the auth settings below. Rotate LiveKit keys in place; do not delete the email configuration.
-- No host firewall. LiveKit binds only to `eth0` (public IPv4 + IPv6), not to the Docker bridges.
+- LiveKit advertises `eth0` (public IPv4 + IPv6) for direct media. The host allows inbound media on the ports above.
+
+## TURN/TLS fallback
+
+Cubie uses coturn on its direct IPv4 alias, `quipcall.com`. The relay listens on TCP 5349. Its UDP traffic can reach LiveKit's media port 7882 and reply to ICE checks from LiveKit's temporary sockets. LiveKit issues time-limited TURN credentials with its configured shared secret. The relay uses the Cubie certificate from Certbot, and the matching renewal hook restarts the relay to load a renewed certificate.
+
+An operator sets this up on the origin. Use a DNS-only hostname with one public IPv4 address on the server and a certificate that covers that name. On Debian, mask the stock `coturn.service` before installing the `coturn` package so only Cubie's configured instance starts. Copy `deploy/turn/` and `deploy/livekit.yaml` to the server together and run these as root from their parent directory.
+
+```sh
+sh turn/stage.sh quipcall.com cubiecall.com
+sh turn/activate.sh
+```
+
+Staging starts the relay. Run activation at a quiet time because a LiveKit restart disconnects any calls in progress. Activation checks for participants immediately before restarting. Exit status 75 means there are still participants. Once activated, the installer preserves `/opt/cubie/turn/livekit.yaml` across full deploys. Verify the certificate from outside the VPS and join a test room with ICE set to relay-only to check that media flows through TURN.
+
+Some networks allow outbound TLS only on 443. Serving TURN there requires a dedicated IPv4 address or a separate TLS frontend, since the current VPS shares its 443 listener across HTTPS sites.
 
 ## Optional reserve domain
 

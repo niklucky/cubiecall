@@ -21,7 +21,7 @@ Home lists your rooms with their last call. Click a room to see its calls; **Cal
 Open **Access** on Home, or **Invite** during a call.
 
 - In a public room, copy the room's link and send it.
-- In a private room, press **Invite someone**. You get a link that works for one person; whoever opens it signs in, or makes their account with it, and keeps access until you remove them. An invitation that nobody used stops working after seven days.
+- In a private room, press **Invite someone**. In the desktop app you can have Cubie email the person a personal link straight to the joining page. You can also share an invitation link yourself. Either way, one person can accept it and keeps access until you remove them. An unused invitation expires after seven days.
 
 As the room's owner you see everyone with access and every invitation still waiting. You can cancel an invitation, or remove a person, who is disconnected at once if they're in the call.
 
