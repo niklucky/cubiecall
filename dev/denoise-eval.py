@@ -12,7 +12,10 @@ what the microphone heard, clean.wav the voice alone, <chain>.wav the result.
 
 The first run makes a Python environment in target/denoise-eval/venv (numpy,
 scipy, pesq, pystoi) and downloads about 13 MB of recordings, each checked
-against its hash.
+against its hash, into a cache every checkout shares:
+~/Library/Caches/cubie-denoise-eval (~/.cache/cubie-denoise-eval elsewhere,
+or $CUBIE_EVAL_SOURCES). Wikimedia makes a burst of downloads wait 10 minutes,
+so a fresh worktree shouldn't fetch them again.
 
 Scores, over the part after a 40 s warm-up (the same 10 s of speech four
 times: gain control and the model settle, even for a quiet voice), with each
@@ -63,6 +66,10 @@ ROOT = Path(__file__).resolve().parent.parent
 DIR = ROOT / "target/denoise-eval"
 RATE = 48000
 WARM = 40 * RATE
+SOURCES = Path(os.environ.get("CUBIE_EVAL_SOURCES") or Path.home() / (
+    "Library/Caches" if sys.platform == "darwin" else ".cache") / "cubie-denoise-eval")
+# Between downloads from Wikimedia, which limits bursts.
+COMMONS_PAUSE = 3
 UA = {"User-Agent": "cubie-denoise-eval/0.2"}
 
 ARCHIVE = "https://archive.org/download/"
@@ -166,8 +173,9 @@ def ensure_deps():
 
 
 def download(url, dst, digest, algo, prefix=None):
+    """Whether it had to download: false if the cache has it already."""
     if dst.exists() and hashlib.new(algo, dst.read_bytes()).hexdigest() == digest:
-        return
+        return False
     headers = dict(UA)
     if prefix:
         headers["Range"] = f"bytes=0-{prefix - 1}"
@@ -187,6 +195,7 @@ def download(url, dst, digest, algo, prefix=None):
     if hashlib.new(algo, data).hexdigest() != digest:
         raise SystemExit(f"{dst.name}: checksum mismatch, not used")
     dst.write_bytes(data)
+    return True
 
 
 def decode(path):
@@ -197,16 +206,16 @@ def decode(path):
 
 
 def fetch():
-    src = DIR / "sources"
-    src.mkdir(parents=True, exist_ok=True)
+    SOURCES.mkdir(parents=True, exist_ok=True)
     sources = {}
     for name, (path, sha256) in VOICES.items():
-        dst = src / f"{name}.mp3"
+        dst = SOURCES / f"{name}.mp3"
         download(ARCHIVE + path, dst, sha256, "sha256", PREFIX)
         sources[name] = decode(dst)
     for name, (path, sha1) in NOISES.items():
-        dst = src / f"{name}.ogg"
-        download(COMMONS + path, dst, sha1, "sha1")
+        dst = SOURCES / f"{name}.ogg"
+        if download(COMMONS + path, dst, sha1, "sha1"):
+            time.sleep(COMMONS_PAUSE)
         sources[name] = decode(dst)
     return sources
 
