@@ -1454,6 +1454,16 @@ impl Call {
     /// `name`), who isn't here: wherever they are in a call, their app says
     /// you want them in this one. What became of it shows here.
     pub fn poke_someone(&mut self, principal: &str, name: &str, cx: &mut Context<Self>) {
+        self.send_poke(principal, name, false, cx);
+    }
+
+    fn send_poke(
+        &mut self,
+        principal: &str,
+        name: &str,
+        retry_once_after_connect: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.status != Status::Connected || self.away || self.poked.contains_key(principal) {
             return;
         }
@@ -1463,7 +1473,7 @@ impl Call {
         let path = format!("/rooms/{}/poke", self.room.id);
         let (principal, first) = (principal.to_owned(), first_name(name).to_owned());
         cx.spawn(async move |this, cx| {
-            let result = crate::auth::request(
+            let mut result = crate::auth::request(
                 &args.server,
                 args.session.as_deref(),
                 &path,
@@ -1471,6 +1481,29 @@ impl Call {
                 "POST",
             )
             .await;
+            // A poke queued before connect can arrive before LiveKit lists our
+            // new participant; retry once after a short beat if still connected.
+            if retry_once_after_connect
+                && let Err(e) = &result
+                && e.to_string().contains("Join the call to poke")
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let still_in = this
+                    .read_with(cx, |call, _| call.status == Status::Connected && !call.away)
+                    .unwrap_or(false);
+                if still_in {
+                    result = crate::auth::request(
+                        &args.server,
+                        args.session.as_deref(),
+                        &path,
+                        Some(serde_json::json!({"principal":principal})),
+                        "POST",
+                    )
+                    .await;
+                }
+            }
             let kept = this.update(cx, |call, cx| {
                 let (state, text, error) = match &result {
                     Ok(v) if v["reached"] == true => {
@@ -2003,7 +2036,7 @@ impl Call {
                     self.toggle_camera(cx);
                 }
                 for (principal, name) in std::mem::take(&mut self.poke_on_connect) {
-                    self.poke_someone(&principal, &name, cx);
+                    self.send_poke(&principal, &name, true, cx);
                 }
             }
             // Away, there's nobody at this call to tell, and joining again

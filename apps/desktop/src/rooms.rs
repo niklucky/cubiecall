@@ -53,11 +53,12 @@ pub(crate) struct Detail {
     #[serde(default)]
     pub participants: Option<Vec<Participant>>,
     /// Principals currently active in the room's call (not away).
+    /// `None` when the call service couldn't be queried or on older servers.
     #[serde(default)]
-    pub in_call: Vec<String>,
+    pub in_call: Option<Vec<String>>,
     /// Principals currently connected only as away in the room's call.
     #[serde(default)]
-    pub away: Vec<String>,
+    pub away: Option<Vec<String>>,
     /// Everyone else with an account who can join: who to poke. The server
     /// says it only to someone in the room's call.
     #[serde(default)]
@@ -368,11 +369,28 @@ impl RoomAccess {
                                 v.issued = None;
                             }
                             let home_detail = detail.clone();
+                            let panel_detail = detail.clone();
+                            let panel_session = v.args.session.clone();
                             v.detail = Some(detail);
                             crate::home::with_home(cx, move |home, _, cx| {
                                 home.apply_room_detail(&home_detail, cx);
                                 if created {
                                     home.select_room(home_detail.room.id.clone(), cx);
+                                }
+                            });
+                            cx.defer(move |cx| {
+                                for window in cx.windows() {
+                                    if let Some(regular) =
+                                        window.downcast::<crate::regular::Regular>()
+                                    {
+                                        let _ = regular.update(cx, |view, _, cx| {
+                                            view.apply_room_detail(
+                                                &panel_detail,
+                                                panel_session.as_deref(),
+                                                cx,
+                                            );
+                                        });
+                                    }
                                 }
                             });
                         }
@@ -540,8 +558,8 @@ async fn execute(
             detail: Some(Detail {
                 room,
                 participants: None,
-                in_call: vec![],
-                away: vec![],
+                in_call: None,
+                away: None,
                 people: None,
                 members: vec![],
                 invites: vec![],

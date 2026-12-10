@@ -80,6 +80,9 @@ pub struct Regular {
     transcript: ListState,
     /// Room participants and pending invitations, loaded for the People tab.
     room_detail: Option<crate::rooms::Detail>,
+    detail_session: Option<String>,
+    detail_generation: u64,
+    detail_error: Option<String>,
     loading_detail: bool,
     /// Repaint subscriptions for every person and screen on show.
     watched: HashMap<EntityId, Subscription>,
@@ -279,18 +282,42 @@ impl Regular {
             on_close.update(cx, |c, cx| c.set_mode(Mode::Minimal, cx));
             false
         });
+        let shell = crate::Shell::global(cx);
+        let detail_session = shell.read(cx).args.session.clone();
         let entity = call.read(cx).transcript.clone();
         let (transcript, splices) = transcript::list_state(&entity, cx);
         let subscriptions = vec![
             cx.observe(&call, |_, _, cx| cx.notify()),
             splices,
             cx.observe(&entity, |_, _, cx| cx.notify()),
+            cx.observe(&shell, |view, shell, cx| {
+                let current = shell.read(cx).args.session.clone();
+                if view.detail_session != current {
+                    view.detail_session = current;
+                    view.detail_generation += 1;
+                    view.room_detail = None;
+                    view.detail_error = None;
+                    view.loading_detail = false;
+                    if view.panel == Some(Tab::People) && view.detail_session.is_some() {
+                        view.load_room_detail(cx);
+                    }
+                    cx.notify();
+                }
+            }),
         ];
-        // The timer in the title.
+        // The timer in the title, and a 20 s refresh for the People panel while open.
         let tick = cx.spawn(async move |this, cx| {
-            loop {
+            for ticks in 1u64.. {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |view, cx| {
+                        if ticks.is_multiple_of(20) && view.panel == Some(Tab::People) {
+                            view.load_room_detail(cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -312,6 +339,9 @@ impl Regular {
             transcribe_menu: false,
             transcript,
             room_detail: None,
+            detail_session,
+            detail_generation: 0,
+            detail_error: None,
             loading_detail: false,
             watched: HashMap::new(),
             _subscriptions: subscriptions,
@@ -371,12 +401,16 @@ impl Regular {
         }
         let args = crate::Shell::global(cx).read(cx).args.clone();
         if args.session.is_none() {
+            self.room_detail = None;
+            self.detail_error = None;
             return;
         }
         let room_id = self.call.read(cx).room.id.clone();
+        self.detail_generation += 1;
+        let generation = self.detail_generation;
         self.loading_detail = true;
         cx.spawn(async move |this, cx| {
-            let detail = crate::auth::request(
+            let result = crate::auth::request(
                 &args.server,
                 args.session.as_deref(),
                 &format!("/rooms/{room_id}"),
@@ -384,17 +418,49 @@ impl Regular {
                 "GET",
             )
             .await
-            .ok()
-            .and_then(|v| serde_json::from_value::<crate::rooms::Detail>(v).ok());
+            .and_then(|v| Ok(serde_json::from_value::<crate::rooms::Detail>(v)?));
             let _ = this.update(cx, |view, cx| {
-                view.loading_detail = false;
-                if let Some(detail) = detail {
-                    view.room_detail = Some(detail);
-                    cx.notify();
+                if crate::Shell::global(cx).read(cx).args.session != args.session
+                    || view.detail_generation != generation
+                {
+                    return;
                 }
+                view.loading_detail = false;
+                match result {
+                    Ok(detail) => {
+                        view.room_detail = Some(detail);
+                        view.detail_error = None;
+                    }
+                    Err(e) => {
+                        let recovered = crate::Shell::global(cx)
+                            .update(cx, |s, cx| s.recover_auth(&e, args.session.as_deref(), cx));
+                        if !recovered {
+                            view.detail_error = Some(format!("Couldn't load room people: {e}"));
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Apply fresh room detail loaded elsewhere (e.g. Invite modal) if it matches
+    /// this call's room and current session.
+    pub(crate) fn apply_room_detail(
+        &mut self,
+        detail: &crate::rooms::Detail,
+        session: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.call.read(cx).room.id == detail.room.id && self.detail_session.as_deref() == session
+        {
+            self.detail_generation += 1;
+            self.loading_detail = false;
+            self.room_detail = Some(detail.clone());
+            self.detail_error = None;
+            cx.notify();
+        }
     }
 
     fn layout(&self, cx: &App) -> Layout {
@@ -1482,6 +1548,36 @@ impl Regular {
                             );
                         }
                     }
+                } else if let Some(error) = &self.detail_error {
+                    rows.push(
+                        div()
+                            .pt(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(rgb(crate::theme::DANGER))
+                                    .child(error.clone()),
+                            )
+                            .child(
+                                button(
+                                    "retry-panel-people",
+                                    "Try again",
+                                    None,
+                                    Kind::Secondary,
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| {
+                                        view.load_room_detail(cx);
+                                    },
+                                )),
+                            )
+                            .into_any_element(),
+                    );
                 }
                 rows
             }

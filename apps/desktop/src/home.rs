@@ -90,15 +90,116 @@ struct RoomPeople {
     room: String,
     loading: bool,
     detail: Option<crate::rooms::Detail>,
-    error: Option<String>,
+    /// Error from the last load (cleared on the next successful load).
+    load_error: Option<String>,
+    /// Error from a remove/revoke action (kept across background polls until
+    /// another action succeeds or the user switches rooms).
+    action_error: Option<String>,
     /// Pending invitation currently being revoked (hash).
     revoking: Option<String>,
     /// Member awaiting second-click confirmation before removal (principal id).
     confirm_remove: Option<String>,
     /// Member currently being removed or disconnected (principal id).
     removing: Option<String>,
+    /// Revoked member IDs whose live disconnect failed in this session: kept
+    /// visible with "Disconnect again" until a retry succeeds.
+    failed_disconnects: std::collections::HashSet<String>,
     /// Monotonic counter so stale async responses are discarded.
     generation: u64,
+}
+
+impl RoomPeople {
+    fn new(room: String, loading: bool, generation: u64) -> Self {
+        Self {
+            room,
+            loading,
+            detail: None,
+            load_error: None,
+            action_error: None,
+            revoking: None,
+            confirm_remove: None,
+            removing: None,
+            failed_disconnects: std::collections::HashSet::new(),
+            generation,
+        }
+    }
+
+    fn busy_mutating(&self) -> bool {
+        self.revoking.is_some() || self.removing.is_some()
+    }
+
+    fn visible_error(&self) -> Option<&str> {
+        self.action_error.as_deref().or(self.load_error.as_deref())
+    }
+
+    /// Start a reload in place for the same room without dropping in-progress
+    /// confirmation, mutation error, or failed-disconnect retry rows.
+    /// Returns `false` if a load or mutation is already in flight.
+    fn begin_reload(&mut self, force: bool, generation: u64) -> bool {
+        if self.loading || self.busy_mutating() || (!force && self.detail.is_some()) {
+            return false;
+        }
+        self.loading = true;
+        self.load_error = None;
+        self.generation = generation;
+        true
+    }
+
+    /// Apply a completed GET reply if its generation still matches and no
+    /// mutation started meanwhile.
+    fn finish_load(
+        &mut self,
+        generation: u64,
+        result: Result<crate::rooms::Detail, String>,
+    ) -> bool {
+        if self.generation != generation || self.busy_mutating() {
+            return false;
+        }
+        self.loading = false;
+        match result {
+            Ok(detail) => {
+                // Disarm a pending removal confirmation only if that member is
+                // no longer an active participant.
+                if let Some(target) = self.confirm_remove.as_deref()
+                    && detail
+                        .participants
+                        .as_ref()
+                        .is_some_and(|list| !list.iter().any(|p| p.id == target))
+                {
+                    self.confirm_remove = None;
+                }
+                self.detail = Some(detail);
+                self.load_error = None;
+            }
+            Err(e) => {
+                self.load_error = Some(e);
+            }
+        }
+        true
+    }
+
+    /// Whether a revoked membership row should be shown for retry: only when
+    /// disconnecting failed in this session or the member is still in the call.
+    fn show_revoked(
+        &self,
+        member_id: &str,
+        detail: &crate::rooms::Detail,
+        line: Option<&CallLine>,
+    ) -> bool {
+        self.failed_disconnects.contains(member_id)
+            || line.is_some_and(|l| {
+                l.present_ids.iter().any(|id| id == member_id)
+                    || l.away_ids.iter().any(|id| id == member_id)
+            })
+            || detail
+                .in_call
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|id| id == member_id))
+            || detail
+                .away
+                .as_ref()
+                .is_some_and(|ids| ids.iter().any(|id| id == member_id))
+    }
 }
 
 /// What the right pane shows: a room (saved or one-time), and one of its
@@ -372,11 +473,14 @@ impl Home {
                 }
                 let in_call = match line {
                     Some(l) => l.present_ids.contains(&p.id),
-                    None => detail.in_call.contains(&p.id),
+                    None => detail
+                        .in_call
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&p.id)),
                 };
                 let away = match line {
                     Some(l) => l.away_ids.contains(&p.id),
-                    None => detail.away.contains(&p.id),
+                    None => detail.away.as_ref().is_some_and(|ids| ids.contains(&p.id)),
                 };
                 let allowed = detail.room.kind != store::RoomKind::Public || mine || away;
                 !in_call && allowed && (prefix.is_empty() || p.name.starts_with(prefix))
@@ -678,7 +782,7 @@ impl Home {
         }
     }
 
-    /// Apply fresh room detail loaded elsewhere (e.g. Room access).
+    /// Apply fresh room detail loaded elsewhere (e.g. Invite modal).
     pub(crate) fn apply_room_detail(
         &mut self,
         detail: &crate::rooms::Detail,
@@ -688,8 +792,14 @@ impl Home {
         if let Some(rp) = &mut self.room_people
             && &rp.room == room_id
         {
+            if rp.busy_mutating() {
+                return;
+            }
+            self.people_generation += 1;
+            rp.generation = self.people_generation;
+            rp.loading = false;
             rp.detail = Some(detail.clone());
-            rp.error = None;
+            rp.load_error = None;
             cx.notify();
         } else if self
             .selected
@@ -697,16 +807,9 @@ impl Home {
             .is_some_and(|s| &s.room == room_id && s.call.is_none())
         {
             self.people_generation += 1;
-            self.room_people = Some(RoomPeople {
-                room: room_id.clone(),
-                loading: false,
-                detail: Some(detail.clone()),
-                error: None,
-                revoking: None,
-                confirm_remove: None,
-                removing: None,
-                generation: self.people_generation,
-            });
+            let mut rp = RoomPeople::new(room_id.clone(), false, self.people_generation);
+            rp.detail = Some(detail.clone());
+            self.room_people = Some(rp);
             cx.notify();
         }
     }
@@ -720,29 +823,19 @@ impl Home {
             cx.notify();
             return;
         }
-        if let Some(rp) = &self.room_people
+        let next_gen = self.people_generation + 1;
+        if let Some(rp) = &mut self.room_people
             && rp.room == room_id
-            && (rp.loading || (!force && rp.detail.is_some()))
         {
-            return;
+            if !rp.begin_reload(force, next_gen) {
+                return;
+            }
+            self.people_generation = next_gen;
+        } else {
+            self.people_generation = next_gen;
+            self.room_people = Some(RoomPeople::new(room_id.to_owned(), true, next_gen));
         }
-        self.people_generation += 1;
         let generation = self.people_generation;
-        let existing = self
-            .room_people
-            .take()
-            .filter(|rp| rp.room == room_id)
-            .and_then(|rp| rp.detail);
-        self.room_people = Some(RoomPeople {
-            room: room_id.to_owned(),
-            loading: true,
-            detail: existing,
-            error: None,
-            revoking: None,
-            confirm_remove: None,
-            removing: None,
-            generation,
-        });
         cx.notify();
         let room = room_id.to_owned();
         cx.spawn(async move |this, cx| {
@@ -762,20 +855,20 @@ impl Home {
                 let Some(rp) = &mut this.room_people else {
                     return;
                 };
-                if rp.room != room || rp.generation != generation {
+                if rp.room != room || rp.generation != generation || rp.busy_mutating() {
                     return;
                 }
-                rp.loading = false;
                 match result {
                     Ok(detail) => {
-                        rp.detail = Some(detail);
-                        rp.error = None;
+                        rp.finish_load(generation, Ok(detail));
                     }
                     Err(e) => {
                         let recovered = Shell::global(cx)
                             .update(cx, |s, cx| s.recover_auth(&e, args.session.as_deref(), cx));
-                        if !recovered {
-                            rp.error = Some(format!("Couldn't load people: {e}"));
+                        if recovered {
+                            rp.loading = false;
+                        } else {
+                            rp.finish_load(generation, Err(format!("Couldn't load people: {e}")));
                         }
                     }
                 }
@@ -789,15 +882,19 @@ impl Home {
         let Some(rp) = &mut self.room_people else {
             return;
         };
-        if rp.room != room_id || rp.revoking.is_some() {
+        if rp.room != room_id || rp.busy_mutating() {
             return;
         }
         let args = Shell::global(cx).read(cx).args.clone();
         if args.session.is_none() {
             return;
         }
+        self.people_generation += 1;
+        let generation = self.people_generation;
+        rp.generation = generation;
+        rp.loading = false;
         rp.revoking = Some(hash.clone());
-        rp.error = None;
+        rp.action_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = crate::auth::request(
@@ -815,7 +912,7 @@ impl Home {
                 let Some(rp) = &mut this.room_people else {
                     return;
                 };
-                if rp.room != room_id {
+                if rp.room != room_id || rp.generation != generation {
                     return;
                 }
                 rp.revoking = None;
@@ -824,7 +921,7 @@ impl Home {
                         if let Some(detail) = &mut rp.detail {
                             detail.invites.retain(|i| i.hash != hash);
                         }
-                        rp.error = None;
+                        rp.action_error = None;
                         this.load_room_people(&room_id, true, cx);
                         Shell::global(cx).update(cx, |s, cx| s.refresh_rooms(cx));
                     }
@@ -832,7 +929,7 @@ impl Home {
                         let recovered = Shell::global(cx)
                             .update(cx, |s, cx| s.recover_auth(&e, args.session.as_deref(), cx));
                         if !recovered {
-                            rp.error = Some(format!("Couldn't revoke invitation: {e}"));
+                            rp.action_error = Some(format!("Couldn't revoke invitation: {e}"));
                         }
                     }
                 }
@@ -846,16 +943,20 @@ impl Home {
         let Some(rp) = &mut self.room_people else {
             return;
         };
-        if rp.room != room_id || rp.removing.is_some() {
+        if rp.room != room_id || rp.busy_mutating() {
             return;
         }
         let args = Shell::global(cx).read(cx).args.clone();
         if args.session.is_none() {
             return;
         }
+        self.people_generation += 1;
+        let generation = self.people_generation;
+        rp.generation = generation;
+        rp.loading = false;
         rp.confirm_remove = None;
         rp.removing = Some(member_id.clone());
-        rp.error = None;
+        rp.action_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = crate::auth::request(
@@ -890,23 +991,26 @@ impl Home {
                 let Some(rp) = &mut this.room_people else {
                     return;
                 };
-                if rp.room != room_id {
+                if rp.room != room_id || rp.generation != generation {
                     return;
                 }
                 rp.removing = None;
                 if let Some(detail) = refreshed {
                     rp.detail = Some(detail);
+                    rp.load_error = None;
                 }
                 match result {
                     Ok(_) => {
-                        rp.error = None;
+                        rp.failed_disconnects.remove(&member_id);
+                        rp.action_error = None;
                         Shell::global(cx).update(cx, |s, cx| s.refresh_rooms(cx));
                     }
                     Err(e) => {
                         let recovered = Shell::global(cx)
                             .update(cx, |s, cx| s.recover_auth(&e, args.session.as_deref(), cx));
                         if !recovered {
-                            rp.error = Some(e.to_string());
+                            rp.failed_disconnects.insert(member_id);
+                            rp.action_error = Some(e.to_string());
                             Shell::global(cx).update(cx, |s, cx| s.refresh_rooms(cx));
                         }
                     }
@@ -2087,7 +2191,7 @@ impl Home {
         }
         let rp = self.room_people.as_ref().filter(|rp| rp.room == room_id);
         let Some(detail) = rp.and_then(|rp| rp.detail.as_ref()) else {
-            if let Some(error) = rp.and_then(|rp| rp.error.as_ref()) {
+            if let Some(error) = rp.and_then(|rp| rp.visible_error()) {
                 let retry_room = room_id.to_owned();
                 return div()
                     .px(px(8.0))
@@ -2100,7 +2204,7 @@ impl Home {
                         div()
                             .text_size(px(12.5))
                             .text_color(rgb(DANGER))
-                            .child(error.clone()),
+                            .child(error.to_owned()),
                     )
                     .child(
                         button("retry-people", "Try again", None, Kind::Secondary, true).on_click(
@@ -2133,17 +2237,25 @@ impl Home {
             )
             .into_any_element();
         }
+        if detail.participants.is_none() && participants.is_empty() {
+            return empty_state(
+                Icon::Users,
+                "People unavailable",
+                "This server doesn't list room participants yet.",
+            )
+            .into_any_element();
+        }
 
         let other_call = self.in_call.is_some() && line.is_none();
         let mut rows: Vec<AnyElement> = Vec::new();
-        if let Some(error) = rp.and_then(|rp| rp.error.as_ref()) {
+        if let Some(error) = rp.and_then(|rp| rp.visible_error()) {
             rows.push(
                 div()
                     .px(px(8.0))
                     .pt(px(10.0))
                     .text_size(px(12.0))
                     .text_color(rgb(DANGER))
-                    .child(error.clone())
+                    .child(error.to_owned())
                     .into_any_element(),
             );
         }
@@ -2170,8 +2282,14 @@ impl Home {
                     line.poke_state(&person.id),
                 ),
                 None => (
-                    detail.in_call.contains(&person.id),
-                    detail.away.contains(&person.id),
+                    detail
+                        .in_call
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&person.id)),
+                    detail
+                        .away
+                        .as_ref()
+                        .is_some_and(|ids| ids.contains(&person.id)),
                     None,
                 ),
             };
@@ -2322,13 +2440,15 @@ impl Home {
             );
         }
 
-        // Revoked members whose live disconnect previously failed stay visible
-        // to the owner so they can retry disconnecting them.
-        if owner {
+        // Revoked members stay visible for retry only when their live
+        // disconnect failed in this session or they are still in the call.
+        if owner && let Some(rp) = rp {
             for (ix, m) in detail
                 .members
                 .iter()
-                .filter(|m| m.revoked && m.id != detail.room.owner)
+                .filter(|m| {
+                    m.revoked && m.id != detail.room.owner && rp.show_revoked(&m.id, detail, line)
+                })
                 .enumerate()
             {
                 let is_removing = removing == Some(m.id.as_str());
@@ -3543,5 +3663,76 @@ mod account_tests {
             ..Default::default()
         };
         assert!(unknown.update(Some("token-b"), Some("b")));
+    }
+
+    #[test]
+    fn room_people_refresh_preserves_confirmation_and_action_errors_and_drops_stale_replies() {
+        use super::RoomPeople;
+        use crate::rooms::{Detail, Participant};
+        use crate::store::SavedRoom;
+
+        let detail = |participants: Vec<&str>, in_call: Option<Vec<&str>>| Detail {
+            room: SavedRoom {
+                id: "r1".into(),
+                name: "Family".into(),
+                owner: "owner".into(),
+                ..Default::default()
+            },
+            participants: Some(
+                participants
+                    .into_iter()
+                    .map(|id| Participant {
+                        id: id.into(),
+                        name: id.into(),
+                        kind: "user".into(),
+                        owner: id == "owner",
+                    })
+                    .collect(),
+            ),
+            in_call: in_call.map(|v| v.into_iter().map(str::to_owned).collect()),
+            away: Some(vec![]),
+            people: None,
+            members: vec![],
+            invites: vec![],
+        };
+
+        let mut rp = RoomPeople::new("r1".into(), true, 1);
+        assert!(rp.finish_load(1, Ok(detail(vec!["owner", "max"], Some(vec![])))));
+        rp.confirm_remove = Some("max".into());
+        rp.action_error = Some("Access revoked, but disconnection failed.".into());
+        rp.failed_disconnects.insert("lena".into());
+
+        // Forced poll keeps confirmation, action_error, and failed_disconnects intact.
+        assert!(rp.begin_reload(true, 2));
+        assert_eq!(rp.confirm_remove.as_deref(), Some("max"));
+        assert!(rp.action_error.is_some());
+        assert!(rp.failed_disconnects.contains("lena"));
+
+        // Older generation reply is ignored.
+        assert!(!rp.finish_load(1, Ok(detail(vec!["owner"], Some(vec![])))));
+        assert!(rp.loading);
+
+        // Matching reply keeps confirmation when member still present, keeps action_error.
+        assert!(rp.finish_load(2, Ok(detail(vec!["owner", "max"], Some(vec![])))));
+        assert_eq!(rp.confirm_remove.as_deref(), Some("max"));
+        assert!(rp.visible_error().is_some());
+
+        // Refresh is blocked while a removal or revoke is in flight.
+        rp.removing = Some("max".into());
+        assert!(!rp.begin_reload(true, 3));
+        rp.removing = None;
+
+        // Refresh disarms confirmation if the member was removed elsewhere.
+        assert!(rp.begin_reload(true, 4));
+        assert!(rp.finish_load(4, Ok(detail(vec!["owner"], Some(vec![])))));
+        assert!(rp.confirm_remove.is_none());
+
+        // Revoked rows only show when disconnect failed or the member is still in the call.
+        let d_absent = detail(vec!["owner"], Some(vec![]));
+        assert!(rp.show_revoked("lena", &d_absent, None));
+        assert!(!rp.show_revoked("old-removed", &d_absent, None));
+
+        let d_still_in = detail(vec!["owner"], Some(vec!["old-removed"]));
+        assert!(rp.show_revoked("old-removed", &d_still_in, None));
     }
 }

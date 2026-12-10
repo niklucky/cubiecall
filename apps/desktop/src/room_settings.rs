@@ -231,7 +231,10 @@ impl RoomSettings {
         let subscription = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
             InputEvent::Cancel if !this.busy => cx.emit(Closed),
             InputEvent::Submit => this.save(cx),
-            _ => cx.notify(),
+            _ => {
+                this.confirm_close = false;
+                cx.notify();
+            }
         });
         Self {
             icon: room.icon.clone(),
@@ -356,6 +359,7 @@ impl RoomSettings {
         if self.busy || self.loading {
             return;
         }
+        self.confirm_close = false;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -710,7 +714,7 @@ impl Render for RoomSettings {
                         .child(action_button("choose-icon", if self.loading { "Opening…" } else if self.source.is_some() || self.icon.is_some() { "Change image" } else { "Choose image" },Kind::Secondary,enabled)
                             .on_click(cx.listener(|this,_,_,cx| this.choose(cx))))
                         .when(self.source.is_some() || self.icon.is_some(), |el| el.child(action_button("remove-icon","Remove",Kind::Secondary,enabled)
-                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy && !this.loading { this.replace_source(None,cx); release_icons(this.icon_image.take().into_iter().collect(),cx); this.icon=None; this.icon_changed=true; this.error.clear(); cx.notify(); } })))))
+                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy && !this.loading { this.confirm_close=false; this.replace_source(None,cx); release_icons(this.icon_image.take().into_iter().collect(),cx); this.icon=None; this.icon_changed=true; this.error.clear(); cx.notify(); } })))))
                     .when(self.source.is_none(), |el| el.child(hint("PNG, JPG or WebP · up to 10 MB")))))
             .when(!self.owner, |el| el.child(hint("This name is only for you on this computer.\nOnly the owner can change the room’s icon.")))
             .when(self.owner, |el| {
@@ -1243,5 +1247,56 @@ mod tests {
         });
         let crop = crop_image(&source, 1.0, 0.0, 0.0);
         assert!(crop.pixels().all(|p| p.0 == [0, 0, 255, 128]));
+    }
+    #[test]
+    fn close_room_preserves_401_for_session_recovery() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let task = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let headers = String::from_utf8(request).unwrap();
+            assert!(headers.starts_with("DELETE /api/rooms/r HTTP/1.1\r\n"));
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|s| s.parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body_bytes = vec![0; length];
+            stream.read_exact(&mut body_bytes).unwrap();
+            let body = r#"{"error":"expired"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let args = Args {
+            session: Some("test-session".into()),
+            server,
+            web: "http://localhost".into(),
+            name: "Owner".into(),
+            name_given: true,
+            room: None,
+            camera: false,
+            regular: false,
+        };
+        let err = crate::test_support::block_on(close_remote_room(&args, "r")).unwrap_err();
+        assert!(auth::unauthorized(&err));
+        task.join().unwrap();
     }
 }
