@@ -24,7 +24,7 @@ The title bar shows the room's name and the call's time, with a house for Home a
 
 ## The side panel
 
-- **People**: everyone in the call with their microphone's state, and the call's link.
+- **People**: the call's link, everyone in the call with their microphone's state, other room participants with **Poke**, and pending invitations for the owner.
 - **Transcript**: the call's timeline (who joined, left, shared and recorded), with what was said between as a chat when the call is transcribed.
 
 ## Full screen for a share

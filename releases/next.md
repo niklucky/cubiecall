@@ -1,0 +1,3 @@
+## People tab in every room
+
+Every room in the desktop app now has a **People** tab beside History and Files, listing everyone with access, who is in the call right now, and pending invitations. Press **Poke** beside someone to invite them into the call — if you aren't in the call yet, Cubie joins it for you and sends the poke as soon as you connect. Owners can also remove members and revoke invitations right from **People**, the invite modal now focuses strictly on sending invitations and one-time links, and **Close room** has moved to **Room settings**. Room participants not in the call and pending invitations now show in the call window's **People** panel too.

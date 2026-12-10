@@ -21,8 +21,9 @@
 //!   needs `CUBIE_FAKE_SCREEN`), `hover-rec` / `record-choice` (the
 //!   capsule's recording row, or its choice of what to record), `recordings`
 //!   (home's Recordings tab), `home-room=<name>` / `home-call` /
-//!   `home-history` (Home on a room's page, its latest call, or the
-//!   History list), `summary` / `summarize` (home's Summary tab,
+//!   `home-history` / `home-people` / `home-poke` / `home-poke=<name>` (Home
+//!   on a room's page, its latest call, the History list, the room's People
+//!   tab, or poking a participant from it), `summary` / `summarize` (home's Summary tab,
 //!   or that and Summarize on the selected call), `settings-summaries`
 //!   (Settings on its Summaries tab), `add-model` (there, Add model under
 //!   the first provider), `list-models` / `list-models=<part of a name>`
@@ -45,9 +46,7 @@
 //!   `home` (Window › Show Home), `call-home` (the pill's and the call
 //!   window's Home), `dock` (a click on the Dock icon), `close-home`,
 //!   `call-window` (Window › Call Window), `minimize` (Window › Minimize,
-//!   on the active window), `invite` (Room access for the call's room) and
-//!   `room-poke` / `room-poke=<name>` (pokes the first person it lists as
-//!   not in the call, or whoever's name starts so),
+//!   on the active window), `invite` (Invite modal for the call's room),
 //!   `poke-away` (pokes the first person who stepped away from the call),
 //!   `poke-join` / `poke-no` (answers a poke: join that call while this one
 //!   waits, or not now), `leave-waiting` (leaves the call on hold).

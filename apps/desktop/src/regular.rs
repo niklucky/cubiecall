@@ -21,8 +21,8 @@ use crate::assets::Icon;
 use crate::call::{Call, Camera, Member, Mode, Preparing};
 use crate::capsule::clock;
 use crate::theme::{
-    ACCENT, BG, LINE, RAISED, SPEAKING, STAGE, TEXT, TEXT_DIM, avatar_background, black,
-    first_name, white,
+    ACCENT, BG, LINE, RAISED, SPEAKING, STAGE, TEXT, TEXT_DIM, TEXT_FAINT, avatar_background,
+    black, first_name, white,
 };
 use crate::transcript;
 use crate::ui::{
@@ -78,6 +78,9 @@ pub struct Regular {
     /// The transcribe button's question is open: start on this Mac?
     transcribe_menu: bool,
     transcript: ListState,
+    /// Room participants and pending invitations, loaded for the People tab.
+    room_detail: Option<crate::rooms::Detail>,
+    loading_detail: bool,
     /// Repaint subscriptions for every person and screen on show.
     watched: HashMap<EntityId, Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -302,16 +305,22 @@ impl Regular {
         };
         #[cfg(not(feature = "snapshot"))]
         let panel = None;
-        Self {
+        let mut view = Self {
             call,
             panel,
             record_menu: false,
             transcribe_menu: false,
             transcript,
+            room_detail: None,
+            loading_detail: false,
             watched: HashMap::new(),
             _subscriptions: subscriptions,
             _tick: tick,
+        };
+        if view.panel == Some(Tab::People) {
+            view.load_room_detail(cx);
         }
+        view
     }
 
     fn watch(&mut self, cx: &mut Context<Self>) {
@@ -338,6 +347,9 @@ impl Regular {
     #[cfg(feature = "snapshot")]
     pub fn show_panel(&mut self, people: bool, cx: &mut Context<Self>) {
         self.panel = Some(if people { Tab::People } else { Tab::Transcript });
+        if people {
+            self.load_room_detail(cx);
+        }
         cx.notify();
     }
 
@@ -347,7 +359,42 @@ impl Regular {
         } else {
             Some(tab)
         };
+        if self.panel == Some(Tab::People) {
+            self.load_room_detail(cx);
+        }
         cx.notify();
+    }
+
+    fn load_room_detail(&mut self, cx: &mut Context<Self>) {
+        if self.loading_detail {
+            return;
+        }
+        let args = crate::Shell::global(cx).read(cx).args.clone();
+        if args.session.is_none() {
+            return;
+        }
+        let room_id = self.call.read(cx).room.id.clone();
+        self.loading_detail = true;
+        cx.spawn(async move |this, cx| {
+            let detail = crate::auth::request(
+                &args.server,
+                args.session.as_deref(),
+                &format!("/rooms/{room_id}"),
+                None,
+                "GET",
+            )
+            .await
+            .ok()
+            .and_then(|v| serde_json::from_value::<crate::rooms::Detail>(v).ok());
+            let _ = this.update(cx, |view, cx| {
+                view.loading_detail = false;
+                if let Some(detail) = detail {
+                    view.room_detail = Some(detail);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn layout(&self, cx: &App) -> Layout {
@@ -1137,6 +1184,9 @@ impl Regular {
                 })
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.panel = Some(this);
+                    if this == Tab::People {
+                        view.load_room_detail(cx);
+                    }
                     cx.notify();
                 }))
         };
@@ -1204,22 +1254,29 @@ impl Regular {
                     // poked back.
                     let poke = m.away.then(|| {
                         let principal = crate::call::principal_of(&m.identity).to_owned();
-                        let label = match c.poked.get(&principal) {
+                        let poked = c.poke_state(&principal);
+                        let label = match poked {
                             None => "Poke",
                             Some(crate::call::Poked::Sending) => "Poking…",
                             Some(crate::call::Poked::Reached) => "Poked",
-                            Some(crate::call::Poked::NotInACall) => "Not in a call",
+                            Some(crate::call::Poked::NotInACall) => "Not reached",
                         };
                         let (call, name) = (self.call.clone(), m.name.clone());
                         button(
                             ("poke", ix),
                             label,
-                            Some(Icon::BellRing),
+                            Some(if poked == Some(crate::call::Poked::Reached) {
+                                Icon::Check
+                            } else {
+                                Icon::BellRing
+                            }),
                             Kind::Secondary,
                             true,
                         )
                         .on_click(move |_, _, cx| {
-                            call.update(cx, |c, cx| c.poke_someone(&principal, &name, cx))
+                            if poked.is_none() {
+                                call.update(cx, |c, cx| c.poke_someone(&principal, &name, cx));
+                            }
                         })
                     });
                     div()
@@ -1261,6 +1318,171 @@ impl Regular {
                         })
                         .into_any_element()
                 }));
+                if let Some(detail) = &self.room_detail {
+                    let shell = crate::Shell::global(cx).read(cx);
+                    let me_id = shell.principal.as_ref().map(|p| p.id.as_str());
+                    let owner = me_id == Some(detail.room.owner.as_str());
+                    let connected_ids: Vec<String> = c
+                        .members()
+                        .map(|m| crate::call::principal_of(&m.read(cx).identity).to_owned())
+                        .filter(|id| !id.is_empty())
+                        .collect();
+                    let absent: Vec<_> = detail
+                        .resolved_participants(shell.principal.as_ref(), &shell.args.name)
+                        .into_iter()
+                        .filter(|p| me_id != Some(p.id.as_str()) && !connected_ids.contains(&p.id))
+                        .collect();
+                    if !absent.is_empty() {
+                        rows.push(
+                            div()
+                                .pt(px(14.0))
+                                .pb(px(4.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_FAINT))
+                                .child("Not in the call")
+                                .into_any_element(),
+                        );
+                        for (ix, person) in absent.into_iter().enumerate() {
+                            let can_poke = person.kind == "user"
+                                && (detail.room.kind != crate::store::RoomKind::Public || owner)
+                                && c.status == crate::call::Status::Connected
+                                && !c.away;
+                            let poked = c.poke_state(&person.id);
+                            let subtitle = match poked {
+                                Some(crate::call::Poked::Reached) => Some("Poked"),
+                                Some(crate::call::Poked::NotInACall) => Some("Not in a call"),
+                                _ if person.kind == "guest" => Some("Guest"),
+                                _ => None,
+                            };
+                            let poke = can_poke.then(|| {
+                                let label = match poked {
+                                    None => "Poke",
+                                    Some(crate::call::Poked::Sending) => "Poking…",
+                                    Some(crate::call::Poked::Reached) => "Poked",
+                                    Some(crate::call::Poked::NotInACall) => "Not reached",
+                                };
+                                let call = self.call.clone();
+                                let (id, name) = (person.id.clone(), person.name.clone());
+                                button(
+                                    ("panel-poke", ix),
+                                    label,
+                                    Some(if poked == Some(crate::call::Poked::Reached) {
+                                        Icon::Check
+                                    } else {
+                                        Icon::BellRing
+                                    }),
+                                    Kind::Secondary,
+                                    true,
+                                )
+                                .on_click(move |_, _, cx| {
+                                    if poked.is_none() {
+                                        call.update(cx, |c, cx| c.poke_someone(&id, &name, cx));
+                                    }
+                                })
+                            });
+                            rows.push(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .py(px(7.0))
+                                    .child(avatar(&person.name, 28.0).opacity(0.65))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(person.name.clone()),
+                                            )
+                                            .children(subtitle.map(|text| {
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(TEXT_DIM))
+                                                    .truncate()
+                                                    .child(text)
+                                            })),
+                                    )
+                                    .children(poke)
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                    if owner && !detail.invites.is_empty() {
+                        rows.push(
+                            div()
+                                .pt(px(14.0))
+                                .pb(px(4.0))
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT_FAINT))
+                                .child("Invited")
+                                .into_any_element(),
+                        );
+                        for invite in &detail.invites {
+                            let label = invite
+                                .email
+                                .clone()
+                                .unwrap_or_else(|| "One-time link".to_owned());
+                            let expires = format!(
+                                "Expires {}",
+                                crate::store::day(invite.expires.max(0) as u64)
+                            );
+                            rows.push(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .py(px(7.0))
+                                    .child(
+                                        div()
+                                            .size(px(28.0))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(rgb(RAISED))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(icon(
+                                                if invite.email.is_some() {
+                                                    Icon::Mail
+                                                } else {
+                                                    Icon::Link
+                                                },
+                                                13.0,
+                                                rgb(TEXT_DIM),
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(rgb(TEXT_DIM))
+                                                    .truncate()
+                                                    .child(expires),
+                                            ),
+                                    )
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
                 rows
             }
         };

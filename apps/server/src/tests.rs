@@ -3671,3 +3671,135 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
         json!({"state":"used"})
     );
 }
+
+#[tokio::test]
+async fn room_detail_lists_participants_and_call_presence_for_allowed_accounts() {
+    let t = Test::new().await;
+    let anna = t.admin().await;
+    let anna_id = t.req("GET", "/api/auth/me", &anna, json!({})).await.1["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (max, max_id) = t.user(&anna, "max@example.com").await;
+    let (lena, lena_id) = t.user(&anna, "lena@example.com").await;
+    let (guest, _guest_id) = t.guest("Visitor").await;
+
+    // Private room with Max active, Lena revoked, and one pending email invite.
+    let room = t.room(&anna, "private").await;
+    for user in [&max, &lena] {
+        let token = t
+            .req(
+                "POST",
+                &format!("/api/rooms/{room}/invites"),
+                &anna,
+                json!({"kind":"guest"}),
+            )
+            .await
+            .1["url"]
+            .as_str()
+            .unwrap()
+            .split('=')
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            t.req("POST", "/api/invites/redeem", user, json!({"token":token}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        t.req(
+            "DELETE",
+            &format!("/api/rooms/{room}/members/{lena_id}"),
+            &anna,
+            json!({}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/api/rooms/{room}/invites"),
+            &anna,
+            json!({"kind":"member","email":"bob@example.com"}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Anna is actively in the call (plus away on another device); Max is only away.
+    t.in_call(
+        &room,
+        &[
+            &format!("{anna_id}:a1"),
+            &format!("{anna_id}:a2~"),
+            &format!("{max_id}:m1~"),
+        ],
+    );
+
+    let expected_participants = json!([
+        {"id": anna_id, "name": "admin", "kind": "user", "owner": true},
+        {"id": max_id, "name": "max", "kind": "user", "owner": false},
+    ]);
+
+    // Owner sees participants (active only, owner first), invites, and live call presence.
+    let (status, detail, _) = t
+        .req("GET", &format!("/api/rooms/{room}"), &anna, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["participants"], expected_participants);
+    assert_eq!(detail["in_call"], json!([anna_id]));
+    assert_eq!(detail["away"], json!([max_id]));
+    assert_eq!(detail["invites"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["invites"][0]["email"], "bob@example.com");
+
+    // Non-owner member sees participants and live presence even when not in the call,
+    // without owner-only management fields (members/invites).
+    t.in_call(&room, &[]);
+    let (status, detail, _) = t
+        .req("GET", &format!("/api/rooms/{room}"), &max, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["participants"], expected_participants);
+    assert_eq!(detail["in_call"], json!([]));
+    assert_eq!(detail["away"], json!([]));
+    assert!(detail.get("members").is_none());
+    assert!(detail.get("invites").is_none());
+
+    // Public room: owner sees participants and call presence; non-owner sees neither.
+    let public = t.room(&anna, "public").await;
+    assert_eq!(t.join(&max, &public).await.0, StatusCode::OK);
+    assert_eq!(t.join(&guest, &public).await.0, StatusCode::OK);
+    t.in_call(&public, &[&format!("{max_id}:m1")]);
+
+    let (_, owner_pub, _) = t
+        .req("GET", &format!("/api/rooms/{public}"), &anna, json!({}))
+        .await;
+    let names: Vec<&str> = owner_pub["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["admin", "Visitor", "max"]);
+    assert_eq!(owner_pub["in_call"], json!([max_id]));
+    assert_eq!(owner_pub["away"], json!([]));
+
+    let (_, member_pub, _) = t
+        .req("GET", &format!("/api/rooms/{public}"), &max, json!({}))
+        .await;
+    assert!(member_pub.get("participants").is_none(), "{member_pub}");
+    assert!(member_pub.get("in_call").is_none(), "{member_pub}");
+    assert!(member_pub.get("away").is_none(), "{member_pub}");
+
+    // Guests never receive the room roster.
+    let (_, guest_pub, _) = t
+        .req("GET", &format!("/api/rooms/{public}"), &guest, json!({}))
+        .await;
+    assert!(guest_pub.get("participants").is_none(), "{guest_pub}");
+}

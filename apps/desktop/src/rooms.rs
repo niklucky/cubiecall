@@ -18,58 +18,125 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 #[derive(Clone, Deserialize)]
-struct Member {
-    id: String,
-    name: String,
-    kind: String,
-    revoked: bool,
+pub(crate) struct Member {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub revoked: bool,
 }
 #[derive(Clone, Deserialize)]
-struct Invitation {
-    hash: String,
-    email: Option<String>,
-    expires: i64,
+pub(crate) struct Invitation {
+    pub hash: String,
+    pub email: Option<String>,
+    pub expires: i64,
 }
 /// An account that can join the room.
 #[derive(Clone, Deserialize)]
-struct Person {
-    id: String,
-    name: String,
+pub(crate) struct Person {
+    pub id: String,
+    pub name: String,
+}
+/// An active participant in the room (owner or non-revoked member).
+#[derive(Clone, Deserialize)]
+pub(crate) struct Participant {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub owner: bool,
 }
 #[derive(Clone, Deserialize)]
-struct Detail {
-    room: SavedRoom,
+pub(crate) struct Detail {
+    pub room: SavedRoom,
+    /// Active participants (owner + non-revoked members), for anyone allowed
+    /// to see the room's roster.
+    #[serde(default)]
+    pub participants: Option<Vec<Participant>>,
+    /// Principals currently active in the room's call (not away).
+    #[serde(default)]
+    pub in_call: Vec<String>,
+    /// Principals currently connected only as away in the room's call.
+    #[serde(default)]
+    pub away: Vec<String>,
     /// Everyone else with an account who can join: who to poke. The server
     /// says it only to someone in the room's call.
     #[serde(default)]
-    people: Option<Vec<Person>>,
+    pub people: Option<Vec<Person>>,
     #[serde(default)]
-    members: Vec<Member>,
+    pub members: Vec<Member>,
     #[serde(default)]
-    invites: Vec<Invitation>,
+    pub invites: Vec<Invitation>,
 }
-/// How often a room is asked who can be poked, per call, and how long
-/// between two asks.
-const PEOPLE_TRIES: u8 = 3;
-const PEOPLE_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
-#[derive(Default)]
-struct People {
-    call: Option<gpui::EntityId>,
-    asked: u8,
-    asking: bool,
-    /// The room's detail has them, from this call.
-    known: bool,
-    /// Counts the room's loads: an answer asked for before the last one
-    /// is older than what's shown (someone may have been removed since).
-    loads: u64,
-    /// Counts the asks, across calls: an answer to any but the last is
-    /// nobody's.
-    asks: u64,
-}
-#[derive(Clone, PartialEq)]
-enum Confirm {
-    Remove(String),
-    Close,
+impl Detail {
+    /// Active participants of this room, falling back to `members`/`people`
+    /// when talking to an older server that doesn't send `participants`.
+    pub fn resolved_participants(
+        &self,
+        me: Option<&crate::auth::Principal>,
+        me_name: &str,
+    ) -> Vec<Participant> {
+        if let Some(participants) = &self.participants {
+            return participants.clone();
+        }
+        let mut out = Vec::new();
+        if let Some(me) = me
+            && me.id == self.room.owner
+        {
+            out.push(Participant {
+                id: me.id.clone(),
+                name: if me.name.is_empty() {
+                    me_name.to_owned()
+                } else {
+                    me.name.clone()
+                },
+                kind: me.kind.clone(),
+                owner: true,
+            });
+            let mut active: Vec<Participant> = self
+                .members
+                .iter()
+                .filter(|m| !m.revoked && m.id != self.room.owner)
+                .map(|m| Participant {
+                    id: m.id.clone(),
+                    name: m.name.clone(),
+                    kind: m.kind.clone(),
+                    owner: false,
+                })
+                .collect();
+            active.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+            out.extend(active);
+            return out;
+        }
+        if let Some(people) = &self.people {
+            if let Some(me) = me {
+                out.push(Participant {
+                    id: me.id.clone(),
+                    name: if me.name.is_empty() {
+                        me_name.to_owned()
+                    } else {
+                        me.name.clone()
+                    },
+                    kind: me.kind.clone(),
+                    owner: me.id == self.room.owner,
+                });
+            }
+            for person in people {
+                out.push(Participant {
+                    id: person.id.clone(),
+                    name: person.name.clone(),
+                    kind: "user".into(),
+                    owner: person.id == self.room.owner,
+                });
+            }
+            out.sort_by(|a, b| {
+                b.owner
+                    .cmp(&a.owner)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+        out
+    }
 }
 #[derive(Clone)]
 enum Action {
@@ -78,9 +145,6 @@ enum Action {
     Keep,
     InviteGuest,
     InviteMember,
-    Revoke(String),
-    Remove(String),
-    Close,
 }
 /// An invitation just made: its link (which works once), the pending
 /// invitation it is, and for an email, whether the email went out.
@@ -104,7 +168,7 @@ pub fn open(id: Option<String>, cx: &mut App) {
         if let Some(existing) = handle.downcast::<RoomAccess>() {
             let same = existing
                 .read(cx)
-                .is_ok_and(|v| v.id == id && !v.invalid_session && !v.closed);
+                .is_ok_and(|v| v.id == id && !v.invalid_session);
             if same {
                 let _ = existing.update(cx, |v, w, cx| {
                     w.activate_window();
@@ -119,30 +183,22 @@ pub fn open(id: Option<String>, cx: &mut App) {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            // Snapshots can see a whole room's access at once.
             size(
-                px(540.0),
+                px(480.0),
                 px(if cfg!(feature = "snapshot") {
                     std::env::var("CUBIE_ACCESS_HEIGHT")
                         .ok()
                         .and_then(|h| h.parse().ok())
-                        .unwrap_or(650.0)
+                        .unwrap_or(390.0)
                 } else {
-                    650.0
+                    390.0
                 }),
             ),
             cx,
         ))),
-        window_min_size: Some(size(px(460.0), px(420.0))),
+        window_min_size: Some(size(px(420.0), px(280.0))),
         titlebar: Some(TitlebarOptions {
-            title: Some(
-                if id.is_some() {
-                    "Room access"
-                } else {
-                    "New room"
-                }
-                .into(),
-            ),
+            title: Some(if id.is_some() { "Invite" } else { "New room" }.into()),
             appears_transparent: crate::ui::SEE_THROUGH_TITLEBAR,
             ..Default::default()
         }),
@@ -152,7 +208,7 @@ pub fn open(id: Option<String>, cx: &mut App) {
     cx.defer(move |cx| {
         let _ = cx
             .open_window(options, |w, cx| cx.new(|cx| RoomAccess::new(id, w, cx)))
-            .inspect_err(|e| tracing::warn!("open room access: {e:#}"));
+            .inspect_err(|e| tracing::warn!("open invite window: {e:#}"));
     });
 }
 
@@ -165,22 +221,11 @@ pub struct RoomAccess {
     detail: Option<Detail>,
     busy: bool,
     invalid_session: bool,
-    closed: bool,
     error: Option<String>,
     notice: Option<String>,
     /// The invitation made last, shown until another is made.
     issued: Option<Issued>,
-    /// The links of invitations made in this window, by invitation: a
-    /// link is only ever shown once, so it's kept here to copy again.
-    links: std::collections::HashMap<String, String>,
     copied: Option<String>,
-    confirm: Option<Confirm>,
-    /// The call you're in, if it's in this room: who's in it, and what
-    /// became of your pokes.
-    call: Option<(Entity<crate::call::Call>, Subscription)>,
-    /// Asking who can be poked: the call it's for, how many times it's
-    /// been asked in it, and whether an ask is under way.
-    people: People,
     _subscriptions: Vec<Subscription>,
 }
 impl RoomAccess {
@@ -191,6 +236,8 @@ impl RoomAccess {
         let email = cx.new(|cx| TextInput::new("", "Their email", cx).with_max_len(254));
         if id.is_none() {
             name.update(cx, |v, cx| v.focus(w, cx));
+        } else {
+            email.update(cx, |v, cx| v.focus(w, cx));
         }
         let subscriptions = vec![
             cx.subscribe_in(&name, w, |this, _, event, w, cx| match event {
@@ -208,12 +255,8 @@ impl RoomAccess {
                     this.invalid_session = true;
                     this.detail = None;
                     this.issued = None;
-                    this.links.clear();
-                    this.confirm = None;
                     this.error = Some("Your account changed. Close and reopen this window.".into());
                 }
-                this.watch_call(cx);
-                this.load_people(cx);
                 cx.notify();
             }),
         ];
@@ -226,141 +269,16 @@ impl RoomAccess {
             detail: None,
             busy: false,
             invalid_session: false,
-            closed: false,
             error: None,
             notice: None,
             issued: None,
-            links: Default::default(),
             copied: None,
-            confirm: None,
-            call: None,
-            people: People::default(),
             _subscriptions: subscriptions,
         };
-        this.watch_call(cx);
         if this.id.is_some() {
             this.run(Action::Load, cx);
         }
         this
-    }
-    /// Follow the call you're in while it's in this room.
-    fn watch_call(&mut self, cx: &mut Context<Self>) {
-        let call = Shell::global(cx)
-            .read(cx)
-            .call()
-            .filter(|call| Some(&call.read(cx).room.id) == self.id.as_ref());
-        if self.call.as_ref().map(|(call, _)| call.entity_id())
-            != call.as_ref().map(Entity::entity_id)
-        {
-            self.call = call.map(|call| {
-                let changed = cx.observe(&call, |this, _, cx| {
-                    this.load_people(cx);
-                    cx.notify();
-                });
-                (call, changed)
-            });
-        }
-    }
-    /// The call you're in here, once it's connected.
-    fn connected_call(&self, cx: &App) -> Option<gpui::EntityId> {
-        let (call, _) = self.call.as_ref()?;
-        (call.read(cx).status == crate::call::Status::Connected).then(|| call.entity_id())
-    }
-    /// Who can be poked comes only to someone in the call, so a room loaded
-    /// before you were in it is asked about once more. By itself, without
-    /// touching what the window shows or asks: a few tries, for when the
-    /// call service can't say who's in the call just then.
-    fn load_people(&mut self, cx: &mut Context<Self>) {
-        let (Some(call), Some(id)) = (self.connected_call(cx), self.id.clone()) else {
-            return;
-        };
-        if self.people.call != Some(call) {
-            self.people = People {
-                call: Some(call),
-                loads: self.people.loads,
-                asks: self.people.asks,
-                ..People::default()
-            };
-        }
-        if self.people.known || self.people.asking || self.people.asked >= PEOPLE_TRIES {
-            return;
-        }
-        // An action under way ends by loading the room: that may do.
-        if self.busy || self.invalid_session || self.closed {
-            return;
-        }
-        self.people.asking = true;
-        self.people.asked += 1;
-        self.people.asks += 1;
-        let (loads, ask) = (self.people.loads, self.people.asks);
-        let args = self.args.clone();
-        cx.spawn(async move |this, cx| {
-            let people = auth::request(
-                &args.server,
-                args.session.as_deref(),
-                &format!("/rooms/{id}"),
-                None,
-                "GET",
-            )
-            .await
-            .ok()
-            .and_then(|v| serde_json::from_value::<Detail>(v).ok())
-            .and_then(|detail| detail.people);
-            // Not at once again: the call tells of every change in it.
-            if people.is_none() {
-                cx.background_executor().timer(PEOPLE_RETRY).await;
-            }
-            let _ = this.update(cx, |v, cx| {
-                // Another call, or asked again since (out of this call and
-                // back in): that ask has its own answer coming.
-                if v.people.call != Some(call) || v.people.asks != ask {
-                    return;
-                }
-                v.people.asking = false;
-                if v.people.loads != loads {
-                    // The room was loaded since: this try doesn't count.
-                    v.people.asked = v.people.asked.saturating_sub(1);
-                } else if let (Some(people), Some(detail)) = (people, v.detail.as_mut()) {
-                    detail.people = Some(people);
-                    v.people.known = true;
-                }
-                v.load_people(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-    /// Who can be poked into the call you're in here: everyone with an
-    /// account who can join and isn't in it, or stepped away from it. Each
-    /// with whether they're away, and what became of your poke.
-    fn pokeable(&self, cx: &App) -> Vec<(Person, bool, Option<crate::call::Poked>)> {
-        let (Some((call, _)), Some(detail)) = (&self.call, &self.detail) else {
-            return Vec::new();
-        };
-        let call = call.read(cx);
-        if call.status != crate::call::Status::Connected || call.away {
-            return Vec::new();
-        }
-        // Someone here on one device and away on another is here.
-        let here = |id: &str, away: bool| {
-            call.others.iter().any(|m| {
-                let m = m.read(cx);
-                crate::call::principal_of(&m.identity) == id && m.away == away
-            })
-        };
-        detail
-            .people
-            .iter()
-            .flatten()
-            .filter(|person| !here(&person.id, false))
-            .map(|person| {
-                (
-                    person.clone(),
-                    here(&person.id, true),
-                    call.poked.get(&person.id).copied(),
-                )
-            })
-            .collect()
     }
     fn owner(&self, cx: &App) -> bool {
         self.detail.as_ref().is_some_and(|d| {
@@ -377,7 +295,7 @@ impl RoomAccess {
         shell.args.session.is_some() && shell.principal.as_ref().is_none_or(|p| p.kind == "user")
     }
     fn run(&mut self, action: Action, cx: &mut Context<Self>) {
-        if self.busy || self.invalid_session || self.closed {
+        if self.busy || self.invalid_session {
             return;
         }
         if matches!(action, Action::Load) && self.id.is_none() {
@@ -407,7 +325,6 @@ impl RoomAccess {
         self.busy = true;
         self.error = None;
         self.notice = None;
-        self.confirm = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let performed = action.clone();
@@ -434,13 +351,15 @@ impl RoomAccess {
                             Shell::global(cx).update(cx, |s, cx| {
                                 s.store.cache_room(room.clone());
                                 s.store.save();
+                                if matches!(performed, Action::InviteGuest | Action::InviteMember) {
+                                    s.refresh_rooms(cx);
+                                }
                                 cx.notify();
                             });
                             // An invitation accepted, or revoked elsewhere,
                             // has no link to copy any more.
                             let open =
                                 |hash: &String| detail.invites.iter().any(|i| &i.hash == hash);
-                            v.links.retain(|hash, _| open(hash));
                             if v.issued
                                 .as_ref()
                                 .and_then(|i| i.hash.as_ref())
@@ -448,56 +367,17 @@ impl RoomAccess {
                             {
                                 v.issued = None;
                             }
-                            // Loaded in the call, it says who can be poked;
-                            // if not, what was known of that still holds.
-                            let mut detail = detail;
-                            v.people.loads += 1;
-                            match &detail.people {
-                                Some(_) => {
-                                    let call = v.connected_call(cx);
-                                    if v.people.call != call {
-                                        v.people = People {
-                                            call,
-                                            loads: v.people.loads,
-                                            asks: v.people.asks,
-                                            ..People::default()
-                                        };
-                                    }
-                                    v.people.known = call.is_some();
-                                }
-                                None => {
-                                    detail.people = v.detail.take().and_then(|d| d.people);
-                                }
-                            }
+                            let home_detail = detail.clone();
                             v.detail = Some(detail);
-                            v.load_people(cx);
-                            if created {
-                                let id = room.id;
-                                crate::home::with_home(cx, move |home, _, cx| {
-                                    home.select_room(id.clone(), cx)
-                                });
-                            }
-                        } else if matches!(performed, Action::Close) && !mutation_failed {
-                            v.closed = true;
-                            v.detail = None;
-                            v.issued = None;
-                            if let Some(id) = &v.id {
-                                Shell::global(cx).update(cx, |s, cx| {
-                                    s.store.close_room(id);
-                                    s.store.save();
-                                    cx.notify();
-                                });
-                                let id = id.clone();
-                                crate::home::with_home(cx, move |home, _, cx| {
-                                    home.forget_room(&id, cx)
-                                });
-                            }
+                            crate::home::with_home(cx, move |home, _, cx| {
+                                home.apply_room_detail(&home_detail, cx);
+                                if created {
+                                    home.select_room(home_detail.room.id.clone(), cx);
+                                }
+                            });
                         }
                         let issued = reply.issued;
                         if let Some(issued) = &issued {
-                            if let Some(hash) = &issued.hash {
-                                v.links.insert(hash.clone(), issued.url.clone());
-                            }
                             if issued.email.is_some() {
                                 v.email.update(cx, |input, cx| input.set_text("", cx));
                             }
@@ -507,21 +387,11 @@ impl RoomAccess {
                         if !mutation_failed {
                             // An invitation's card says what became of it.
                             v.notice = match performed {
-                                Action::Load => Some("Room access refreshed."),
+                                Action::Load | Action::InviteGuest | Action::InviteMember => None,
                                 Action::Create => Some("Room created."),
                                 Action::Keep => Some("Room kept. Its link no longer expires."),
-                                Action::InviteGuest | Action::InviteMember => None,
-                                Action::Revoke(_) => Some("Invitation revoked."),
-                                Action::Remove(_) => Some("Access removed."),
-                                Action::Close => Some("Room closed."),
                             }
                             .map(Into::into);
-                            if let Action::Revoke(hash) = &performed {
-                                v.links.remove(hash);
-                                if v.issued.as_ref().and_then(|i| i.hash.as_ref()) == Some(hash) {
-                                    v.issued = None;
-                                }
-                            }
                         }
                     }
                     Err(e) => {
@@ -561,52 +431,6 @@ impl RoomAccess {
                 self.run(Action::InviteMember, cx);
             }
             "room-refresh" => self.run(Action::Load, cx),
-            // "room-poke", or "room-poke=Max" for whoever's name starts so.
-            poke if poke.starts_with("room-poke") => {
-                let who = poke.strip_prefix("room-poke=").unwrap_or_default();
-                let call = self.call.as_ref().map(|(call, _)| call.clone());
-                let person = self
-                    .pokeable(cx)
-                    .into_iter()
-                    .find(|(person, ..)| person.name.starts_with(who));
-                match (person, call) {
-                    (Some((person, ..)), Some(call)) => {
-                        call.update(cx, |c, cx| c.poke_someone(&person.id, &person.name, cx))
-                    }
-                    _ => tracing::warn!("script: nobody to poke"),
-                }
-            }
-            "room-remove" => {
-                if let Some(m) = self
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.members.iter().find(|m| !m.revoked))
-                    .cloned()
-                {
-                    self.run(Action::Remove(m.id), cx);
-                }
-            }
-            "room-retry-remove" => {
-                if let Some(m) = self
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.members.iter().find(|m| m.revoked))
-                    .cloned()
-                {
-                    self.run(Action::Remove(m.id), cx);
-                }
-            }
-            "room-revoke" => {
-                if let Some(i) = self
-                    .detail
-                    .as_ref()
-                    .and_then(|d| d.invites.first())
-                    .cloned()
-                {
-                    self.run(Action::Revoke(i.hash), cx);
-                }
-            }
-            "room-close" => self.run(Action::Close, cx),
             _ => {}
         }
     }
@@ -615,7 +439,7 @@ impl RoomAccess {
         let Ok(path) = std::env::var("CUBIE_ROOM_TEST_STATE") else {
             return;
         };
-        let value = json!({"room":self.id,"kind":self.kind,"closed":self.closed,"link":self.issued.as_ref().map(|i| &i.url),"emailed":self.issued.as_ref().map(|i| i.emailed),"error":self.error,"notice":self.notice,
+        let value = json!({"room":self.id,"kind":self.kind,"link":self.issued.as_ref().map(|i| &i.url),"emailed":self.issued.as_ref().map(|i| i.emailed),"error":self.error,"notice":self.notice,
             "members":self.detail.as_ref().map(|d|d.members.iter().map(|m|json!({"id":m.id,"revoked":m.revoked})).collect::<Vec<_>>()),
             "invites":self.detail.as_ref().map(|d|d.invites.len())});
         let _ = std::fs::write(path, serde_json::to_vec(&value).unwrap());
@@ -715,6 +539,9 @@ async fn execute(
         return Ok(Reply {
             detail: Some(Detail {
                 room,
+                participants: None,
+                in_call: vec![],
+                away: vec![],
                 people: None,
                 members: vec![],
                 invites: vec![],
@@ -755,33 +582,8 @@ async fn execute(
                 Ok(value)
             })
         }
-        Action::Revoke(hash) => {
-            request(&format!("{path}/invites/{hash}"), Some(json!({})), "DELETE").await
-        }
-        Action::Remove(id) => {
-            request(&format!("{path}/members/{id}"), Some(json!({})), "DELETE").await
-        }
-        Action::Close => request(&path, Some(json!({})), "DELETE").await,
     };
-    let error = match mutation {
-        Err(e) if auth::unauthorized(&e) => return Err(e),
-        other => other.err().map(|e| e.to_string()),
-    };
-    // Removal can persist revocation even when LiveKit disconnect fails. Refresh
-    // that state, keep the error and offer retry instead of claiming success.
-    if matches!(action, Action::Close) {
-        return Ok(Reply {
-            detail: None,
-            issued: None,
-            mutation_error: error,
-        });
-    }
-    if let Some(error) = error
-        .as_ref()
-        .filter(|_| !matches!(action, Action::Remove(_)))
-    {
-        anyhow::bail!("{error}");
-    }
+    mutation?;
     let detail = request(&format!("/rooms/{room_id}"), None, "GET")
         .await
         .and_then(|v| serde_json::from_value::<Detail>(v).map_err(Into::into));
@@ -789,7 +591,7 @@ async fn execute(
         Ok(detail) => Ok(Reply {
             detail: Some(detail),
             issued,
-            mutation_error: error,
+            mutation_error: None,
         }),
         Err(e) if auth::unauthorized(&e) => Err(e),
         // Don't lose a freshly issued single-use link if the follow-up read fails.
@@ -834,15 +636,11 @@ fn heading(text: impl Into<gpui::SharedString>) -> Div {
 impl Render for RoomAccess {
     fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let owner = self.owner(cx);
-        let ready = !self.busy && !self.invalid_session && !self.closed;
+        let ready = !self.busy && !self.invalid_session;
         let mut body = div().flex().flex_col().gap(px(14.0));
         if self.invalid_session {
             body = body.child(note(
-                "Sign in to the intended account, then reopen Room access.",
-            ));
-        } else if self.closed {
-            body = body.child(heading("Room closed")).child(note(
-                "The link no longer admits anyone. Your local call history is kept.",
+                "Sign in to the intended account, then reopen this window.",
             ));
         } else if self.id.is_none() {
             body = body
@@ -903,134 +701,15 @@ impl Render for RoomAccess {
                 .on_click(cx.listener(|v, _, _, cx| v.run(Action::Create, cx))),
             );
         } else if let Some(d) = self.detail.clone() {
-            // Its name first; renaming is in Room settings, with the icon.
             body = body.child(heading(d.room.name.clone())).child(note(format!(
                 "{}. {}",
                 d.room.kind.label(),
                 d.room.kind.description()
             )));
-            let url = crate::call::link(self.args.web_origin(), &d.room.id);
-            body = body.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(rgb(TEXT_FAINT))
-                            .child(url.clone()),
-                    )
-                    .child(
-                        button(
-                            "room-link",
-                            if self.copied.as_ref() == Some(&url) {
-                                "Copied"
-                            } else {
-                                "Copy room address"
-                            },
-                            Some(Icon::Link),
-                            Kind::Secondary,
-                            true,
-                        )
-                        .on_click(cx.listener(move |v, _, _, cx| v.copy(url.clone(), cx))),
-                    ),
-            );
-            if let Some(expires) = d.room.expires {
-                let at = expires.max(0) as u64;
-                body = body.child(note(format!(
-                    "Available until {} at {} if unused. Active calls stay open.",
-                    crate::store::day(at),
-                    crate::store::clock(at)
-                )));
-                if owner {
-                    body = body.child(
-                        button(
-                            "keep-room",
-                            "Keep as room",
-                            Some(Icon::Plus),
-                            Kind::Secondary,
-                            true,
-                        )
-                        .when(!ready, |v| v.opacity(0.45))
-                        .on_click(cx.listener(|v, _, _, cx| v.run(Action::Keep, cx))),
-                    );
-                }
-            }
-            if d.room.kind == RoomKind::Private {
-                body = body.child(note(
-                    "The room address is for people who already have access.",
-                ));
-            }
-            // In a call here: whoever can join and isn't in it can be poked.
-            let pokeable = self.pokeable(cx);
-            if !pokeable.is_empty() {
-                body = body.child(heading("Not in the call")).child(note(
-                    "A poke reaches someone who is in another call: their Cubie chimes and offers to bring them here.",
-                ));
-            }
-            for (index, (person, away, poked)) in pokeable.into_iter().enumerate() {
-                use crate::call::Poked;
-                let call = self.call.as_ref().map(|(call, _)| call.clone());
-                let (id, name) = (person.id.clone(), person.name.clone());
-                body = body.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(div().truncate().child(person.name.clone()))
-                                .child(note(match poked {
-                                    Some(Poked::Reached) => {
-                                        "Poked. They can join from the card by their call."
-                                    }
-                                    Some(Poked::NotInACall) => {
-                                        "Not in a call now, so a poke can't reach them yet. Send them the room address."
-                                    }
-                                    _ if away => "Stepped away into another call",
-                                    _ => "Can join this room",
-                                })),
-                        )
-                        .child(
-                            button(
-                                ("poke", index),
-                                match poked {
-                                    None => "Poke",
-                                    Some(Poked::Sending) => "Poking…",
-                                    Some(Poked::Reached) => "Poked",
-                                    Some(Poked::NotInACall) => "Not reached",
-                                },
-                                Some(if poked == Some(Poked::Reached) {
-                                    Icon::Check
-                                } else {
-                                    Icon::BellRing
-                                }),
-                                if poked.is_none() {
-                                    Kind::Primary
-                                } else {
-                                    Kind::Secondary
-                                },
-                                true,
-                            )
-                            .on_click(move |_, _, cx| {
-                                if let Some(call) = &call {
-                                    call.update(cx, |c, cx| c.poke_someone(&id, &name, cx));
-                                }
-                            }),
-                        ),
-                );
-            }
             if owner && d.room.kind == RoomKind::Private {
                 // By email first: Cubie sends the link. A link to send
                 // yourself is the other way, asked for on purpose.
                 body = body
-                    .child(heading("Invite someone"))
                     .child(
                         div().flex().gap(px(8.0)).child(field(&self.email)).child(
                             button(
@@ -1075,134 +754,63 @@ impl Render for RoomAccess {
                 if let Some(issued) = self.issued.clone().filter(|i| i.email.is_none()) {
                     body = body.child(self.issued_card(&issued, cx));
                 }
-            } else if !owner && d.room.kind == RoomKind::Private {
-                body = body.child(note(
-                    "Ask the room owner to invite someone or change access.",
-                ));
-            }
-            if owner {
-                if !d.members.is_empty() {
-                    body = body.child(heading("People"));
-                }
-                for (index, m) in d
-                    .members
-                    .iter()
-                    .filter(|m| m.id != d.room.owner)
-                    .enumerate()
-                {
-                    let id = m.id.clone();
-                    let confirmation = self.confirm == Some(Confirm::Remove(id.clone()));
-                    body = body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().truncate().child(m.name.clone()))
-                                    .child(note(format!(
-                                        "{}{}",
-                                        if m.kind == "guest" { "Guest" } else { "Member" },
-                                        if m.revoked { " · access removed" } else { "" }
-                                    ))),
+            } else {
+                let url = crate::call::link(self.args.web_origin(), &d.room.id);
+                body = body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(12.0))
+                                .text_color(rgb(TEXT_FAINT))
+                                .child(url.clone()),
+                        )
+                        .child(
+                            button(
+                                "room-link",
+                                if self.copied.as_ref() == Some(&url) {
+                                    "Copied"
+                                } else {
+                                    "Copy link"
+                                },
+                                Some(Icon::Link),
+                                Kind::Primary,
+                                true,
                             )
-                            .child(
-                                button(
-                                    ("remove-member", index),
-                                    if m.revoked {
-                                        "Disconnect again"
-                                    } else if confirmation {
-                                        "Confirm removal"
-                                    } else {
-                                        "Remove"
-                                    },
-                                    None,
-                                    if confirmation {
-                                        Kind::Danger
-                                    } else {
-                                        Kind::Secondary
-                                    },
-                                    true,
-                                )
-                                .when(!ready, |v| v.opacity(0.45))
-                                .on_click(cx.listener(
-                                    move |v, _, _, cx| {
-                                        if !v.busy {
-                                            if confirmation
-                                                || v.detail.as_ref().is_some_and(|d| {
-                                                    d.members
-                                                        .iter()
-                                                        .any(|m| m.id == id && m.revoked)
-                                                })
-                                            {
-                                                v.run(Action::Remove(id.clone()), cx);
-                                            } else {
-                                                v.confirm = Some(Confirm::Remove(id.clone()));
-                                                cx.notify();
-                                            }
-                                        }
-                                    },
-                                )),
-                            ),
-                    );
-                }
-                if !d.invites.is_empty() {
-                    body = body.child(heading("Not accepted yet"));
-                }
-                for (index, i) in d.invites.iter().enumerate() {
-                    let hash = i.hash.clone();
-                    body = body.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(div().truncate().child(
-                                        i.email.clone().unwrap_or_else(|| "One-time link".into()),
-                                    ))
-                                    .child(note(format!(
-                                        "{} · expires {}",
-                                        if i.email.is_some() {
-                                            "Invited by email"
-                                        } else {
-                                            "For whoever opens it first"
-                                        },
-                                        crate::store::day(i.expires.max(0) as u64)
-                                    ))),
+                            .on_click(cx.listener(move |v, _, _, cx| v.copy(url.clone(), cx))),
+                        ),
+                );
+                if let Some(expires) = d.room.expires {
+                    let at = expires.max(0) as u64;
+                    body = body.child(note(format!(
+                        "Available until {} at {} if unused. Active calls stay open.",
+                        crate::store::day(at),
+                        crate::store::clock(at)
+                    )));
+                    if owner {
+                        body = body.child(
+                            button(
+                                "keep-room",
+                                "Keep as room",
+                                Some(Icon::Plus),
+                                Kind::Secondary,
+                                true,
                             )
-                            .children(self.links.get(&i.hash).cloned().map(|link| {
-                                let copied = self.copied.as_ref() == Some(&link);
-                                button(
-                                    ("copy-invite", index),
-                                    if copied { "Copied" } else { "Copy link" },
-                                    Some(if copied { Icon::Check } else { Icon::Copy }),
-                                    Kind::Secondary,
-                                    true,
-                                )
-                                .on_click(cx.listener(move |v, _, _, cx| v.copy(link.clone(), cx)))
-                            }))
-                            .child(
-                                button(
-                                    ("revoke-invite", index),
-                                    "Revoke",
-                                    None,
-                                    Kind::Secondary,
-                                    true,
-                                )
-                                .when(!ready, |v| v.opacity(0.45))
-                                .on_click(cx.listener(
-                                    move |v, _, _, cx| v.run(Action::Revoke(hash.clone()), cx),
-                                )),
-                            ),
-                    );
+                            .when(!ready, |v| v.opacity(0.45))
+                            .on_click(cx.listener(|v, _, _, cx| v.run(Action::Keep, cx))),
+                        );
+                    }
                 }
-                let confirming = self.confirm == Some(Confirm::Close);
-                body=body.child(div().mt(px(12.0)).pt(px(14.0)).border_t_1().border_color(rgb(LINE)).child(button("close-room",if confirming {"Confirm: close for everyone"}else{"Close room"},Some(Icon::Trash),if confirming {Kind::Danger}else{Kind::Secondary},false).when(!ready,|v|v.opacity(0.45)).on_click(cx.listener(move|v,_,_,cx| {if !v.busy {if confirming {v.run(Action::Close,cx);}else{v.confirm=Some(Confirm::Close);cx.notify();}}}))).child(note("Closes the room and disconnects everyone. Local history stays on this computer.")));
+                if !owner && d.room.kind == RoomKind::Private {
+                    body = body.child(note(
+                        "This link works for people who already have access. Ask the room owner to invite someone new.",
+                    ));
+                }
             }
         } else {
             body = body.child(note(if self.busy {
@@ -1211,7 +819,6 @@ impl Render for RoomAccess {
                 "Room details could not be loaded."
             }));
         }
-        let can_refresh = self.id.is_some() && !self.invalid_session && !self.closed;
         div()
             .size_full()
             .bg(rgb(BG))
@@ -1258,24 +865,7 @@ impl Render for RoomAccess {
                     .border_color(rgb(LINE))
                     .p(px(16.0))
                     .flex()
-                    .gap(px(8.0))
-                    .when(can_refresh, |v| {
-                        v.child(
-                            button("refresh", "Refresh", None, Kind::Secondary, false)
-                                .when(!ready, |v| v.opacity(0.45))
-                                .on_click(cx.listener(|v, _, _, cx| v.run(Action::Load, cx))),
-                        )
-                    })
-                    .when(self.confirm.is_some(), |v| {
-                        v.child(
-                            button("cancel-confirm", "Cancel", None, Kind::Secondary, false)
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.confirm = None;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(div().flex_1())
+                    .justify_end()
                     .child(
                         button("done", "Done", None, Kind::Secondary, false)
                             .on_click(|_, w, _| w.remove_window()),
@@ -1354,12 +944,6 @@ mod tests {
         for (action, method, path) in [
             (Action::Load, "GET", "/api/rooms/r"),
             (Action::Keep, "POST", "/api/rooms/r/keep"),
-            (Action::Close, "DELETE", "/api/rooms/r"),
-            (
-                Action::Remove("guest".into()),
-                "DELETE",
-                "/api/rooms/r/members/guest",
-            ),
         ] {
             let (args, task) = server(vec![(method, path, 401, json!({"error":"expired"}))]);
             let result = crate::test_support::block_on(execute(
@@ -1438,35 +1022,6 @@ mod tests {
             Some("https://example.test/#roomInvite=test")
         );
         assert!(reply.mutation_error.unwrap().contains("Invitation created"));
-        task.join().unwrap();
-    }
-    #[test]
-    fn disconnect_failure_keeps_revoked_membership_visible_for_retry() {
-        let (args, task) = server(vec![
-            (
-                "DELETE",
-                "/api/rooms/room/members/guest",
-                503,
-                json!({"error":"Access revoked, but disconnection failed. Retry removal."}),
-            ),
-            (
-                "GET",
-                "/api/rooms/room",
-                200,
-                json!({"room":room(),"members":[{"id":"guest","name":"Guest","kind":"guest","revoked":true}],"invites":[]}),
-            ),
-        ]);
-        let reply = crate::test_support::block_on(execute(
-            &args,
-            Some("room"),
-            RoomKind::Private,
-            "",
-            "",
-            &Action::Remove("guest".into()),
-        ))
-        .unwrap();
-        assert!(reply.detail.unwrap().members[0].revoked);
-        assert!(reply.mutation_error.unwrap().contains("Retry removal"));
         task.join().unwrap();
     }
 }
