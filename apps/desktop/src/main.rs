@@ -403,6 +403,33 @@ impl Shell {
         );
     }
 
+    /// Poke `principal` into `room_id`'s call. Already in that call, pokes
+    /// immediately; not in any call yet, joins the room and pokes once connected.
+    pub fn join_and_poke(
+        &mut self,
+        room_id: &str,
+        title: &str,
+        one_time: bool,
+        principal: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(call) = self.call() {
+            if call.read(cx).room.id == room_id {
+                call.update(cx, |c, cx| c.poke_or_queue(principal, name, cx));
+            }
+            return;
+        }
+        if self.store.rooms.iter().any(|r| r.id == room_id) {
+            self.join_saved(room_id, cx);
+        } else {
+            self.join_again(room_id, title, one_time, cx);
+        }
+        if let Some(call) = self.call() {
+            call.update(cx, |c, cx| c.poke_or_queue(principal, name, cx));
+        }
+    }
+
     /// The call link for a room.
     pub fn link_for(&self, id: &str) -> String {
         call::link(self.args.web_origin(), id)

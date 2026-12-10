@@ -325,23 +325,80 @@ pub async fn detail(
         result["members"] = json!(members);
         result["invites"] = json!(invites);
     }
+    // Active room participants (owner + non-revoked members) for everyone who
+    // may see the room's roster: members of non-public rooms, and the owner of
+    // any room (`pokes`). Non-owners of a public room don't see who joined before.
+    // Public rooms list accounts only (one-off guests can't be poked and can grow
+    // without bound), and the roster is capped for footprint.
+    const ROSTER_LIMIT: i64 = 200;
+    let sees_roster = has_access && p.kind == "user" && pokes(&r, &p.id);
+    if sees_roster {
+        #[derive(Serialize, FromRow)]
+        struct Participant {
+            id: String,
+            name: String,
+            kind: String,
+            owner: bool,
+        }
+        let kind_filter = if r.kind == "public" {
+            "p.kind='user' AND "
+        } else {
+            ""
+        };
+        let participants: Vec<Participant> = sqlx::query_as(&format!(
+            "SELECT p.id,{} AS name,p.kind,CASE WHEN p.id=?1 THEN 1 ELSE 0 END AS owner FROM principals p WHERE {kind_filter}(p.id=?1 OR EXISTS(SELECT 1 FROM memberships m WHERE m.room=?2 AND m.principal=p.id AND m.revoked=0)) ORDER BY CASE WHEN p.id=?1 THEN 0 ELSE 1 END,name COLLATE NOCASE,p.id LIMIT ?3",
+            auth::SHOWN_NAME
+        ))
+        .bind(&r.owner)
+        .bind(&id)
+        .bind(ROSTER_LIMIT)
+        .fetch_all(&mut *db)
+        .await?;
+        result["participants"] = json!(participants);
+    }
     // Who else could be in the call, for an account to poke. Only for
     // someone who is in it, and in a public room only for its owner
     // (`pokes`): the others get an empty list, which says "nobody to poke"
-    // and not "ask again".
+    // and not "ask again". If the call service can't be reached, omit
+    // `in_call`/`away` rather than falsely claiming the call is empty.
     if has_access && p.kind == "user" {
         drop(db);
-        let here = connections(&s, &r.id).await.unwrap_or_default();
-        if here
-            .iter()
-            .any(|(identity, _)| media_principal(identity) == p.id)
-        {
-            let mut db = s.db.acquire().await?;
-            result["people"] = if pokes(&r, &p.id) {
-                json!(people(&mut db, &r, &p.id).await?)
-            } else {
-                json!([])
-            };
+        match connections(&s, &r.id).await {
+            Ok(here) => {
+                if sees_roster {
+                    let mut present: Vec<String> = here
+                        .iter()
+                        .filter(|(_, away)| !*away)
+                        .map(|(identity, _)| media_principal(identity).to_owned())
+                        .collect();
+                    present.sort();
+                    present.dedup();
+                    let mut away_ids: Vec<String> = here
+                        .iter()
+                        .filter(|(_, away)| *away)
+                        .map(|(identity, _)| media_principal(identity).to_owned())
+                        .filter(|id| present.binary_search(id).is_err())
+                        .collect();
+                    away_ids.sort();
+                    away_ids.dedup();
+                    result["in_call"] = json!(present);
+                    result["away"] = json!(away_ids);
+                }
+                if here
+                    .iter()
+                    .any(|(identity, _)| media_principal(identity) == p.id)
+                {
+                    let mut db = s.db.acquire().await?;
+                    result["people"] = if pokes(&r, &p.id) {
+                        json!(people(&mut db, &r, &p.id).await?)
+                    } else {
+                        json!([])
+                    };
+                }
+            }
+            Err(e) => {
+                tracing::warn!(room = %r.id, "room detail presence: {}", e.message);
+            }
         }
     }
     Ok(Json(result))

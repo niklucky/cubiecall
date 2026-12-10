@@ -418,6 +418,8 @@ pub struct Call {
     pub poke: Option<Poke>,
     /// The people you poked (by account), and what became of it.
     pub poked: HashMap<String, Poked>,
+    /// People to poke as soon as this call connects (poked from a room before joining).
+    poke_on_connect: Vec<(String, String)>,
     /// You stepped away into another call: this one waits, with no window,
     /// nothing of it heard or seen, and everyone in it told you're away.
     pub away: bool,
@@ -608,6 +610,7 @@ impl Call {
             prompt: None,
             poke: None,
             poked: HashMap::new(),
+            poke_on_connect: Vec::new(),
             away: false,
             shared_before_away: HashSet::new(),
             back_unmuted: false,
@@ -1451,6 +1454,16 @@ impl Call {
     /// `name`), who isn't here: wherever they are in a call, their app says
     /// you want them in this one. What became of it shows here.
     pub fn poke_someone(&mut self, principal: &str, name: &str, cx: &mut Context<Self>) {
+        self.send_poke(principal, name, false, cx);
+    }
+
+    fn send_poke(
+        &mut self,
+        principal: &str,
+        name: &str,
+        retry_once_after_connect: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.status != Status::Connected || self.away || self.poked.contains_key(principal) {
             return;
         }
@@ -1460,7 +1473,7 @@ impl Call {
         let path = format!("/rooms/{}/poke", self.room.id);
         let (principal, first) = (principal.to_owned(), first_name(name).to_owned());
         cx.spawn(async move |this, cx| {
-            let result = crate::auth::request(
+            let mut result = crate::auth::request(
                 &args.server,
                 args.session.as_deref(),
                 &path,
@@ -1468,6 +1481,29 @@ impl Call {
                 "POST",
             )
             .await;
+            // A poke queued before connect can arrive before LiveKit lists our
+            // new participant; retry once after a short beat if still connected.
+            if retry_once_after_connect
+                && let Err(e) = &result
+                && e.to_string().contains("Join the call to poke")
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let still_in = this
+                    .read_with(cx, |call, _| call.status == Status::Connected && !call.away)
+                    .unwrap_or(false);
+                if still_in {
+                    result = crate::auth::request(
+                        &args.server,
+                        args.session.as_deref(),
+                        &path,
+                        Some(serde_json::json!({"principal":principal})),
+                        "POST",
+                    )
+                    .await;
+                }
+            }
             let kept = this.update(cx, |call, cx| {
                 let (state, text, error) = match &result {
                     Ok(v) if v["reached"] == true => {
@@ -1508,6 +1544,48 @@ impl Call {
             });
         })
         .detach();
+    }
+
+    /// Poke `principal` right away if connected, or as soon as this call connects.
+    pub fn poke_or_queue(&mut self, principal: &str, name: &str, cx: &mut Context<Self>) {
+        if self.away {
+            return;
+        }
+        match self.status {
+            Status::Connected => self.poke_someone(principal, name, cx),
+            Status::Joining => {
+                if !self.poked.contains_key(principal)
+                    && !self.poke_on_connect.iter().any(|(id, _)| id == principal)
+                {
+                    self.poke_on_connect
+                        .push((principal.to_owned(), name.to_owned()));
+                    cx.notify();
+                }
+            }
+            Status::Ended => {}
+        }
+    }
+
+    /// Status of a poke for `principal`, including one waiting for connect.
+    pub fn poke_state(&self, principal: &str) -> Option<Poked> {
+        if self.poke_on_connect.iter().any(|(id, _)| id == principal) {
+            Some(Poked::Sending)
+        } else {
+            self.poked.get(principal).copied()
+        }
+    }
+
+    /// Sorted snapshot of all active/queued pokes, for Home change tracking.
+    pub fn active_pokes(&self) -> Vec<(String, Poked)> {
+        let mut out: Vec<(String, Poked)> =
+            self.poked.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        for (id, _) in &self.poke_on_connect {
+            if !self.poked.contains_key(id) {
+                out.push((id.clone(), Poked::Sending));
+            }
+        }
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Someone wants you in another call: say so, with a chime, until you
@@ -1601,6 +1679,7 @@ impl Call {
         self.hold_key.spoil();
         self.nudged = None;
         self.poke = None;
+        self.poke_on_connect.clear();
         self.engine.set_mic_enabled(false);
         if self.camera != Camera::Off {
             self.engine.stop_camera();
@@ -1746,6 +1825,7 @@ impl Call {
         }
         self.joining = None;
         self.rejoin = None;
+        self.poke_on_connect.clear();
         self.engine.disconnect();
         self.status = Status::Ended;
         #[cfg(target_os = "macos")]
@@ -1954,6 +2034,9 @@ impl Call {
                     // Shown as starting while you joined again.
                     self.camera = Camera::Off;
                     self.toggle_camera(cx);
+                }
+                for (principal, name) in std::mem::take(&mut self.poke_on_connect) {
+                    self.send_poke(&principal, &name, true, cx);
                 }
             }
             // Away, there's nobody at this call to tell, and joining again

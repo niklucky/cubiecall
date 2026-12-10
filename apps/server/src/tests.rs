@@ -3671,3 +3671,180 @@ async fn email_invitations_are_sent_and_rooms_count_their_people() {
         json!({"state":"used"})
     );
 }
+
+#[tokio::test]
+async fn room_detail_lists_participants_and_call_presence_for_allowed_accounts() {
+    let t = Test::new().await;
+    let anna = t.admin().await;
+    let anna_id = t.req("GET", "/api/auth/me", &anna, json!({})).await.1["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (max, max_id) = t.user(&anna, "max@example.com").await;
+    let (lena, lena_id) = t.user(&anna, "lena@example.com").await;
+    let (guest, _guest_id) = t.guest("Visitor").await;
+
+    // Private room with Max active, Lena revoked, and one pending email invite.
+    let room = t.room(&anna, "private").await;
+    for user in [&max, &lena] {
+        let token = t
+            .req(
+                "POST",
+                &format!("/api/rooms/{room}/invites"),
+                &anna,
+                json!({"kind":"guest"}),
+            )
+            .await
+            .1["url"]
+            .as_str()
+            .unwrap()
+            .split('=')
+            .nth(1)
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            t.req("POST", "/api/invites/redeem", user, json!({"token":token}))
+                .await
+                .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        t.req(
+            "DELETE",
+            &format!("/api/rooms/{room}/members/{lena_id}"),
+            &anna,
+            json!({}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        t.req(
+            "POST",
+            &format!("/api/rooms/{room}/invites"),
+            &anna,
+            json!({"kind":"member","email":"bob@example.com"}),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+
+    // Anna is actively in the call (plus away on another device); Max is only away.
+    t.in_call(
+        &room,
+        &[
+            &format!("{anna_id}:a1"),
+            &format!("{anna_id}:a2~"),
+            &format!("{max_id}:m1~"),
+        ],
+    );
+
+    let expected_participants = json!([
+        {"id": anna_id, "name": "admin", "kind": "user", "owner": true},
+        {"id": max_id, "name": "max", "kind": "user", "owner": false},
+    ]);
+
+    // Owner sees participants (active only, owner first), invites, and live call presence.
+    let (status, detail, _) = t
+        .req("GET", &format!("/api/rooms/{room}"), &anna, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["participants"], expected_participants);
+    assert_eq!(detail["in_call"], json!([anna_id]));
+    assert_eq!(detail["away"], json!([max_id]));
+    assert_eq!(detail["invites"].as_array().unwrap().len(), 1);
+    assert_eq!(detail["invites"][0]["email"], "bob@example.com");
+
+    // Non-owner member sees participants and live presence even when not in the call,
+    // without owner-only management fields (members/invites).
+    t.in_call(&room, &[]);
+    let (status, detail, _) = t
+        .req("GET", &format!("/api/rooms/{room}"), &max, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(detail["participants"], expected_participants);
+    assert_eq!(detail["in_call"], json!([]));
+    assert_eq!(detail["away"], json!([]));
+    assert!(detail.get("members").is_none());
+    assert!(detail.get("invites").is_none());
+
+    // Revoked member gets no room details or roster.
+    let (status, revoked_detail, _) = t
+        .req("GET", &format!("/api/rooms/{room}"), &lena, json!({}))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{revoked_detail}");
+
+    // Public room: owner sees accounts only (case-insensitively sorted) and call presence;
+    // non-owner sees neither.
+    let (zara, _zara_id) = t.user(&anna, "zara@example.com").await;
+    assert_eq!(
+        t.req("PATCH", "/api/auth/me", &zara, json!({"name":"Zara"}))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let public = t.room(&anna, "public").await;
+    assert_eq!(t.join(&zara, &public).await.0, StatusCode::OK);
+    assert_eq!(t.join(&max, &public).await.0, StatusCode::OK);
+    assert_eq!(t.join(&guest, &public).await.0, StatusCode::OK);
+    t.in_call(&public, &[&format!("{max_id}:m1")]);
+
+    let (_, owner_pub, _) = t
+        .req("GET", &format!("/api/rooms/{public}"), &anna, json!({}))
+        .await;
+    let names: Vec<&str> = owner_pub["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, vec!["admin", "max", "Zara"]);
+    assert_eq!(owner_pub["in_call"], json!([max_id]));
+    assert_eq!(owner_pub["away"], json!([]));
+
+    let (_, member_pub, _) = t
+        .req("GET", &format!("/api/rooms/{public}"), &max, json!({}))
+        .await;
+    assert!(member_pub.get("participants").is_none(), "{member_pub}");
+    assert!(member_pub.get("in_call").is_none(), "{member_pub}");
+    assert!(member_pub.get("away").is_none(), "{member_pub}");
+
+    // Guests never receive the room roster.
+    let (_, guest_pub, _) = t
+        .req("GET", &format!("/api/rooms/{public}"), &guest, json!({}))
+        .await;
+    assert!(guest_pub.get("participants").is_none(), "{guest_pub}");
+
+    // Direct room: owner sees the guest in participants; the guest gets no roster.
+    let direct = t.room(&anna, "direct").await;
+    assert_eq!(t.join(&guest, &direct).await.0, StatusCode::OK);
+    let (_, owner_direct, _) = t
+        .req("GET", &format!("/api/rooms/{direct}"), &anna, json!({}))
+        .await;
+    let direct_names: Vec<&str> = owner_direct["participants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(direct_names, vec!["admin", "Visitor"]);
+    let (_, guest_direct, _) = t
+        .req("GET", &format!("/api/rooms/{direct}"), &guest, json!({}))
+        .await;
+    assert!(guest_direct.get("participants").is_none(), "{guest_direct}");
+
+    // LiveKit failure omits `in_call` and `away` rather than claiming an empty call.
+    sqlx::query("INSERT INTO rooms(id,name,kind,owner) VALUES ('broken','Broken','private',?)")
+        .bind(&anna_id)
+        .execute(&t.state.db)
+        .await
+        .unwrap();
+    let (status, broken_detail, _) = t.req("GET", "/api/rooms/broken", &anna, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(broken_detail["participants"].is_array());
+    assert!(broken_detail.get("in_call").is_none(), "{broken_detail}");
+    assert!(broken_detail.get("away").is_none(), "{broken_detail}");
+}

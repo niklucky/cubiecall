@@ -18,7 +18,9 @@ use image::{DynamicImage, ImageDecoder as _, ImageReader};
 use serde_json::json;
 
 use crate::{
-    Args, Shell, auth,
+    Args, Shell,
+    assets::Icon,
+    auth,
     store::SavedRoom,
     text_input::{InputEvent, TextInput},
     theme::{ACCENT, DANGER, FIELD, LINE, TEXT_DIM, TEXT_FAINT, white},
@@ -211,6 +213,8 @@ pub struct RoomSettings {
     slider_drag: bool,
     slider: Rc<Cell<Bounds<Pixels>>>,
     busy: bool,
+    closing: bool,
+    confirm_close: bool,
     loading: bool,
     error: String,
     _input: Subscription,
@@ -227,7 +231,10 @@ impl RoomSettings {
         let subscription = cx.subscribe_in(&input, window, |this, _, event, _, cx| match event {
             InputEvent::Cancel if !this.busy => cx.emit(Closed),
             InputEvent::Submit => this.save(cx),
-            _ => cx.notify(),
+            _ => {
+                this.confirm_close = false;
+                cx.notify();
+            }
         });
         Self {
             icon: room.icon.clone(),
@@ -245,6 +252,8 @@ impl RoomSettings {
             slider_drag: false,
             slider: Rc::new(Cell::new(Bounds::default())),
             busy: false,
+            closing: false,
+            confirm_close: false,
             loading: false,
             error: String::new(),
             _input: subscription,
@@ -280,10 +289,61 @@ impl RoomSettings {
                 .update(cx, |i, cx| i.set_text(name.replace('_', " "), cx));
         } else if action == "room-settings-save" {
             self.save(cx);
+        } else if action == "room-settings-close" {
+            self.close_room(cx);
         } else if action == "room-settings-cancel" {
             cx.emit(Closed);
         }
         cx.notify();
+    }
+
+    fn close_room(&mut self, cx: &mut Context<Self>) {
+        if !self.owner || self.busy || self.loading || !self.current_session(cx) {
+            return;
+        }
+        let args = self.args.clone();
+        let id = self.room.id.clone();
+        self.busy = true;
+        self.closing = true;
+        self.confirm_close = false;
+        self.error.clear();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = close_remote_room(&args, &id).await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                this.closing = false;
+                if !this.current_session(cx) {
+                    cx.emit(Closed);
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        Shell::global(cx).update(cx, |s, cx| {
+                            s.store.close_room(&id);
+                            s.store.save();
+                            cx.notify();
+                        });
+                        let room_id = id.clone();
+                        crate::home::with_home(cx, move |home, _, cx| {
+                            home.forget_room(&room_id, cx);
+                        });
+                        cx.emit(Closed);
+                    }
+                    Err(e) => {
+                        let recovered = Shell::global(cx)
+                            .update(cx, |s, cx| s.recover_auth(&e, args.session.as_deref(), cx));
+                        if recovered {
+                            cx.emit(Closed);
+                        } else {
+                            this.error = e.to_string();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn replace_source(&mut self, source: Option<Source>, cx: &mut Context<Self>) {
@@ -299,6 +359,7 @@ impl RoomSettings {
         if self.busy || self.loading {
             return;
         }
+        self.confirm_close = false;
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -653,13 +714,60 @@ impl Render for RoomSettings {
                         .child(action_button("choose-icon", if self.loading { "Opening…" } else if self.source.is_some() || self.icon.is_some() { "Change image" } else { "Choose image" },Kind::Secondary,enabled)
                             .on_click(cx.listener(|this,_,_,cx| this.choose(cx))))
                         .when(self.source.is_some() || self.icon.is_some(), |el| el.child(action_button("remove-icon","Remove",Kind::Secondary,enabled)
-                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy && !this.loading { this.replace_source(None,cx); release_icons(this.icon_image.take().into_iter().collect(),cx); this.icon=None; this.icon_changed=true; this.error.clear(); cx.notify(); } })))))
+                            .on_click(cx.listener(|this,_,_,cx| { if !this.busy && !this.loading { this.confirm_close=false; this.replace_source(None,cx); release_icons(this.icon_image.take().into_iter().collect(),cx); this.icon=None; this.icon_changed=true; this.error.clear(); cx.notify(); } })))))
                     .when(self.source.is_none(), |el| el.child(hint("PNG, JPG or WebP · up to 10 MB")))))
             .when(!self.owner, |el| el.child(hint("This name is only for you on this computer.\nOnly the owner can change the room’s icon.")))
+            .when(self.owner, |el| {
+                let confirming = self.confirm_close;
+                el.child(
+                    div()
+                        .mt(px(4.0))
+                        .pt(px(12.0))
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(6.0))
+                        .child(
+                            button(
+                                "close-room",
+                                if self.closing {
+                                    "Closing…"
+                                } else if confirming {
+                                    "Confirm: close for everyone"
+                                } else {
+                                    "Close room"
+                                },
+                                Some(Icon::Trash),
+                                if confirming {
+                                    Kind::Danger
+                                } else {
+                                    Kind::Secondary
+                                },
+                                true,
+                            )
+                            .when(!enabled, |b| b.opacity(0.45))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.busy && !this.loading {
+                                    if confirming {
+                                        this.close_room(cx);
+                                    } else {
+                                        this.confirm_close = true;
+                                        cx.notify();
+                                    }
+                                }
+                            })),
+                        )
+                        .child(hint(
+                            "Closes the room and disconnects everyone. Local history stays on this computer.",
+                        )),
+                )
+            })
             .when(!self.error.is_empty(), |el| el.child(div().text_size(px(12.0)).text_color(rgb(DANGER)).child(self.error.clone())))
             .child(div().mt_auto().pt(px(16.0)).border_t_1().border_color(rgb(LINE)).flex().justify_end().gap(px(8.0))
                 .child(action_button("cancel-room-settings","Cancel",Kind::Secondary,!self.busy).on_click(cx.listener(|this,_,_,cx| { if !this.busy { cx.emit(Closed); } })))
-                .child(action_button("save-room-settings",if self.busy { "Saving…" } else { "Save changes" },Kind::Primary,can_save).on_click(cx.listener(|this,_,_,cx| this.save(cx)))))
+                .child(action_button("save-room-settings",if self.busy && !self.closing { "Saving…" } else { "Save changes" },Kind::Primary,can_save).on_click(cx.listener(|this,_,_,cx| this.save(cx)))))
             .child(tracker)
     }
 }
@@ -674,6 +782,18 @@ fn action_button(id: &'static str, text: &str, kind: Kind, enabled: bool) -> gpu
 struct SettingsReply {
     room: SavedRoom,
     warning: Option<String>,
+}
+
+async fn close_remote_room(args: &Args, id: &str) -> anyhow::Result<()> {
+    auth::request(
+        &args.server,
+        args.session.as_deref(),
+        &format!("/rooms/{id}"),
+        Some(json!({})),
+        "DELETE",
+    )
+    .await?;
+    Ok(())
 }
 
 async fn update_settings(
@@ -1127,5 +1247,56 @@ mod tests {
         });
         let crop = crop_image(&source, 1.0, 0.0, 0.0);
         assert!(crop.pixels().all(|p| p.0 == [0, 0, 255, 128]));
+    }
+    #[test]
+    fn close_room_preserves_401_for_session_recovery() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            thread,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let task = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0];
+            while !request.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).unwrap();
+                request.push(byte[0]);
+            }
+            let headers = String::from_utf8(request).unwrap();
+            assert!(headers.starts_with("DELETE /api/rooms/r HTTP/1.1\r\n"));
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length: ")
+                        .map(|s| s.parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            let mut body_bytes = vec![0; length];
+            stream.read_exact(&mut body_bytes).unwrap();
+            let body = r#"{"error":"expired"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let args = Args {
+            session: Some("test-session".into()),
+            server,
+            web: "http://localhost".into(),
+            name: "Owner".into(),
+            name_given: true,
+            room: None,
+            camera: false,
+            regular: false,
+        };
+        let err = crate::test_support::block_on(close_remote_room(&args, "r")).unwrap_err();
+        assert!(auth::unauthorized(&err));
+        task.join().unwrap();
     }
 }

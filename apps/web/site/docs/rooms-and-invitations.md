@@ -18,16 +18,16 @@ Home lists your rooms with their last call. Click a room to see its calls; **Cal
 
 ## Inviting people
 
-Open **Access** on Home, or **Invite** during a call.
+Press the invite button on a private room's page, or **Invite** during a call.
 
 - In a public room, copy the room's link and send it.
-- In a private room, press **Invite someone**. In the desktop app you can have Cubie email the person a personal link straight to the joining page. You can also share an invitation link yourself. Either way, one person can accept it and keeps access until you remove them. An unused invitation expires after seven days.
+- In a private room, enter their email and press **Send invitation** (Cubie emails them a personal link straight to the joining page), or press **Create a one-time link** to share one yourself. Either way, one person can accept it and keeps access until you remove them. An unused invitation expires after seven days.
 
-As the room's owner you see everyone with access and every invitation still waiting. You can cancel an invitation, or remove a person, who is disconnected at once if they're in the call.
+Open the room's **People** tab on Home to see who has access (in a public room, only the owner sees who joined with an account before). As the owner, you also see pending invitations and can revoke one or remove a person — their access is revoked right away, and if disconnecting them from an ongoing call fails you can retry with **Disconnect again**.
 
 ## Poking someone into a call
 
-When you're in a room's call, people who can join it and aren't there are listed under **Not in the call**, each with **Poke**.
+Open a room's **People** tab on Home (or the call window's **People** panel during a call) and press **Poke** beside someone who isn't in the call to invite them in — if you aren't in the call yet, Cubie starts or joins it for you and sends the poke as soon as you connect.
 
 A poke reaches someone who is in another call: their Cubie chimes and asks "Anna wants you in Family". If they accept on a Mac, the call they were in waits on hold, and everyone there sees them as away. When they leave your call they're back in theirs.
 
@@ -35,6 +35,6 @@ If the person isn't in any call, a poke can't reach them yet: send them the room
 
 ## Room settings
 
-The gear beside a room's name opens its settings: the room's name and an icon (PNG, JPG or WebP). Only the owner can change them, and the change is for everyone.
+The gear beside a room's name opens its settings: the room's name, an icon (PNG, JPG or WebP), and **Close room**. Only the owner can change them or close the room, and the change is for everyone.
 
 **Close room** disconnects everyone and makes the link stop working. Your history of its calls stays.
