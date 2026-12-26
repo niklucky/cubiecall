@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Call links on the site open the app where it's installed (universal
+	     links). Each domain serves /.well-known/apple-app-site-association
+	     naming this app (CUBIE_IOS_APP_ID, deploy/render-site.py). A
+	     self-hosted build lists its own domain here. -->
+	<key>com.apple.developer.associated-domains</key>
+	<array>
+		<string>applinks:cubiecall.com</string>
+		<string>applinks:cubycall.com</string>
+		<string>applinks:quipcall.com</string>
+	</array>
+</dict>
+</plist>

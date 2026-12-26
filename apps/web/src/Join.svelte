@@ -7,13 +7,15 @@
   import { MediaPreview, type PreviewState, type JoinOptions } from './media';
   import { copy, firstName, problem } from './ui';
   import { keep, kept } from './site';
+  import { AUTO_WAIT_MS, WAIT_MS, appLink, appPlatform, openApp, prefersApp, rememberApp } from './app-handoff';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import Notice from './Notice.svelte';
   import SignIn from './SignIn.svelte';
 
   // The door to a call. A link asks for a name and nothing else; a private
-  // room asks who you are first. It never offers an app and never opens one.
+  // room asks who you are first. On a Mac or an iPhone it offers the Cubie
+  // app too, and opens it by itself once the app has taken a link here.
   let { roomId, invitation, emailProof, me, callError, joining, flow, testEntry, identify, accepted, onjoin, onme, onhome, onsignout }:
     { roomId: string; invitation: string; emailProof: string; me: Principal | null; callError: string; joining: boolean; flow: JoinFlow; testEntry?: TestEntry;
       identify: (name: string, current: () => boolean) => Promise<Principal>; accepted: (room: CallRoom) => void;
@@ -43,6 +45,16 @@
   let attempt = 0;
   let autojoined = false;
   const working = $derived(busy || joining);
+  // The app, where there is one to hand the link to.
+  const platform = typeof navigator === 'undefined' ? null : appPlatform(navigator.userAgent, navigator.maxTouchPoints ?? 0);
+  const inApp = $derived(platform ? appLink({ roomId, invitation }) : null);
+  let handoff = $state<'none' | 'opening' | 'opened'>('none');
+  let slow = $state(false);
+  /** This browser opens the app by itself: the person asked for it. */
+  let always = $state(false);
+  let stopWatching: (() => void) | undefined;
+  let slowTimer: ReturnType<typeof setTimeout> | undefined;
+  let triedApp = false;
   const account = $derived(me?.kind === 'user' ? me : null);
   const room = $derived(entry?.room);
   const emailJoin = $derived(entry?.emailJoin);
@@ -114,10 +126,15 @@
     void enumerate();
     const stop = () => { flow.cancel(); ++attempt; busy = false; preview.stop(); };
     window.addEventListener('pagehide', stop);
+    // Back to this page from the download page: the handoff it left stopped.
+    const shown = (e: PageTransitionEvent) => { if (e.persisted && handoff === 'opening') { clearTimeout(slowTimer); handoff = 'none'; } };
+    window.addEventListener('pageshow', shown);
     navigator.mediaDevices?.addEventListener('devicechange', enumerate);
     return () => {
       alive = false; ++request; ++attempt; flow.cancel(); preview.dispose();
+      stopWatching?.(); clearTimeout(slowTimer);
       window.removeEventListener('pagehide', stop);
+      window.removeEventListener('pageshow', shown);
       navigator.mediaDevices?.removeEventListener('devicechange', enumerate);
     };
   });
@@ -149,6 +166,35 @@
         : problem(e);
     } finally { if (current()) busy = false; }
   }
+  /** `auto`: the page does it by itself. If nothing comes of that, it's the
+   *  door again, and the button next time: the app may be gone. */
+  function openInApp(auto = false) {
+    if (!inApp) return;
+    stopWatching?.(); clearTimeout(slowTimer);
+    preview.stop();
+    handoff = 'opening'; slow = false;
+    slowTimer = setTimeout(() => { slow = true; }, 3000);
+    stopWatching = openApp(inApp, platform!, () => { clearTimeout(slowTimer); handoff = 'opened'; always = prefersApp(); }, {
+      wait: auto ? AUTO_WAIT_MS : WAIT_MS,
+      gaveUp: () => { if (auto) { clearTimeout(slowTimer); handoff = 'none'; rememberApp(false); } },
+    });
+  }
+  /** Back to the door: this time in the browser, and next time the button again. */
+  function inBrowser() {
+    stopWatching?.(); clearTimeout(slowTimer);
+    handoff = 'none';
+    rememberApp(false);
+  }
+  // A browser the app took a link in before hands it the next one by itself,
+  // once, and only a link that's opened: not a call this page is joining
+  // already (one it just made).
+  $effect(() => {
+    if (!triedApp && working) triedApp = true;
+    if (!triedApp && inApp && !testEntry && (view === 'door' || view === 'signin')) {
+      triedApp = true;
+      if (prefersApp()) openInApp(true);
+    }
+  });
   async function copyInvitation() {
     const url = new URL(location.href);
     if (invitation) {
@@ -162,11 +208,26 @@
   async function another() { await onsignout(); wantsAccount = true; }
 </script>
 
+{#snippet appButton()}
+  {#if inApp}<p class="foot"><button type="button" class="lk" disabled={working} onclick={() => openInApp()}>Open in the Cubie app</button></p>{/if}
+{/snippet}
+
 {#snippet again(label = 'Check again')}
   <button class="btn quiet" disabled={loading} onclick={() => void loadEntry()}>{label}</button>
 {/snippet}
 
-{#if view === 'loading'}
+{#if handoff === 'opened'}
+  <Notice icon="check" good title="Opened in Cubie"><p class="sub">Join the call there. You can close this tab.</p>
+    <button class="btn quiet" onclick={inBrowser}>Join in the browser instead</button>
+    {#if !always}<p class="foot"><button type="button" class="lk" onclick={() => { rememberApp(true); always = true; }}>Always open links in the app</button></p>
+    {:else}<p class="foot">Links open in the app in this browser.</p>{/if}</Notice>
+{:else if handoff === 'opening'}
+  <section class="col notice" aria-live="polite"><div class="mark spin"></div><h1>Opening Cubie…</h1>
+    <p class="sub">If your browser asks, choose Open.</p>
+    <button class="btn quiet" onclick={inBrowser}>Join in the browser instead</button>
+    {#if slow && platform === 'mac'}<p class="foot">Don’t have the app? <a class="lk" href="/download/">Download Cubie</a></p>{/if}
+  </section>
+{:else if view === 'loading'}
   <section class="col notice" aria-live="polite"><div class="mark spin"></div><h1>One moment…</h1></section>
 {:else if view === 'offline'}
   <Notice icon="offline" title="Can’t reach Cubie"><p class="sub">Check your internet connection and try again.</p><button class="btn" disabled={loading} onclick={() => void loadEntry()}>Try again</button></Notice>
@@ -186,6 +247,7 @@
       {#snippet hero()}<div class="mark"><Icon name="lock" size={34} /></div>{/snippet}
     </SignIn>
   {/if}
+  {@render appButton()}
 {:else if view === 'account'}
   <SignIn title="Sign in to Cubie" sub="Enter your email and we’ll send you a code." pending={invitation ? { roomInvite: invitation } : { room: roomId }} onsignedin={signedIn}>
     {#snippet hero()}<img src="/favicon.svg" width="88" height="88" alt="" />{/snippet}
@@ -193,10 +255,10 @@
   <button class="lk back" onclick={() => (wantsAccount = false)}>Back</button>
 {:else if view === 'uninvited'}
   <Notice icon="lock" title="You need an invitation"><p class="sub">This call is private. Ask the person who sent the link to invite <b>{account?.email}</b>.</p>
-    {@render again()}<p class="foot"><button class="lk" onclick={another}>Use another account</button></p></Notice>
+    {@render again()}<p class="foot"><button class="lk" onclick={another}>Use another account</button></p>{@render appButton()}</Notice>
 {:else if view === 'another'}
   <Notice icon="user" title="This invitation is for another email"><p class="sub">You’re signed in as <b>{account?.email}</b>. Sign in with the email {host || 'the owner'} invited.</p>
-    <button class="btn" onclick={another}>Use another email</button></Notice>
+    <button class="btn" onclick={another}>Use another email</button>{@render appButton()}</Notice>
 {:else if view === 'used'}
   <Notice icon="check" title="This invitation was already used"><p class="sub">Each one works for one person. If that was you, sign in. If not, ask for a new one.</p>
     {#if !account}<button class="btn" onclick={() => (wantsAccount = true)}>Sign in</button>{:else}{@render again()}{/if}</Notice>
@@ -246,5 +308,6 @@
         {#if account}Signed in as {account.email}{:else}Have a Cubie account? <button type="button" class="lk" disabled={working} onclick={() => (wantsAccount = true)}>Sign in</button>{/if}
       </p>
     {/if}
+    {@render appButton()}
   </form>
 {/if}

@@ -2,6 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod link;
+pub use link::{CallLink, Entry, EntryRoom, SITES};
+
 /// Everything a client needs to join a LiveKit room.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JoinInfo {

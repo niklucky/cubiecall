@@ -74,6 +74,7 @@ server {
     root /opt/cubie/web;
     index index.html;
 
+@APP_LINKS@
     location = /legacy-entry.html {
         internal;
         expires -1;

@@ -12,6 +12,8 @@ crate-type = ["staticlib", "lib"]
 [dependencies]
 # The call engine without the desktop's noise model and speech to text.
 cubie-core = { path = "../core", default-features = false }
+# Call links, read as the Mac reads them (already under cubie-core).
+cubie-protocol.workspace = true
 # Typed Swift and Kotlin bindings from one Rust definition.
 uniffi = "0.32"
 anyhow = "1.0.104"

@@ -14,11 +14,18 @@ final class AppEnv {
     static let shared = AppEnv()
 
     let client: Client
-    /// A room to join at launch (`-room`) or that a link asked for, once.
-    var launchRoom: String?
+    /// A room to join at launch (`-room`) or the call a link asked for, once.
+    var launchLink: Link?
     /// It came in a link: ask before joining. Any app or web page can open
     /// one, and joining turns the microphone on.
-    var launchRoomAsks = false
+    var launchLinkAsks = false
+
+    /// A private room's invitation a link brought: someone without an
+    /// account makes theirs with it.
+    var launchInvite: String? {
+        if case let .invite(token) = launchLink { return token }
+        return nil
+    }
 
     private init() {
         let defaults = UserDefaults.standard
@@ -54,7 +61,7 @@ final class AppEnv {
             client.useSession(session: session)
         }
         #endif
-        launchRoom = defaults.string(forKey: "room")
+        launchLink = defaults.string(forKey: "room").map { .room(id: $0) }
     }
 }
 

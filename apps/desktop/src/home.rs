@@ -14,6 +14,7 @@ use crate::Shell;
 use crate::assets::Icon;
 use crate::call::{Call, Mode};
 use crate::store::{self, HistoryItem, Store};
+use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{
     BG, DANGER, FIELD, LINE, RAISED, RAISED_2, SIDE, SPEAKING, TEXT, TEXT_DIM, TEXT_FAINT,
     first_name, white,
@@ -46,6 +47,26 @@ pub fn open(cx: &mut App) -> Option<WindowHandle<Home>> {
     cx.open_window(options, |window, cx| cx.new(|cx| Home::new(window, cx)))
         .inspect_err(|e| tracing::warn!("open home: {e:#}"))
         .ok()
+}
+
+/// Test scripts: open Join with a link with `text` typed in it.
+#[cfg(feature = "snapshot")]
+pub fn script_paste_link(text: &str, cx: &mut App) {
+    let text = text.to_owned();
+    with_home(cx, move |home, window, cx| {
+        home.link_open = true;
+        home.link_input.update(cx, |input, cx| {
+            input.set_text(text.clone(), cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    });
+}
+
+/// Test scripts: press Join with a link's Join.
+#[cfg(feature = "snapshot")]
+pub fn script_join_pasted(cx: &mut App) {
+    with_home(cx, |home, _, cx| home.join_pasted(cx));
 }
 
 /// Defer window updates until the caller's entity update has finished.
@@ -232,6 +253,10 @@ pub struct Home {
     playback: Option<Playback>,
     account: AccountView,
     account_open: bool,
+    /// "Join with a link": a field for a link someone sent, open or not.
+    link_input: Entity<TextInput>,
+    link_open: bool,
+    _link_input: Subscription,
     _activation: Subscription,
     /// In front: Home asks the server for news only then, and as it comes
     /// to the front.
@@ -548,6 +573,14 @@ impl Home {
             cx.observe(&summaries, |_, _, cx| cx.notify()),
             cx.observe(&models, |_, _, cx| cx.notify()),
         ];
+        let link_input =
+            cx.new(|cx| TextInput::new("", "Paste a call link", cx).with_max_len(2048));
+        let link_events =
+            cx.subscribe_in(&link_input, window, |this, _, event, _, cx| match event {
+                InputEvent::Submit => this.join_pasted(cx),
+                InputEvent::Cancel => this.close_link(cx),
+                InputEvent::Changed => cx.notify(),
+            });
         let shell = Shell::global(cx);
         let store = &shell.read(cx).store;
         let call = shell.read(cx).call();
@@ -588,6 +621,9 @@ impl Home {
         };
         let mut home = Self {
             _summaries: watch_summaries,
+            link_input,
+            link_open: false,
+            _link_input: link_events,
             side,
             selected,
             tab: Tab::Transcript,
@@ -1629,11 +1665,28 @@ impl Home {
                             .child(segment("side-history", Side::History, "History")),
                     )
                     .child(
+                        icon_button("join-link", Icon::Link, 28.0)
+                            .tooltip(tooltip("Join with a link"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.link_open {
+                                    this.close_link(cx);
+                                } else {
+                                    this.link_open = true;
+                                    this.link_input
+                                        .update(cx, |input, cx| input.focus(window, cx));
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
                         icon_button("new-room", Icon::Plus, 28.0)
                             .tooltip(tooltip("New room"))
                             .on_click(cx.listener(|this, _, window, cx| this.new_room(window, cx))),
                     ),
             )
+            .when(self.link_open, |el| {
+                el.child(self.link_panel(line.is_some(), cx))
+            })
             .when(self.account_open || !s.auth_message.is_empty(), |el| {
                 el.child(
                     div()
@@ -1740,6 +1793,86 @@ impl Home {
                             .on_click(|_, _, cx| crate::settings::open(cx)),
                     ),
             )
+    }
+
+    /// A field for a link someone sent: the site's (`https://…/?room=…`, an
+    /// invitation) or the app's (`cubie://…`), alone or in their message.
+    fn link_panel(&self, in_call: bool, cx: &Context<Self>) -> Div {
+        let text = self.link_input.read(cx).text().trim().to_owned();
+        let link = Shell::global(cx).read(cx).find_link(&text);
+        let join = if in_call {
+            held(
+                "join-pasted",
+                "Join",
+                None,
+                Kind::Primary,
+                true,
+                "Leave the call to join another",
+            )
+        } else if link.is_some() {
+            button("join-pasted", "Join", None, Kind::Primary, true)
+                .on_click(cx.listener(|this, _, _, cx| this.join_pasted(cx)))
+        } else {
+            ui::dimmed_button("join-pasted", "Join", None, Kind::Primary, true)
+        };
+        div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("link-field")
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .rounded(px(8.0))
+                            .bg(rgb(FIELD))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .overflow_hidden()
+                            .child(self.link_input.clone()),
+                    )
+                    .child(join),
+            )
+            .when(!text.is_empty() && link.is_none(), |el| {
+                el.child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(rgb(TEXT_DIM))
+                        .child("That isn’t a link to a Cubie call."),
+                )
+            })
+    }
+
+    fn join_pasted(&mut self, cx: &mut Context<Self>) {
+        let text = self.link_input.read(cx).text().to_owned();
+        let shell = Shell::global(cx);
+        let Some(link) = shell.read(cx).find_link(&text) else {
+            return;
+        };
+        if shell.read(cx).in_call() {
+            return;
+        }
+        self.close_link(cx);
+        // You pasted it and pressed Join: that's the yes.
+        shell.update(cx, |s, cx| s.open_link(link, false, cx));
+    }
+
+    fn close_link(&mut self, cx: &mut Context<Self>) {
+        self.link_open = false;
+        self.link_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        cx.notify();
     }
 
     fn detail(&self, cx: &mut Context<Self>) -> Div {
