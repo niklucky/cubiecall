@@ -583,8 +583,11 @@ async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, number: isize, cx:
     });
     for wait in REDRAW_AFTER_RESIZE {
         cx.background_executor().timer(wait).await;
-        if !latest(mine) || view.update(cx, |_, cx| cx.notify()).is_err() {
+        if !latest(mine) {
             return;
+        }
+        if view.update(cx, |_, cx| cx.notify()).is_err() {
+            break;
         }
     }
     if latest(mine) {
@@ -607,7 +610,7 @@ fn pin_stale_frame(view: &NSView, from: NSRect, to: NSRect) {
     // whose size doesn't change keeps both edges, so it keeps the pin it
     // had: a frame from before an earlier resize may still be on its way.
     let pin = |start: bool, end: bool, had: i8| match (start, end) {
-        (true, true) if had != 0 => had,
+        (true, true) => had,
         (true, _) => -1,
         (_, true) => 1,
         _ => 0,
@@ -621,6 +624,7 @@ fn pin_stale_frame(view: &NSView, from: NSRect, to: NSRect) {
         P::BottomLeft => (1, -1),
         P::Bottom => (1, 0),
         P::BottomRight => (1, 1),
+        // Center, or AppKit's stretching before the first pin.
         _ => (0, 0),
     };
     // AppKit's y axis points up.
