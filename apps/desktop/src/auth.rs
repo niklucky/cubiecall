@@ -427,6 +427,14 @@ impl Shell {
         true
     }
 
+    /// The session expired since and the sign-in window asks for a new one:
+    /// not a sign-out (which says nothing) or another account.
+    pub fn expired_meanwhile(&self) -> bool {
+        self.args.session.is_none()
+            && self.auth_attempt.pending()
+            && self.auth_message == SESSION_EXPIRED
+    }
+
     pub(crate) fn recover_auth(
         &mut self,
         error: &anyhow::Error,

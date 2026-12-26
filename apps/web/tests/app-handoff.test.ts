@@ -51,6 +51,8 @@ function target() {
   const listeners = new Map<string, Set<() => void>>();
   return {
     visibilityState: 'visible' as DocumentVisibilityState,
+    focused: false,
+    hasFocus() { return this.focused; },
     addEventListener: (type: string, f: () => void) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type)!.add(f); },
     removeEventListener: (type: string, f: () => void) => { listeners.get(type)?.delete(f); },
     fire(type: string) { for (const f of [...(listeners.get(type) ?? [])]) f(); },
@@ -90,6 +92,18 @@ test('a Mac took the link when the page went to the back but stayed visible, onc
   time.tick(400);
   assert.equal(opened, 1);
   assert.equal(win.count() + doc.count() + time.pending(), 0);
+});
+
+test('a Mac page that has focus back was not left for the app', () => {
+  const win = target(), doc = target(), time = clock();
+  let opened = 0, gaveUp = 0;
+  openApp('quipcall://join/a1', 'mac', () => { opened++; }, { gaveUp: () => { gaveUp++; }, wait: 5000, go: () => {}, win: win as never, doc: doc as never, clock: time });
+  win.fire('blur');
+  doc.focused = true;
+  time.tick(400);
+  assert.equal(opened, 0);
+  time.tick(5000);
+  assert.equal(gaveUp, 1);
 });
 
 test('another tab on a Mac is not the app', () => {

@@ -40,7 +40,7 @@ export function rememberApp(yes: boolean, storage?: Marks): void {
 }
 
 type Watched = Pick<Window, 'addEventListener' | 'removeEventListener'>;
-type Shown = Pick<Document, 'addEventListener' | 'removeEventListener' | 'visibilityState'>;
+type Shown = Pick<Document, 'addEventListener' | 'removeEventListener' | 'visibilityState' | 'hasFocus'>;
 type Timers = { set: (f: () => void, ms: number) => unknown; clear: (id: unknown) => void };
 const timers: Timers = { set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id as ReturnType<typeof setTimeout>) };
 
@@ -53,8 +53,9 @@ export const WAIT_MS = 60_000;
  *  before to open Cubie, so it does at once or not at all (it may refuse a
  *  page that does it without a click). */
 export const AUTO_WAIT_MS = 5_000;
-/** A Mac's page that loses focus and is still visible after this went to
- *  another app; one that's hidden by then went to another tab. */
+/** A Mac's page that loses focus, and is still visible and without it after
+ *  this, went to another app; one that's hidden by then went to another tab,
+ *  and one that has it back was only asked something. */
 const SETTLE_MS = 300;
 
 type Handoff = {
@@ -86,7 +87,7 @@ export function openApp(url: string, platform: AppPlatform, opened: () => void, 
   const blurred = () => {
     if (platform !== 'mac' || done) return;
     clock.clear(settle);
-    settle = clock.set(() => { if (doc.visibilityState === 'visible') left(); }, SETTLE_MS);
+    settle = clock.set(() => { if (doc.visibilityState === 'visible' && !doc.hasFocus()) left(); }, SETTLE_MS);
   };
   const hidden = () => { if (platform === 'iphone' && doc.visibilityState === 'hidden') left(); };
   const stop = () => {

@@ -120,7 +120,12 @@ fn run_script(cx: &mut App) {
                 .timer(Duration::from_secs(at.saturating_sub(elapsed)))
                 .await;
             elapsed = at;
-            tracing::info!(%action, "script");
+            // Not a link's text: an invitation's carries its token.
+            let shown = match action.split_once('=') {
+                Some((name @ ("open-url" | "paste-link"), _)) => name,
+                _ => action.as_str(),
+            };
+            tracing::info!(action = %shown, "script");
             cx.update(|cx| act(&action, cx));
         }
     })
@@ -161,7 +166,7 @@ fn act(action: &str, cx: &mut App) {
         let url = url.to_owned();
         Shell::global(cx).update(cx, |s, cx| match s.find_link(&url) {
             Some(link) => s.open_link(link, true, cx),
-            None => tracing::warn!("script: not a call link: {url}"),
+            None => tracing::warn!("script: not a call link"),
         });
         return;
     }

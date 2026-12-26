@@ -45,6 +45,22 @@ impl Shell {
             tracing::info!("ignoring a call link: already in a call");
             return;
         }
+        // Signed in, but still choosing a name: the link waits for that, as
+        // the one that signed you in does. That one stays if it's an
+        // invitation, which signing in has claimed.
+        if self.naming {
+            let pinned = matches!(
+                self.pending_link,
+                Some(PendingLink {
+                    link: CallLink::Invite(_),
+                    ..
+                })
+            );
+            if !pinned {
+                self.pending_link = Some(PendingLink { link, ask });
+            }
+            return;
+        }
         if self.args.session.is_none() {
             self.sign_in_for(PendingLink { link, ask }, cx);
             return;
@@ -154,6 +170,17 @@ impl Shell {
             .await;
             let _ = this.update(cx, |s, cx| {
                 s.opening_link = false;
+                // The session expired: the invitation, which you said yes
+                // to, is still there to take once signed in again. Whether
+                // this answer or another request found out first; not after
+                // a sign-out or another account, though.
+                if room.as_ref().is_err_and(auth::unauthorized)
+                    && (s.expire_session(session.as_deref(), cx) || s.expired_meanwhile())
+                {
+                    let link = CallLink::Invite(token);
+                    s.sign_in_for(PendingLink { link, ask: false }, cx);
+                    return;
+                }
                 if s.args.session != session {
                     return;
                 }
@@ -179,14 +206,6 @@ impl Shell {
                                 },
                                 cx,
                             );
-                        }
-                    }
-                    Err(e) if auth::unauthorized(&e) => {
-                        // Signed out meanwhile: the invitation is still
-                        // there to take once signed in again, as agreed.
-                        if s.expire_session(session.as_deref(), cx) {
-                            let link = CallLink::Invite(token);
-                            s.sign_in_for(PendingLink { link, ask: false }, cx);
                         }
                     }
                     Err(e) => alert(cx, "Can’t use this invitation", &e.to_string()),

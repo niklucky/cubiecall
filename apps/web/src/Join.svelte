@@ -126,11 +126,15 @@
     void enumerate();
     const stop = () => { flow.cancel(); ++attempt; busy = false; preview.stop(); };
     window.addEventListener('pagehide', stop);
+    // Back to this page from the download page: the handoff it left stopped.
+    const shown = (e: PageTransitionEvent) => { if (e.persisted && handoff === 'opening') { clearTimeout(slowTimer); handoff = 'none'; } };
+    window.addEventListener('pageshow', shown);
     navigator.mediaDevices?.addEventListener('devicechange', enumerate);
     return () => {
       alive = false; ++request; ++attempt; flow.cancel(); preview.dispose();
       stopWatching?.(); clearTimeout(slowTimer);
       window.removeEventListener('pagehide', stop);
+      window.removeEventListener('pageshow', shown);
       navigator.mediaDevices?.removeEventListener('devicechange', enumerate);
     };
   });
