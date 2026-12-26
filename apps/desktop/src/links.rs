@@ -87,11 +87,11 @@ impl Shell {
             let entry = auth::request(&server, session.as_deref(), "/entry", Some(body), "POST")
                 .await
                 .and_then(|value| Ok(serde_json::from_value::<Entry>(value)?));
-            // `/entry` takes a dead session for a guest, and tells a guest to
-            // sign in. Is that why? (A live one hears it too, from an
-            // invitation for another email.)
+            // `/entry` takes a dead session for a guest, and turns a guest
+            // away from a private room, a taken call or an invitation that
+            // wants an account. Is that why? (A live one can hear the same.)
             let expired = match &entry {
-                Ok(entry) if entry.state == "signin" => {
+                Ok(entry) if !matches!(entry.state.as_str(), "ready" | "invite") => {
                     auth::request(&server, session.as_deref(), "/auth/me", None, "GET")
                         .await
                         .is_err_and(|e| auth::unauthorized(&e))
