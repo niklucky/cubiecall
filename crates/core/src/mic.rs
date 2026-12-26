@@ -220,13 +220,20 @@ mod win {
     /// How long opening may take before it counts as failed.
     const OPEN_WAIT: Duration = Duration::from_secs(5);
 
-    /// Capture runs while it's held. Dropped, the thread lets go of the
-    /// device after the read under way (about 10 ms).
-    struct Capture(Arc<AtomicBool>);
+    /// How long dropping [`Capture`] waits for the device to be let go.
+    const STOP_WAIT: Duration = Duration::from_millis(500);
+
+    /// Capture runs while it's held. Dropped, it waits (briefly) for the
+    /// thread to let go of the device after the read under way (~10 ms).
+    struct Capture {
+        stop: Arc<AtomicBool>,
+        done: std::sync::mpsc::Receiver<()>,
+    }
 
     impl Drop for Capture {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = self.done.recv_timeout(STOP_WAIT);
         }
     }
 
@@ -255,16 +262,18 @@ mod win {
         let stop = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
         let (wanted, stopping) = (microphone.map(str::to_owned), stop.clone());
+        let (finished, done) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("mic-capture".into())
             .spawn(move || {
+                let _finished = finished;
                 let result = capture(wanted.as_deref(), &frames, &stopping, &ready_tx);
                 if let Err(e) = result {
                     let _ = ready_tx.try_send(Err(e));
                 }
             })?;
         match ready.recv_timeout(OPEN_WAIT) {
-            Ok(Ok(())) => Ok(Box::new(Capture(stop))),
+            Ok(Ok(())) => Ok(Box::new(Capture { stop, done })),
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 stop.store(true, Ordering::Relaxed);

@@ -270,7 +270,9 @@ pub struct Shell {
     /// "What should people call you?".
     naming: bool,
     quitting: bool,
-    /// Looking at what's connected before a call starts.
+    /// Before a call starts: looking at what's connected, asking which
+    /// microphone and camera to use, or letting go of the preview's. Until
+    /// it starts (or isn't joined after all), no other call does.
     checking_devices: bool,
     /// Someone to poke (room, account, name) once the call about to start
     /// is there: it may wait for the microphone and camera to be chosen.
@@ -426,6 +428,10 @@ impl Shell {
             }
             return;
         }
+        if self.checking_devices {
+            devices::focus(cx);
+            return;
+        }
         // The call may start later (asking about devices first): the poke
         // goes once it's there.
         self.poke_after_join = Some((room_id.to_owned(), principal.to_owned(), name.to_owned()));
@@ -436,9 +442,11 @@ impl Shell {
         }
     }
 
-    /// Not joining after all (devices not chosen): nobody is poked.
+    /// Not joining after all (devices not chosen): nobody is poked, and
+    /// another call can start.
     pub fn cancel_join(&mut self) {
         self.poke_after_join = None;
+        self.checking_devices = false;
     }
 
     /// The call link for a room.
@@ -473,6 +481,8 @@ impl Shell {
             return;
         }
         if self.checking_devices {
+            // The one being asked about shows itself.
+            devices::focus(cx);
             return;
         }
         if self.call.is_some() {
@@ -481,6 +491,7 @@ impl Shell {
         }
         if self.store.devices.seen.is_none() {
             if devices::should_ask(&self.store.devices, &Default::default()) {
+                self.checking_devices = true;
                 devices::open_before_call(room, None, cx);
                 return;
             }
@@ -498,7 +509,6 @@ impl Shell {
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
-                shell.checking_devices = false;
                 if devices::should_ask(&shell.store.devices, &now) {
                     devices::open_before_call(room, Some(lister), cx);
                 } else {
@@ -518,6 +528,7 @@ impl Shell {
         lister: Option<std::sync::Arc<cubie_core::devices::Lister>>,
         cx: &mut Context<Self>,
     ) {
+        self.checking_devices = false;
         if self.call.is_some() {
             self.poke_after_join = None;
             return;

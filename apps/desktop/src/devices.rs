@@ -63,6 +63,17 @@ pub fn open_in_call(call: Entity<Call>, cx: &mut App) {
     open(Purpose::Call(call.downgrade()), None, cx);
 }
 
+/// The window that's open, in front.
+pub fn focus(cx: &mut App) {
+    cx.defer(|cx| {
+        for handle in cx.windows() {
+            if let Some(window) = handle.downcast::<DeviceWindow>() {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            }
+        }
+    });
+}
+
 /// Not joining: Home again, unless a call started meanwhile.
 fn back_home(cx: &mut App) {
     Shell::global(cx).update(cx, |shell, cx| {
@@ -126,6 +137,9 @@ fn open_now(purpose: Purpose, lister: Option<Arc<Lister>>, cx: &mut App) {
     });
     if let Err(e) = opened {
         tracing::warn!("open devices window: {e:#}");
+        if joining {
+            back_home(cx);
+        }
     }
 }
 
@@ -287,7 +301,8 @@ impl DeviceWindow {
     /// Your camera, here: the call's when it's on, else a preview of the
     /// one chosen while the switch is on.
     fn show_camera(&mut self, cx: &mut Context<Self>) {
-        self.preview = None;
+        // The next one opens once this one has let go of its camera.
+        let before = self.preview.take().map(|(_, preview)| preview);
         self.camera_error = None;
         let calls_own = matches!(&self.purpose, Purpose::Call(_)) && self.camera_on;
         if !self.camera_on || calls_own {
@@ -296,7 +311,7 @@ impl DeviceWindow {
         }
         let (video, sink) = Video::new("device-preview", None, Some(30), cx);
         let (tx, rx) = async_channel::bounded::<String>(1);
-        let preview = devices::preview_camera(self.choice.camera.clone(), sink, move |e| {
+        let preview = devices::preview_camera(self.choice.camera.clone(), sink, before, move |e| {
             let _ = tx.try_send(e);
         });
         self.preview_failed = Some(cx.spawn(async move |this, cx| {
@@ -315,11 +330,12 @@ impl DeviceWindow {
 
     /// The chosen microphone's level, for the meter.
     fn listen(&mut self, cx: &mut Context<Self>) {
-        self.meter = None;
+        let before = self.meter.take();
         self.mic_error = None;
         let (tx, rx) = async_channel::bounded::<String>(1);
         self.meter = Some(devices::listen_to_mic(
             self.choice.microphone.clone(),
+            before,
             move |e| {
                 let _ = tx.try_send(e);
             },
@@ -389,11 +405,18 @@ impl DeviceWindow {
                 self.camera_on = !self.camera_on;
                 self.show_camera(cx);
             }
-            // The observer above follows what the call does.
+            // The observer above follows what the call does. Turned on,
+            // it opens once the preview here has let go of the camera.
             Purpose::Call(call) => {
-                if let Some(call) = call.upgrade() {
-                    call.update(cx, |c, cx| c.toggle_camera(cx));
-                }
+                let call = call.clone();
+                let preview = self.preview.take().map(|(_, preview)| preview);
+                cx.spawn(async move |_, cx| {
+                    if let Some(preview) = preview {
+                        cx.background_spawn(async move { preview.wait() }).await;
+                    }
+                    let _ = call.update(cx, |c, cx| c.toggle_camera(cx));
+                })
+                .detach();
             }
         }
     }
@@ -436,13 +459,28 @@ impl DeviceWindow {
         };
         let room = room.clone();
         let camera = self.camera_on;
-        // The camera is the call's from here.
-        self.preview = None;
-        self.meter = None;
         self.keep(cx);
+        // The camera and microphone are the call's from here: it starts
+        // once this window has let go of them (the shell stays busy).
+        let preview = self.preview.take().map(|(_, preview)| preview);
+        let meter = self.meter.take();
         let lister = self.lister.clone();
-        Shell::global(cx).update(cx, |shell, cx| {
-            shell.start_call_now(room, Some(camera), lister, cx)
+        Shell::global(cx).update(cx, |_, cx| {
+            cx.spawn(async move |shell, cx| {
+                cx.background_spawn(async move {
+                    if let Some(preview) = preview {
+                        preview.wait();
+                    }
+                    if let Some(meter) = meter {
+                        meter.wait();
+                    }
+                })
+                .await;
+                let _ = shell.update(cx, |shell, cx| {
+                    shell.start_call_now(room, Some(camera), lister, cx)
+                });
+            })
+            .detach();
         });
         window.remove_window();
     }

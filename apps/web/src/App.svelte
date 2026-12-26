@@ -15,8 +15,6 @@
     Room,
     RoomEvent,
     Track,
-    createAudioAnalyser,
-    type LocalAudioTrack,
     type RemoteTrack,
     type VideoCodec,
   } from 'livekit-client';
@@ -365,20 +363,43 @@
   const DEVICE: Record<DeviceKind, { label: string; icon: IconName; none: string }> = {
     audioinput: { label: 'Microphone', icon: 'mic', none: 'Turn your microphone on to choose one.' },
     videoinput: { label: 'Camera', icon: 'video', none: 'Turn your camera on to choose one.' },
-    audiooutput: { label: 'Speaker', icon: 'volume', none: 'Turn your microphone on to choose one.' },
+    audiooutput: { label: 'Speaker', icon: 'volume', none: 'Your speakers show once your microphone is allowed.' },
   };
   // How loud the microphone is, while Settings are open: a copy of it, so
-  // the call's own track is left alone.
+  // the call's own track is left alone. Its audio context starts in the
+  // click that opens Settings: Safari starts one only in a click.
+  let meterAudio: AudioContext | undefined;
+  function wakeMeter() {
+    try {
+      meterAudio ??= new AudioContext({ latencyHint: 'interactive' });
+      void meterAudio.resume().catch(() => {});
+    } catch {
+      // No Web Audio: no meter.
+    }
+  }
+  $effect(() => {
+    if (panel === 'settings') return;
+    void meterAudio?.close().catch(() => {});
+    meterAudio = undefined;
+  });
   $effect(() => {
     void active.audioinput;
     const track = panel === 'settings' && micOn ? room?.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack : undefined;
-    if (!track) return;
-    const { calculateVolume, cleanup } = createAudioAnalyser(track as LocalAudioTrack, { cloneTrack: true });
+    const context = meterAudio;
+    if (!track || !context) return;
+    const copy = track.mediaStreamTrack.clone();
+    const source = context.createMediaStreamSource(new MediaStream([copy]));
+    const analyser = context.createAnalyser();
+    analyser.fftSize = 1024;
+    source.connect(analyser);
+    const samples = new Float32Array(analyser.fftSize);
     const timer = setInterval(() => {
-      const db = 20 * Math.log10(Math.max(calculateVolume(), 1e-6));
+      analyser.getFloatTimeDomainData(samples);
+      const power = samples.reduce((sum, s) => sum + s * s, 0) / samples.length;
+      const db = 10 * Math.log10(Math.max(power, 1e-12));
       micLevel = Math.min(1, Math.max(0, (db + 60) / 60));
     }, 80);
-    return () => { clearInterval(timer); void cleanup(); micLevel = 0; };
+    return () => { clearInterval(timer); source.disconnect(); copy.stop(); micLevel = 0; };
   });
   $effect(() => {
     if (panel !== 'settings') return;
@@ -615,6 +636,7 @@
     panel = which;
     // Who can be poked may have changed since it was last asked.
     if (which === 'people') void loadPeople();
+    if (which === 'settings') wakeMeter();
   }
 
   async function invite() {

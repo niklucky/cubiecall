@@ -248,10 +248,33 @@ pub(crate) fn apply(audio: &PlatformAudio, live: bool) {
     }
 }
 
+/// How long [`CameraPreview::wait`] and [`MicLevel::wait`] wait for the
+/// device to be let go. Longer only while access is still being asked.
+const RELEASE_WAIT: Duration = Duration::from_secs(2);
+
+/// Ends when its thread does: it holds the other end.
+type Done = std::sync::mpsc::Receiver<()>;
+
+fn wait_for(done: Option<Done>) {
+    if let Some(done) = done {
+        let _ = done.recv_timeout(RELEASE_WAIT);
+    }
+}
+
 /// A camera shown only to you, before a call or to choose one. Dropping it
-/// turns the camera off.
+/// turns the camera off a moment later; [`CameraPreview::wait`] until it is.
 pub struct CameraPreview {
     stop: Arc<AtomicBool>,
+    done: Option<Done>,
+}
+
+impl CameraPreview {
+    /// Turns the camera off and blocks until it's let go (a frame or two),
+    /// so something else can open it.
+    pub fn wait(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        wait_for(self.done.take());
+    }
 }
 
 impl Drop for CameraPreview {
@@ -261,17 +284,24 @@ impl Drop for CameraPreview {
 }
 
 /// Opens `camera` (`None`: the system's default) and sends its frames to
-/// `sink`, asking for access first. `failed` hears why it couldn't.
+/// `sink`, asking for access first, once `after` (the preview before it)
+/// has let go of its camera. `failed` hears why it couldn't.
 pub fn preview_camera(
     camera: Option<String>,
     sink: Arc<dyn FrameSink>,
+    after: Option<CameraPreview>,
     failed: impl FnOnce(String) + Send + 'static,
 ) -> CameraPreview {
     let stop = Arc::new(AtomicBool::new(false));
     let stopping = stop.clone();
+    let (finished, done) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("camera-preview".into())
         .spawn(move || {
+            let _finished = finished;
+            if let Some(after) = after {
+                after.wait();
+            }
             // The video source keeps itself alive with a task of its own.
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -312,16 +342,26 @@ pub fn preview_camera(
     if let Err(e) = spawned {
         tracing::warn!("camera preview thread: {e}");
     }
-    CameraPreview { stop }
+    CameraPreview {
+        stop,
+        done: Some(done),
+    }
 }
 
 /// How loud a microphone is, while it's held: for a meter.
 pub struct MicLevel {
     level: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
+    done: Option<Done>,
 }
 
 impl MicLevel {
+    /// Stops listening and blocks until the microphone is let go.
+    pub fn wait(mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        wait_for(self.done.take());
+    }
+
     /// 0 (silence, or below -60 dBFS) to 1 (full scale), falling back
     /// gently after a peak.
     pub fn level(&self) -> f32 {
@@ -336,19 +376,25 @@ impl Drop for MicLevel {
 }
 
 /// Listens to `microphone` (a [`Device::id`]; `None`: the system's default)
-/// outside any call. The system's own capture, not WebRTC's, so it also
+/// outside any call, once `after` (the one before) has let go of its own. The system's own capture, not WebRTC's, so it also
 /// works in a call.
 /// Test instances read `CUBIE_FAKE_MIC` instead, if it's set.
 pub fn listen_to_mic(
     microphone: Option<String>,
+    after: Option<MicLevel>,
     failed: impl FnOnce(String) + Send + 'static,
 ) -> MicLevel {
     let level = Arc::new(AtomicU32::new(0));
     let stop = Arc::new(AtomicBool::new(false));
     let (out, stopping) = (level.clone(), stop.clone());
+    let (finished, done) = std::sync::mpsc::channel::<()>();
     let spawned = std::thread::Builder::new()
         .name("mic-level".into())
         .spawn(move || {
+            let _finished = finished;
+            if let Some(after) = after {
+                after.wait();
+            }
             if let Err(e) = meter(microphone, &out, &stopping) {
                 failed(format!("{e:#}"));
             }
@@ -356,7 +402,11 @@ pub fn listen_to_mic(
     if let Err(e) = spawned {
         tracing::warn!("mic level thread: {e}");
     }
-    MicLevel { level, stop }
+    MicLevel {
+        level,
+        stop,
+        done: Some(done),
+    }
 }
 
 fn meter(microphone: Option<String>, out: &AtomicU32, stop: &AtomicBool) -> anyhow::Result<()> {
