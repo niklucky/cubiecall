@@ -446,6 +446,9 @@ pub struct Call {
     error_action: Option<NoticeAction>,
     /// Turn the camera on once connected (`--camera`).
     camera_on_connect: bool,
+    /// Another camera was chosen while yours was starting: it changes over
+    /// once it's on.
+    camera_restart: bool,
     /// Your Mac transcribed when the connection was lost: it carries on
     /// once you're back.
     transcribe_on_connect: bool,
@@ -628,6 +631,7 @@ impl Call {
             error: None,
             error_action: None,
             camera_on_connect: args.camera,
+            camera_restart: false,
             transcribe_on_connect: false,
             resuming_transcript: false,
             transcript_id: None,
@@ -1056,11 +1060,23 @@ impl Call {
         }
     }
 
-    /// Another camera was chosen: yours, if it's on, opens again as that one.
+    /// Another camera was chosen: yours, if it's on, changes over to it in
+    /// one go (nothing says it went off meanwhile). Still starting, it
+    /// changes once it's on. Off, or joining again, it opens as the chosen
+    /// one when it starts.
     pub fn camera_changed(&mut self, cx: &mut Context<Self>) {
-        if self.camera == Camera::On && self.rejoin.is_none() && !self.away {
-            self.toggle_camera(cx);
-            self.toggle_camera(cx);
+        if self.rejoin.is_some() || self.away {
+            return;
+        }
+        match self.camera {
+            Camera::On => {
+                if self.engine.restart_camera() {
+                    self.camera = Camera::Starting;
+                    cx.notify();
+                }
+            }
+            Camera::Starting => self.camera_restart = true,
+            Camera::Off => {}
         }
     }
 
@@ -2276,7 +2292,11 @@ impl Call {
                 self.waiting_for = None;
                 if enabled {
                     self.camera = Camera::On;
+                    if std::mem::take(&mut self.camera_restart) {
+                        self.camera_changed(cx);
+                    }
                 } else {
+                    self.camera_restart = false;
                     self.camera = Camera::Off;
                     self.me.update(cx, |me, cx| {
                         me.video = None;
@@ -2728,6 +2748,7 @@ impl Call {
                 }
                 if self.camera == Camera::Starting && message.starts_with("camera") {
                     self.camera = Camera::Off;
+                    self.camera_restart = false;
                     self.me.update(cx, |me, cx| {
                         me.video = None;
                         cx.notify();

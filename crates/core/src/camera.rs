@@ -188,7 +188,7 @@ impl Camera {
 
 #[cfg(windows)]
 #[path = "camera_win.rs"]
-mod platform;
+pub(crate) mod platform;
 
 #[cfg(not(any(target_vendor = "apple", windows)))]
 mod platform {

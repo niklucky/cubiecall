@@ -711,7 +711,8 @@ impl Engine {
     pub fn use_chosen_devices(&self) {
         let audio = self.state.lock().audio.clone();
         if let Some(audio) = audio {
-            // Blocks while the devices restart: off the UI thread.
+            // Blocks while the devices restart: off the UI thread. Changes
+            // queue up in order, and each applies the latest choice.
             self.tasks.spawn(async move {
                 let _ = tokio::task::spawn_blocking(move || devices::apply(&audio, true)).await;
             });
@@ -753,6 +754,41 @@ impl Engine {
 
     /// Open the camera and publish it. Frames also go to `preview` (self-view).
     pub fn start_camera(&self, preview: Option<Arc<dyn FrameSink>>) {
+        self.open_camera(preview, None);
+    }
+
+    /// The camera that's on, as the one chosen now ([`devices::choose`]):
+    /// it stops and the chosen one starts, with the same self-view. Nothing
+    /// says it went off meanwhile; [`Event::CameraChanged`] says it's on
+    /// again, or an error that it isn't. False if no camera is on (or one
+    /// is still starting): there's nothing to change.
+    pub fn restart_camera(&self) -> bool {
+        let (room, old, preview) = {
+            let mut s = self.state.lock();
+            if s.camera_starting.is_some() {
+                return false;
+            }
+            let Some(old) = s.camera.take() else {
+                return false;
+            };
+            (s.room.clone(), old, s.camera_preview.clone())
+        };
+        let stop = async move {
+            match room {
+                Some(room) => old.stop(&room).await,
+                None => drop(old),
+            }
+        };
+        self.open_camera(preview, Some(stop.boxed()));
+        true
+    }
+
+    /// Starts the camera once `before` (the one it replaces stopping) is done.
+    fn open_camera(
+        &self,
+        preview: Option<Arc<dyn FrameSink>>,
+        before: Option<futures_util::future::BoxFuture<'static, ()>>,
+    ) {
         let start = {
             let mut s = self.state.lock();
             if s.camera.is_some() {
@@ -774,6 +810,9 @@ impl Engine {
         let state = self.state.clone();
         let events = self.events.clone();
         self.tasks.spawn(async move {
+            if let Some(before) = before {
+                before.await;
+            }
             let attempt = async || {
                 if !camera::synthetic() {
                     if permissions::status(MediaDevice::Camera) == Access::Undecided {
@@ -2420,6 +2459,11 @@ async fn connect(
         let _ = room.close().await;
         return Ok(());
     };
+    // Chosen while it connected (nothing to change until now): it changes
+    // over. Already applied, this changes nothing.
+    if let Some(audio) = audio.clone() {
+        tokio::task::spawn_blocking(move || devices::apply(&audio, true));
+    }
     // Others can ask this Mac to transcribe.
     if let Some(model) = can_transcribe {
         let room = room.clone();

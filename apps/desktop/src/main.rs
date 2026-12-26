@@ -272,6 +272,9 @@ pub struct Shell {
     quitting: bool,
     /// Looking at what's connected before a call starts.
     checking_devices: bool,
+    /// Someone to poke (room, account, name) once the call about to start
+    /// is there: it may wait for the microphone and camera to be chosen.
+    poke_after_join: Option<(String, String, String)>,
 }
 
 struct GlobalShell(Entity<Shell>);
@@ -423,14 +426,19 @@ impl Shell {
             }
             return;
         }
+        // The call may start later (asking about devices first): the poke
+        // goes once it's there.
+        self.poke_after_join = Some((room_id.to_owned(), principal.to_owned(), name.to_owned()));
         if self.store.rooms.iter().any(|r| r.id == room_id) {
             self.join_saved(room_id, cx);
         } else {
             self.join_again(room_id, title, one_time, cx);
         }
-        if let Some(call) = self.call() {
-            call.update(cx, |c, cx| c.poke_or_queue(principal, name, cx));
-        }
+    }
+
+    /// Not joining after all (devices not chosen): nobody is poked.
+    pub fn cancel_join(&mut self) {
+        self.poke_after_join = None;
     }
 
     /// The call link for a room.
@@ -460,10 +468,15 @@ impl Shell {
     /// if that's never been asked, or what's connected has changed since.
     fn start_call(&mut self, room: RoomRef, cx: &mut Context<Self>) {
         if self.args.session.is_none() {
+            self.poke_after_join = None;
             self.sign_in(Some(room.id), cx);
             return;
         }
-        if self.call.is_some() || self.checking_devices {
+        if self.checking_devices {
+            return;
+        }
+        if self.call.is_some() {
+            self.poke_after_join = None;
             return;
         }
         if self.store.devices.seen.is_none() {
@@ -506,8 +519,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         if self.call.is_some() {
+            self.poke_after_join = None;
             return;
         }
+        let poke = self
+            .poke_after_join
+            .take()
+            .filter(|(id, _, _)| *id == room.id);
         if let Some(lister) = lister {
             cx.spawn(async move |_, cx| {
                 cx.background_executor()
@@ -520,6 +538,9 @@ impl Shell {
         let call = Call::start(room, &self.args, cx);
         if let Some(camera) = camera {
             call.update(cx, |c, _| c.set_camera_on_join(camera));
+        }
+        if let Some((_, principal, name)) = poke {
+            call.update(cx, |c, cx| c.poke_or_queue(&principal, &name, cx));
         }
         let subscription = cx.subscribe(&call, |shell, call, ended: &Ended, cx| {
             shell.call_ended(&call, ended.clone(), cx)
@@ -674,7 +695,9 @@ impl Shell {
                 self.name_waiting(cx);
             }
             None => {
-                self.start_call(room, cx);
+                // Straight in, with the devices of the call you were in:
+                // asking now would leave that one on hold behind a window.
+                self.start_call_now(room, None, None, cx);
                 // As the call you were looking at: the pill, or its window.
                 if let Some(call) = self.call() {
                     call.update(cx, |c, cx| c.set_mode(mode, cx));
@@ -819,7 +842,7 @@ impl Shell {
 /// and when one fails to open (which closes nothing).
 pub fn quit_if_idle(cx: &mut App) {
     let s = Shell::global(cx).read(cx);
-    if cx.windows().is_empty() && !s.in_call() && !s.home_pending {
+    if cx.windows().is_empty() && !s.in_call() && !s.home_pending && !s.checking_devices {
         cx.quit();
     }
 }
@@ -948,6 +971,7 @@ fn main() {
             naming: false,
             quitting: false,
             checking_devices: false,
+            poke_after_join: None,
             save_soon: None,
         });
         cx.set_global(GlobalShell(shell.clone()));

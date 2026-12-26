@@ -13,12 +13,12 @@ use cubie_core::devices::{self, CameraPreview, Choice, Device, Devices, Lister, 
 use gpui::prelude::*;
 use gpui::{
     App, Bounds, Context, Div, Entity, FontWeight, ObjectFit, SharedString, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, px, rgb, size,
 };
 
 use crate::Shell;
 use crate::assets::Icon;
-use crate::call::{Call, Camera, RoomRef, Video};
+use crate::call::{Call, Camera, RoomRef, Status, Video};
 use crate::store::DeviceSettings;
 use crate::theme::{ACCENT, BG, SPEAKING, STAGE, TEXT, TEXT_DIM, TEXT_FAINT, white};
 use crate::ui::{Kind, Tone, avatar, button, icon, round_button, rounded_video, tooltip};
@@ -35,8 +35,9 @@ const METER: Duration = Duration::from_millis(33);
 enum Purpose {
     /// Before a call: Join starts it.
     Join(RoomRef),
-    /// In a call: each choice takes effect at once.
-    Call(Entity<Call>),
+    /// In a call: each choice takes effect at once. Weak: the window
+    /// closes when the call ends or waits on hold, and keeps nothing of it.
+    Call(WeakEntity<Call>),
 }
 
 /// Whether to ask before joining: never asked, or what's connected changed
@@ -59,12 +60,13 @@ pub fn open_before_call(room: RoomRef, lister: Option<Arc<Lister>>, cx: &mut App
 
 /// During `call`.
 pub fn open_in_call(call: Entity<Call>, cx: &mut App) {
-    open(Purpose::Call(call), None, cx);
+    open(Purpose::Call(call.downgrade()), None, cx);
 }
 
-/// Home again, unless a call started meanwhile.
+/// Not joining: Home again, unless a call started meanwhile.
 fn back_home(cx: &mut App) {
     Shell::global(cx).update(cx, |shell, cx| {
+        shell.cancel_join();
         if !shell.in_call() {
             shell.open_home(cx);
         }
@@ -85,7 +87,7 @@ fn open_now(purpose: Purpose, lister: Option<Arc<Lister>>, cx: &mut App) {
             let same = existing
                 .read(cx)
                 .is_ok_and(|w| match (&w.purpose, &purpose) {
-                    (Purpose::Call(a), Purpose::Call(b)) => a == b,
+                    (Purpose::Call(a), Purpose::Call(b)) => a.entity_id() == b.entity_id(),
                     _ => false,
                 });
             let _ = existing.update(cx, |_, window, _| {
@@ -142,6 +144,10 @@ pub struct DeviceWindow {
     meter: Option<MicLevel>,
     level: f32,
     mic_error: Option<String>,
+    /// Hears why the preview (or the meter) failed: replaced with it, so
+    /// one that's gone can't clear its successor.
+    preview_failed: Option<Task<()>>,
+    meter_failed: Option<Task<()>>,
     _tasks: Vec<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -165,22 +171,34 @@ impl DeviceWindow {
                 });
                 true
             }
-            Purpose::Call(call) => {
-                // The call's camera turning on or off changes what's shown.
-                subscriptions.push(cx.observe(call, |this, call, cx| {
-                    let on = call.read(cx).camera != Camera::Off;
-                    if on != this.camera_on {
-                        this.camera_on = on;
-                        this.show_camera(cx);
-                    }
-                    cx.notify();
-                }));
-                // The call ended: nothing left to change.
-                subscriptions.push(cx.observe_release_in(call, window, |_, _, window, _| {
-                    window.remove_window();
-                }));
-                call.read(cx).camera != Camera::Off
-            }
+            Purpose::Call(call) => match call.upgrade() {
+                Some(call) => {
+                    // The call's camera turning on or off changes what's
+                    // shown. The call ended or waits on hold: nothing left
+                    // to change, and the meter lets go of the microphone.
+                    subscriptions.push(cx.observe_in(&call, window, |this, call, window, cx| {
+                        let call = call.read(cx);
+                        if call.status == Status::Ended || call.away {
+                            window.remove_window();
+                            return;
+                        }
+                        let on = call.camera != Camera::Off;
+                        if on != this.camera_on {
+                            this.camera_on = on;
+                            this.show_camera(cx);
+                        }
+                        cx.notify();
+                    }));
+                    subscriptions.push(cx.observe_release_in(&call, window, |_, _, window, _| {
+                        window.remove_window();
+                    }));
+                    call.read(cx).camera != Camera::Off
+                }
+                None => {
+                    cx.defer_in(window, |_, window, _| window.remove_window());
+                    false
+                }
+            },
         };
         // In a call, closing it is "Done": what was chosen is kept. Before
         // one, only joining keeps it; cancelled, it's asked again next time.
@@ -200,6 +218,8 @@ impl DeviceWindow {
             meter: None,
             level: 0.0,
             mic_error: None,
+            preview_failed: None,
+            meter_failed: None,
             _tasks: Vec::new(),
             _subscriptions: subscriptions,
         };
@@ -275,12 +295,11 @@ impl DeviceWindow {
             return;
         }
         let (video, sink) = Video::new("device-preview", None, Some(30), cx);
-        let this = cx.weak_entity();
         let (tx, rx) = async_channel::bounded::<String>(1);
         let preview = devices::preview_camera(self.choice.camera.clone(), sink, move |e| {
             let _ = tx.try_send(e);
         });
-        self._tasks.push(cx.spawn(async move |_, cx| {
+        self.preview_failed = Some(cx.spawn(async move |this, cx| {
             if let Ok(e) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     tracing::warn!("camera preview: {e}");
@@ -298,7 +317,6 @@ impl DeviceWindow {
     fn listen(&mut self, cx: &mut Context<Self>) {
         self.meter = None;
         self.mic_error = None;
-        let this = cx.weak_entity();
         let (tx, rx) = async_channel::bounded::<String>(1);
         self.meter = Some(devices::listen_to_mic(
             self.choice.microphone.clone(),
@@ -306,7 +324,7 @@ impl DeviceWindow {
                 let _ = tx.try_send(e);
             },
         ));
-        self._tasks.push(cx.spawn(async move |_, cx| {
+        self.meter_failed = Some(cx.spawn(async move |this, cx| {
             if let Ok(e) = rx.recv().await {
                 let _ = this.update(cx, |this, cx| {
                     tracing::warn!("mic level: {e}");
@@ -339,21 +357,30 @@ impl DeviceWindow {
             return;
         }
         self.choice.camera = Some(id);
-        devices::choose(self.choice.clone());
-        if let Purpose::Call(call) = &self.purpose {
-            // The call's camera, if it's on, opens again as the new one.
+        if let Some(call) = self.call() {
+            // The call's camera, if it's on, changes over to the new one.
+            devices::choose(self.choice.clone());
             call.update(cx, |c, cx| c.camera_changed(cx));
         }
         self.show_camera(cx);
     }
 
-    /// In a call, the sound changes over now.
+    /// In a call, the sound changes over now. Before one, nothing changes
+    /// until Join: cancelled, the last choice stands.
     fn apply_sound(&mut self, cx: &mut Context<Self>) {
-        devices::choose(self.choice.clone());
-        if let Purpose::Call(call) = &self.purpose {
+        if let Some(call) = self.call() {
+            devices::choose(self.choice.clone());
             call.read(cx).use_chosen_devices();
         }
         cx.notify();
+    }
+
+    /// The call this window changes, while it's there.
+    fn call(&self) -> Option<Entity<Call>> {
+        match &self.purpose {
+            Purpose::Call(call) => call.upgrade(),
+            Purpose::Join(_) => None,
+        }
     }
 
     fn toggle_camera(&mut self, cx: &mut Context<Self>) {
@@ -363,7 +390,11 @@ impl DeviceWindow {
                 self.show_camera(cx);
             }
             // The observer above follows what the call does.
-            Purpose::Call(call) => call.update(cx, |c, cx| c.toggle_camera(cx)),
+            Purpose::Call(call) => {
+                if let Some(call) = call.upgrade() {
+                    call.update(cx, |c, cx| c.toggle_camera(cx));
+                }
+            }
         }
     }
 
@@ -418,13 +449,14 @@ impl DeviceWindow {
 
     fn preview_view(&self, cx: &mut Context<Self>) -> Div {
         let frame = match &self.purpose {
-            Purpose::Call(call) if self.camera_on => call
-                .read(cx)
-                .me
-                .read(cx)
-                .video
-                .as_ref()
-                .and_then(|v| v.sink.latest()),
+            Purpose::Call(call) if self.camera_on => call.upgrade().and_then(|call| {
+                call.read(cx)
+                    .me
+                    .read(cx)
+                    .video
+                    .as_ref()
+                    .and_then(|v| v.sink.latest())
+            }),
             _ => self.preview.as_ref().and_then(|(v, _)| v.sink.latest()),
         };
         let name = Shell::global(cx).read(cx).args.name.clone();
@@ -544,6 +576,16 @@ fn heading(glyph: Icon, title: &'static str) -> Div {
         .child(title)
 }
 
+/// The `at`th device's name, and which of that name it is if it isn't the
+/// first: "USB Audio (2)".
+fn label(list: &[Device], at: usize) -> String {
+    let name = &list[at].name;
+    match list[..at].iter().filter(|d| &d.name == name).count() {
+        0 => name.clone(),
+        before => format!("{name} ({})", before + 1),
+    }
+}
+
 /// The sound devices with "System default" first.
 fn sound_rows(
     kind: &'static str,
@@ -561,7 +603,7 @@ fn sound_rows(
     rows.extend(list.iter().enumerate().map(|(i, d)| {
         (
             SharedString::from(format!("{kind}-{i}")),
-            d.name.clone(),
+            label(list, i),
             chosen == Some(&d.id),
             Some(d.id.clone()),
         )
@@ -603,7 +645,7 @@ impl Render for DeviceWindow {
                             list.child(
                                 row(
                                     format!("camera-{i}").into(),
-                                    camera.name.clone(),
+                                    label(&d.cameras, i),
                                     chosen.as_ref() == Some(&camera.id),
                                 )
                                 .on_click(cx.listener(

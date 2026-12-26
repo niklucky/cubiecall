@@ -188,10 +188,20 @@
       name = name.trim() || 'Guest';
       keep('cubie.name', name);
       const { url, token, poke_key: pokeKey } = await requestJoin(roomName.trim());
+      // The devices chosen before, where they are: the call plays through
+      // that speaker from its first sound, and a camera turned on later
+      // opens as that one.
+      const list = await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? [];
+      const speaker = canChooseSpeaker ? connected(list, 'audiooutput', chosenDevice('audiooutput')) : '';
+      const camera = options.videoDeviceId || connected(list, 'videoinput', chosenDevice('videoinput'));
+      const microphone = options.audioDeviceId || connected(list, 'audioinput', chosenDevice('audioinput'));
       const r = new Room({
         adaptiveStream: true,
         dynacast: true,
         publishDefaults: { videoCodec: codec },
+        ...(speaker ? { audioOutput: { deviceId: speaker } } : {}),
+        ...(camera ? { videoCaptureDefaults: { deviceId: camera } } : {}),
+        ...(microphone ? { audioCaptureDefaults: { deviceId: microphone } } : {}),
       });
       connecting = r;
       transcribers = new Transcribers();
@@ -312,7 +322,7 @@
     for (const kind of ['audioinput', 'audiooutput'] as const) {
       if (kind === 'audiooutput' && !canChooseSpeaker) continue;
       const id = connected(list, kind, chosenDevice(kind));
-      if (id && room === r && r.getActiveDevice(kind) !== id) await r.switchActiveDevice(kind, id).catch(() => {});
+      if (id && room === r && r.getActiveDevice(kind) !== id) await r.switchActiveDevice(kind, id).catch(() => false);
     }
   }
   async function listDevices() {
@@ -339,13 +349,18 @@
     const r = room;
     if (!r) return;
     deviceError = '';
+    let failed = '';
     try {
-      await r.switchActiveDevice(kind, id);
-      chooseDevice(kind, id);
+      // False: a track ended up on another device.
+      if (!await r.switchActiveDevice(kind, id)) failed = 'it is in use or unavailable';
     } catch (e) {
-      if (room === r) deviceError = `${DEVICE[kind].label} could not switch: ${(e as Error).message}`;
+      failed = (e as Error).message;
     }
-    if (room === r) readActive();
+    if (room !== r) return;
+    // Kept only when it worked, for this call's room.
+    if (failed) deviceError = `${DEVICE[kind].label} could not switch: ${failed}`;
+    else chooseDevice(kind, id);
+    readActive();
   }
   const DEVICE: Record<DeviceKind, { label: string; icon: IconName; none: string }> = {
     audioinput: { label: 'Microphone', icon: 'mic', none: 'Turn your microphone on to choose one.' },

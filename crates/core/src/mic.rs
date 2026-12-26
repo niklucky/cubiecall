@@ -13,8 +13,10 @@ use anyhow::Context as _;
 
 #[cfg(target_os = "macos")]
 pub(crate) use mac::open;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub(crate) use other::open;
+#[cfg(windows)]
+pub(crate) use win::open;
 
 /// A WAV played as if spoken, 10 ms at a time.
 pub(crate) fn fake(
@@ -115,6 +117,7 @@ mod mac {
 
     /// `name`: the microphone's, as WebRTC and the system show it; `None`,
     /// or one that isn't here, is the system's default.
+    /// `name`: the microphone's id or name; `None`, the system's default.
     pub(crate) fn open(
         frames: SyncSender<Vec<f32>>,
         name: Option<&str>,
@@ -127,7 +130,9 @@ mod mac {
             let named = name.and_then(|name| {
                 AVCaptureDevice::devicesWithMediaType(media)
                     .iter()
-                    .find(|d| d.localizedName().to_string() == name)
+                    .find(|d| {
+                        d.uniqueID().to_string() == name || d.localizedName().to_string() == name
+                    })
             });
             let device = named
                 .or_else(|| AVCaptureDevice::defaultDeviceWithMediaType(media))
@@ -186,12 +191,234 @@ mod mac {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Media Foundation's capture, read on a thread of its own: one blocking
+/// `ReadSample` per packet (about 10 ms), as floats however the device
+/// sends them, mixed to mono.
+#[cfg(windows)]
+mod win {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::SyncSender;
+    use std::time::Duration;
+
+    use anyhow::Context as _;
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaSource, IMFSample, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID,
+        MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE, MF_MT_AUDIO_BITS_PER_SAMPLE,
+        MF_MT_AUDIO_NUM_CHANNELS, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
+        MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READERF_ERROR, MFAudioFormat_Float, MFCreateAttributes, MFCreateDeviceSource,
+        MFCreateMediaType, MFCreateSourceReaderFromMediaSource, MFEnumDeviceSources,
+        MFMediaType_Audio,
+    };
+
+    use crate::camera::platform::{Com, MediaFoundation, string_attribute, take_devices};
+
+    const STREAM: u32 = MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32;
+    /// How long opening may take before it counts as failed.
+    const OPEN_WAIT: Duration = Duration::from_secs(5);
+
+    /// Capture runs while it's held. Dropped, the thread lets go of the
+    /// device after the read under way (about 10 ms).
+    struct Capture(Arc<AtomicBool>);
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Shuts the device down however the thread ends.
+    struct Shutdown(IMFMediaSource);
+
+    impl Drop for Shutdown {
+        fn drop(&mut self) {
+            // SAFETY: a source we created; shutting it down twice only errs.
+            let _ = unsafe { self.0.Shutdown() };
+        }
+    }
+
+    /// How the reader's samples are laid out.
+    struct Format {
+        float: bool,
+        bits: u32,
+        channels: usize,
+    }
+
+    /// `microphone`: its endpoint id or name; `None`, the system's default.
+    pub(crate) fn open(
+        frames: SyncSender<Vec<f32>>,
+        microphone: Option<&str>,
+    ) -> anyhow::Result<Box<dyn Send>> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let (ready_tx, ready) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
+        let (wanted, stopping) = (microphone.map(str::to_owned), stop.clone());
+        std::thread::Builder::new()
+            .name("mic-capture".into())
+            .spawn(move || {
+                let result = capture(wanted.as_deref(), &frames, &stopping, &ready_tx);
+                if let Err(e) = result {
+                    let _ = ready_tx.try_send(Err(e));
+                }
+            })?;
+        match ready.recv_timeout(OPEN_WAIT) {
+            Ok(Ok(())) => Ok(Box::new(Capture(stop))),
+            Ok(Err(e)) => Err(e),
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                anyhow::bail!("the microphone didn't start")
+            }
+        }
+    }
+
+    fn capture(
+        wanted: Option<&str>,
+        frames: &SyncSender<Vec<f32>>,
+        stop: &AtomicBool,
+        ready: &SyncSender<anyhow::Result<()>>,
+    ) -> anyhow::Result<()> {
+        let _com = Com::init()?;
+        let _mf = MediaFoundation::start()?;
+        // SAFETY: COM and Media Foundation are started on this thread, which
+        // owns every object made here until it ends.
+        let (reader, _source, format) = unsafe { reader(wanted)? };
+        let _ = ready.try_send(Ok(()));
+        while !stop.load(Ordering::Relaxed) {
+            let mut flags = 0u32;
+            let mut sample = None;
+            // SAFETY: a live reader with its audio stream selected.
+            unsafe {
+                reader.ReadSample(STREAM, 0, None, Some(&mut flags), None, Some(&mut sample))
+            }
+            .context("read from the microphone")?;
+            let has = |flag: i32| flags & flag as u32 != 0;
+            if has(MF_SOURCE_READERF_ERROR.0) || has(MF_SOURCE_READERF_ENDOFSTREAM.0) {
+                anyhow::bail!("the microphone stopped");
+            }
+            let Some(sample) = sample else { continue };
+            // SAFETY: a sample the reader just delivered, in `format`.
+            let samples = unsafe { mono(&sample, &format)? };
+            // Full: the meter is behind, and a packet less changes nothing.
+            if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = frames.try_send(samples) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// A reader for the microphone, delivering floats where it can.
+    ///
+    /// # Safety
+    /// COM and Media Foundation are started on this thread.
+    unsafe fn reader(wanted: Option<&str>) -> anyhow::Result<(IMFSourceReader, Shutdown, Format)> {
+        unsafe {
+            let mut attributes = None;
+            MFCreateAttributes(&mut attributes, 2).context("device attributes")?;
+            let attributes = attributes.context("device attributes")?;
+            attributes.SetGUID(
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_GUID,
+            )?;
+            let mut list = std::ptr::null_mut();
+            let mut count = 0u32;
+            MFEnumDeviceSources(&attributes, &mut list, &mut count).context("list microphones")?;
+            let devices = take_devices(list, count);
+            let found = wanted.and_then(|wanted| {
+                devices.into_iter().find(|d| {
+                    [
+                        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
+                        &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
+                    ]
+                    .iter()
+                    .any(|key| string_attribute(d, key).as_deref() == Some(wanted))
+                })
+            });
+            let source: IMFMediaSource = match found {
+                Some(device) => device.ActivateObject().context("open the microphone")?,
+                None => {
+                    // The system's default (eConsole), as the call's is.
+                    attributes.SetUINT32(&MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ROLE, 0)?;
+                    MFCreateDeviceSource(&attributes).context("open the microphone")?
+                }
+            };
+            let source = Shutdown(source);
+            let reader = MFCreateSourceReaderFromMediaSource(&source.0, None)
+                .context("start the microphone")?;
+            let float = MFCreateMediaType()?;
+            float.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)?;
+            float.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)?;
+            // Not every device converts: then its own format is read.
+            if let Err(e) = reader.SetCurrentMediaType(STREAM, None, &float) {
+                tracing::debug!("microphone as floats: {e}");
+            }
+            let current = reader.GetCurrentMediaType(STREAM)?;
+            let format = Format {
+                float: current.GetGUID(&MF_MT_SUBTYPE)? == MFAudioFormat_Float,
+                bits: current
+                    .GetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE)
+                    .unwrap_or(16),
+                channels: current
+                    .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                    .unwrap_or(1)
+                    .max(1) as usize,
+            };
+            anyhow::ensure!(
+                format.float || matches!(format.bits, 16 | 32),
+                "the microphone sends {}-bit sound",
+                format.bits
+            );
+            Ok((reader, source, format))
+        }
+    }
+
+    /// A packet's samples, one per frame (the channels' average).
+    ///
+    /// # Safety
+    /// `sample` is in `format`.
+    unsafe fn mono(sample: &IMFSample, format: &Format) -> anyhow::Result<Vec<f32>> {
+        unsafe {
+            let buffer = sample.ConvertToContiguousBuffer()?;
+            let mut data = std::ptr::null_mut();
+            let mut len = 0u32;
+            buffer.Lock(&mut data, None, Some(&mut len))?;
+            let bytes = std::slice::from_raw_parts(data, len as usize);
+            let values: Vec<f32> = match (format.float, format.bits) {
+                (true, _) => bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from_le_bytes(*b))
+                    .collect(),
+                (false, 16) => bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| f32::from(i16::from_le_bytes(*b)) / 32768.0)
+                    .collect(),
+                _ => bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|b| i32::from_le_bytes(*b) as f32 / 2_147_483_648.0)
+                    .collect(),
+            };
+            let _ = buffer.Unlock();
+            Ok(values
+                .chunks_exact(format.channels)
+                .map(|frame| frame.iter().sum::<f32>() / format.channels as f32)
+                .collect())
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
 mod other {
     pub(crate) fn open(
         _: std::sync::mpsc::SyncSender<Vec<f32>>,
         _: Option<&str>,
     ) -> anyhow::Result<Box<dyn Send>> {
-        anyhow::bail!("trying your voice needs macOS for now")
+        anyhow::bail!("the microphone can't be heard outside a call on this system yet")
     }
 }

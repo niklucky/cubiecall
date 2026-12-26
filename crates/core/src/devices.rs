@@ -2,10 +2,10 @@
 //! before it starts (a camera preview, the microphone's level).
 //!
 //! Microphones and speakers are WebRTC's audio device module's, which plays
-//! and records the call. They're known by name: its indices move when a
-//! device comes or goes, and a Mac's have no other id. Cameras are the
-//! system's, known by its id for them. Nothing chosen is the system's
-//! default, followed as it changes.
+//! and records the call. They're known by the system's id for them where
+//! WebRTC has one (Windows), else by name: its indices move when a device
+//! comes or goes. Cameras are the system's, known by its id for them.
+//! Nothing chosen is the system's default, followed as it changes.
 //!
 //! Test instances (`CUBIE_NO_MIC`) list made-up microphones and speakers and
 //! open none of them.
@@ -25,8 +25,10 @@ use crate::permissions::{self, MediaDevice};
 /// A microphone, speaker or camera.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
-    /// What a [`Choice`] keeps: the name for sound, the system's id for a camera.
+    /// What a [`Choice`] keeps: the system's id, or for sound without one
+    /// the name.
     pub id: String,
+    /// As the system calls it. Two of the same kind can share one.
     pub name: String,
 }
 
@@ -108,8 +110,16 @@ impl Lister {
     pub fn list(&self) -> Devices {
         let (microphones, speakers) = match &self.audio {
             Some(audio) => (
-                real(audio.recording_devices().map(|d| (d.index, d.name))),
-                real(audio.playout_devices().map(|d| (d.index, d.name))),
+                real(
+                    audio
+                        .recording_devices()
+                        .map(|d| (d.index, d.id.to_string(), d.name)),
+                ),
+                real(
+                    audio
+                        .playout_devices()
+                        .map(|d| (d.index, d.id.to_string(), d.name)),
+                ),
             ),
             None if crate::no_mic() => (
                 fake(&["MacBook Pro Microphone", "Studio Display Microphone"]),
@@ -144,19 +154,30 @@ fn fake(names: &[&str]) -> Vec<Device> {
 /// WebRTC's list without the entries that stand for the system's default
 /// (a Mac's first is "default (…)", Windows' are "Default - …" and
 /// "Communication - …"): "System default" is a choice of its own.
-fn real(devices: impl Iterator<Item = (usize, String)>) -> Vec<Device> {
+fn real(devices: impl Iterator<Item = (usize, String, String)>) -> Vec<Device> {
     let mut list: Vec<Device> = Vec::new();
-    for (index, name) in devices {
-        tracing::debug!(index, %name, "audio device");
-        if name.is_empty() || default_alias(&name) || list.iter().any(|d| d.name == name) {
+    for (index, id, name) in devices {
+        tracing::debug!(index, %id, %name, "audio device");
+        if name.is_empty() || default_alias(&name) {
             continue;
         }
-        list.push(Device {
-            id: name.clone(),
-            name,
-        });
+        let id = key(&id, &name).to_owned();
+        if list.iter().any(|d| d.id == id) {
+            continue;
+        }
+        list.push(Device { id, name });
     }
     list
+}
+
+/// What a sound device is known by: WebRTC's id for it, unless that's only
+/// its place in the list (`index:…`, a Mac's), then its name.
+fn key<'a>(id: &'a str, name: &'a str) -> &'a str {
+    if id.is_empty() || id.starts_with("index:") {
+        name
+    } else {
+        id
+    }
 }
 
 fn default_alias(name: &str) -> bool {
@@ -165,43 +186,63 @@ fn default_alias(name: &str) -> bool {
         || name.starts_with("Communication - ")
 }
 
+/// What the running audio device module was last pointed at (WebRTC's ids,
+/// microphone then speaker). Its lock also keeps changes in order: each
+/// applies the latest choice, and one already applied changes nothing.
+static APPLIED: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+
 /// Points `audio` at the chosen microphone and speaker. `live` while a
-/// call's sound runs: then each is stopped, changed and started again.
+/// call's sound runs: then only the one that changed is stopped, changed
+/// and started again. Blocks while it does.
 pub(crate) fn apply(audio: &PlatformAudio, live: bool) {
+    let mut applied = APPLIED.lock();
+    if !live {
+        *applied = (None, None);
+    }
     let choice = chosen();
     let mic = audio
         .recording_devices()
         .find(|d| match &choice.microphone {
-            Some(name) => &d.name == name,
+            Some(want) => key(d.id.as_str(), &d.name) == want,
             None => d.index == 0,
         })
         .or_else(|| audio.recording_devices().next());
-    if let Some(mic) = mic {
+    if let Some(mic) = mic
+        && applied.0.as_deref() != Some(mic.id.as_str())
+    {
         let result = if live {
             audio.switch_recording_device(&mic.id)
         } else {
             audio.set_recording_device(&mic.id)
         };
         match result {
-            Ok(()) => tracing::info!(microphone = %mic.name, live, "microphone"),
+            Ok(()) => {
+                tracing::info!(microphone = %mic.name, live, "microphone");
+                applied.0 = Some(mic.id.to_string());
+            }
             Err(e) => tracing::warn!(microphone = %mic.name, "choose microphone: {e}"),
         }
     }
     let speaker = audio
         .playout_devices()
         .find(|d| match &choice.speaker {
-            Some(name) => &d.name == name,
+            Some(want) => key(d.id.as_str(), &d.name) == want,
             None => d.index == 0,
         })
         .or_else(|| audio.playout_devices().next());
-    if let Some(speaker) = speaker {
+    if let Some(speaker) = speaker
+        && applied.1.as_deref() != Some(speaker.id.as_str())
+    {
         let result = if live {
             audio.switch_playout_device(&speaker.id)
         } else {
             audio.set_playout_device(&speaker.id)
         };
         match result {
-            Ok(()) => tracing::info!(speaker = %speaker.name, live, "speaker"),
+            Ok(()) => {
+                tracing::info!(speaker = %speaker.name, live, "speaker");
+                applied.1 = Some(speaker.id.to_string());
+            }
             Err(e) => tracing::warn!(speaker = %speaker.name, "choose speaker: {e}"),
         }
     }
@@ -294,8 +335,9 @@ impl Drop for MicLevel {
     }
 }
 
-/// Listens to `microphone` (by name; `None`: the system's default) outside
-/// any call. A Mac's own capture, not WebRTC's, so it also works in a call.
+/// Listens to `microphone` (a [`Device::id`]; `None`: the system's default)
+/// outside any call. The system's own capture, not WebRTC's, so it also
+/// works in a call.
 /// Test instances read `CUBIE_FAKE_MIC` instead, if it's set.
 pub fn listen_to_mic(
     microphone: Option<String>,
@@ -388,17 +430,34 @@ mod tests {
 
     #[test]
     fn the_default_entries_are_not_devices() {
+        let mac = |i: usize, name: &str| (i, format!("index:{i}"), name.to_owned());
         let list = real(
             [
-                (0, "default (MacBook Pro Microphone)".to_owned()),
-                (1, "MacBook Pro Microphone".to_owned()),
-                (2, "Logitech BRIO".to_owned()),
-                (3, "Logitech BRIO".to_owned()),
+                mac(0, "default (MacBook Pro Microphone)"),
+                mac(1, "MacBook Pro Microphone"),
+                mac(2, "Logitech BRIO"),
+                mac(3, "Logitech BRIO"),
             ]
             .into_iter(),
         );
         let names: Vec<_> = list.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(names, ["MacBook Pro Microphone", "Logitech BRIO"]);
+        assert_eq!(list[1].id, "Logitech BRIO");
+    }
+
+    #[test]
+    fn devices_with_ids_keep_them_even_with_one_name() {
+        let win = |i: usize, id: &str, name: &str| (i, id.to_owned(), name.to_owned());
+        let list = real(
+            [
+                win(0, "{a}", "Default - Headset (USB)"),
+                win(1, "{a}", "Headset (USB)"),
+                win(2, "{b}", "Headset (USB)"),
+            ]
+            .into_iter(),
+        );
+        let ids: Vec<_> = list.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["{a}", "{b}"]);
     }
 
     #[test]
