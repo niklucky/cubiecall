@@ -713,8 +713,14 @@ impl Engine {
         if let Some(audio) = audio {
             // Blocks while the devices restart: off the UI thread. Changes
             // queue up in order, and each applies the latest choice.
+            let events = self.events.clone();
             self.tasks.spawn(async move {
-                let _ = tokio::task::spawn_blocking(move || devices::apply(&audio, true)).await;
+                let failed = tokio::task::spawn_blocking(move || devices::apply(&audio, true))
+                    .await
+                    .unwrap_or_default();
+                for failure in failed {
+                    let _ = events.send(Event::Error(failure)).await;
+                }
             });
         }
     }
@@ -843,11 +849,15 @@ impl Engine {
                         .map(|p| Arc::as_ptr(p) as *const () as usize)
                 };
                 let shown = sink(&preview);
+                // Another camera chosen while this one opens: it's not shown,
+                // and the chosen one opens instead (the loop below).
+                let choices = devices::camera_choices();
                 let ours = |s: &State| {
                     s.connection == connection
                         && s.camera_starting == Some(start)
                         && !s.camera_unwanted
                         && sink(&s.camera_preview) == shown
+                        && devices::camera_choices() == choices
                 };
                 let camera = camera::Camera::start(&room, preview, || ours(&state.lock()))
                     .await
@@ -2413,7 +2423,9 @@ async fn connect(
             prefer_hardware_processing: true,
         })?;
         // Before anything records or plays: then it's only a choice.
-        devices::apply(&audio, false);
+        for failure in devices::apply(&audio, false) {
+            tracing::warn!("{failure}");
+        }
         Some(audio)
     } else {
         tracing::warn!("CUBIE_NO_MIC set: no microphone, no speaker");
@@ -2460,9 +2472,18 @@ async fn connect(
         return Ok(());
     };
     // Chosen while it connected (nothing to change until now): it changes
-    // over. Already applied, this changes nothing.
+    // over before anything is sent. Already applied, this changes nothing.
     if let Some(audio) = audio.clone() {
-        tokio::task::spawn_blocking(move || devices::apply(&audio, true));
+        let failed = tokio::task::spawn_blocking(move || devices::apply(&audio, true))
+            .await
+            .unwrap_or_default();
+        for failure in failed {
+            let _ = events.send(Event::Error(failure)).await;
+        }
+        // Left meanwhile: leaving took the room and closes it.
+        if state.lock().connection != connection {
+            return Ok(());
+        }
     }
     // Others can ask this Mac to transcribe.
     if let Some(model) = can_transcribe {

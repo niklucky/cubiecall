@@ -17,7 +17,8 @@ use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFActivate, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_E_HW_MFT_FAILED_START_STREAMING,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
     MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_LOW_LATENCY,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
@@ -366,21 +367,24 @@ struct Mode {
 }
 
 /// The cameras connected now, by name: Media Foundation's ids change with
-/// the port a camera is plugged into. A second of the same name is told
-/// apart by its place among them ([`ids`]).
+/// the port a camera is plugged into. Cameras that share a name are told
+/// apart by that id instead ([`ids`]).
 pub(crate) fn list() -> Vec<crate::devices::Device> {
-    let names = || -> anyhow::Result<Vec<Option<String>>> {
+    let found = || -> anyhow::Result<Vec<(Option<String>, Option<String>)>> {
         let _com = Com::init()?;
         let _mf = MediaFoundation::start()?;
         // SAFETY: as in `Device::open`.
         let devices = unsafe { video_devices()? };
-        Ok(devices.iter().map(friendly_name).collect())
+        Ok(devices
+            .iter()
+            .map(|d| (friendly_name(d), link(d)))
+            .collect())
     };
-    match names() {
-        Ok(names) => ids(&names)
+    match found() {
+        Ok(found) => ids(&found)
             .into_iter()
-            .zip(names)
-            .filter_map(|(id, name)| Some(crate::devices::Device { id, name: name? }))
+            .zip(found)
+            .filter_map(|(id, (name, _))| Some(crate::devices::Device { id, name: name? }))
             .collect(),
         Err(e) => {
             tracing::warn!("list cameras: {e:#}");
@@ -389,21 +393,31 @@ pub(crate) fn list() -> Vec<crate::devices::Device> {
     }
 }
 
-/// Each camera's id: its name, and for the second of a name on, the name
-/// and which of them it is ("Integrated Camera #2").
-fn ids(names: &[Option<String>]) -> Vec<String> {
-    names
+/// The camera's id with Media Foundation, which changes with its port.
+fn link(activate: &IMFActivate) -> Option<String> {
+    string_attribute(
+        activate,
+        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+    )
+}
+
+/// Each camera's id (`found`: names and links): its name, or if another
+/// has that name too, its link (plugged in elsewhere, it's asked again).
+fn ids(found: &[(Option<String>, Option<String>)]) -> Vec<String> {
+    found
         .iter()
         .enumerate()
-        .map(|(at, name)| {
+        .map(|(at, (name, link))| {
             let name = name.as_deref().unwrap_or("");
-            match names[..at]
+            let shared = found
                 .iter()
-                .filter(|n| n.as_deref() == Some(name))
+                .filter(|(other, _)| other.as_deref() == Some(name))
                 .count()
-            {
-                0 => name.to_owned(),
-                before => format!("{name} #{}", before + 1),
+                > 1;
+            match link {
+                Some(link) if shared => link.clone(),
+                _ if shared => format!("{name} #{}", at + 1),
+                _ => name.to_owned(),
             }
         })
         .collect()
@@ -441,8 +455,11 @@ impl Device {
             let mut devices = video_devices()?;
             let at = camera
                 .and_then(|id| {
-                    let names: Vec<_> = devices.iter().map(friendly_name).collect();
-                    ids(&names).iter().position(|i| i == id)
+                    let found: Vec<_> = devices
+                        .iter()
+                        .map(|d| (friendly_name(d), link(d)))
+                        .collect();
+                    ids(&found).iter().position(|i| i == id)
                 })
                 .unwrap_or(0);
             anyhow::ensure!(at < devices.len(), "no camera found");

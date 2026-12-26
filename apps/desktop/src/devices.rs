@@ -21,7 +21,9 @@ use crate::assets::Icon;
 use crate::call::{Call, Camera, RoomRef, Status, Video};
 use crate::store::DeviceSettings;
 use crate::theme::{ACCENT, BG, SPEAKING, STAGE, TEXT, TEXT_DIM, TEXT_FAINT, white};
-use crate::ui::{Kind, Tone, avatar, button, icon, round_button, rounded_video, tooltip};
+use crate::ui::{
+    Kind, Tone, avatar, button, dimmed_button, icon, round_button, rounded_video, tooltip,
+};
 
 const WIDTH: f32 = 440.0;
 const HEIGHT: f32 = 740.0;
@@ -33,8 +35,9 @@ const METER: Duration = Duration::from_millis(33);
 
 /// What the window is for.
 enum Purpose {
-    /// Before a call: Join starts it.
-    Join(RoomRef),
+    /// Before a call: Join starts it, if the shell's check `.1` is still
+    /// the one under way.
+    Join(RoomRef, u64),
     /// In a call: each choice takes effect at once. Weak: the window
     /// closes when the call ends or waits on hold, and keeps nothing of it.
     Call(WeakEntity<Call>),
@@ -54,8 +57,23 @@ pub fn should_ask(settings: &DeviceSettings, now: &Devices) -> bool {
 }
 
 /// Before joining `room`: choose, look, then Join.
-pub fn open_before_call(room: RoomRef, lister: Option<Arc<Lister>>, cx: &mut App) {
-    open(Purpose::Join(room), lister, cx);
+pub fn open_before_call(room: RoomRef, lister: Option<Arc<Lister>>, attempt: u64, cx: &mut App) {
+    open(Purpose::Join(room, attempt), lister, cx);
+}
+
+/// The one before a call, if it's open, closes without joining.
+pub fn close_before_call(cx: &mut App) {
+    cx.defer(|cx| {
+        for handle in cx.windows() {
+            if let Some(window) = handle.downcast::<DeviceWindow>() {
+                let _ = window.update(cx, |this, window, _| {
+                    if this.joining() {
+                        window.remove_window();
+                    }
+                });
+            }
+        }
+    });
 }
 
 /// During `call`.
@@ -113,7 +131,7 @@ fn open_now(purpose: Purpose, lister: Option<Arc<Lister>>, cx: &mut App) {
             }
         }
     }
-    let joining = matches!(purpose, Purpose::Join(_));
+    let joining = matches!(purpose, Purpose::Join(..));
     let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -154,6 +172,8 @@ pub struct DeviceWindow {
     /// Your camera shown here only (before a call, or in one with the
     /// call's camera off).
     preview: Option<(Video, CameraPreview)>,
+    /// A preview turned off and still letting go of the camera.
+    releasing: Option<CameraPreview>,
     camera_error: Option<String>,
     meter: Option<MicLevel>,
     level: f32,
@@ -176,7 +196,7 @@ impl DeviceWindow {
         let choice = Shell::global(cx).read(cx).store.devices.choice();
         let mut subscriptions = Vec::new();
         let camera_on = match &purpose {
-            Purpose::Join(_) => {
+            Purpose::Join(..) => {
                 // Closed without joining: back to Home (a `--room` launch
                 // has none, and no windows would quit the app).
                 window.on_window_should_close(cx, |_, cx| {
@@ -228,6 +248,7 @@ impl DeviceWindow {
             choice,
             camera_on,
             preview: None,
+            releasing: None,
             camera_error: None,
             meter: None,
             level: 0.0,
@@ -245,7 +266,7 @@ impl DeviceWindow {
     }
 
     fn joining(&self) -> bool {
-        matches!(self.purpose, Purpose::Join(_))
+        matches!(self.purpose, Purpose::Join(..))
     }
 
     /// Lists now, then every [`RELIST`] while the window is open.
@@ -302,10 +323,15 @@ impl DeviceWindow {
     /// one chosen while the switch is on.
     fn show_camera(&mut self, cx: &mut Context<Self>) {
         // The next one opens once this one has let go of its camera.
-        let before = self.preview.take().map(|(_, preview)| preview);
+        let before = self.release_preview();
         self.camera_error = None;
         let calls_own = matches!(&self.purpose, Purpose::Call(_)) && self.camera_on;
         if !self.camera_on || calls_own {
+            // Off: it stops now, and whatever opens the camera next waits.
+            if let Some(before) = &before {
+                before.stop();
+            }
+            self.releasing = before;
             cx.notify();
             return;
         }
@@ -326,6 +352,15 @@ impl DeviceWindow {
         }));
         self.preview = Some((video, preview));
         cx.notify();
+    }
+
+    /// The preview shown, or the one still letting go of the camera: for
+    /// whatever opens it next to wait on.
+    fn release_preview(&mut self) -> Option<CameraPreview> {
+        let shown = self.preview.take().map(|(_, preview)| preview);
+        let releasing = self.releasing.take();
+        // Both: the shown one opened after the other let go.
+        shown.or(releasing)
     }
 
     /// The chosen microphone's level, for the meter.
@@ -395,13 +430,13 @@ impl DeviceWindow {
     fn call(&self) -> Option<Entity<Call>> {
         match &self.purpose {
             Purpose::Call(call) => call.upgrade(),
-            Purpose::Join(_) => None,
+            Purpose::Join(..) => None,
         }
     }
 
     fn toggle_camera(&mut self, cx: &mut Context<Self>) {
         match &self.purpose {
-            Purpose::Join(_) => {
+            Purpose::Join(..) => {
                 self.camera_on = !self.camera_on;
                 self.show_camera(cx);
             }
@@ -409,7 +444,7 @@ impl DeviceWindow {
             // it opens once the preview here has let go of the camera.
             Purpose::Call(call) => {
                 let call = call.clone();
-                let preview = self.preview.take().map(|(_, preview)| preview);
+                let preview = self.release_preview();
                 cx.spawn(async move |_, cx| {
                     if let Some(preview) = preview {
                         cx.background_spawn(async move { preview.wait() }).await;
@@ -454,15 +489,19 @@ impl DeviceWindow {
     }
 
     fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Purpose::Join(room) = &self.purpose else {
+        let Purpose::Join(room, attempt) = &self.purpose else {
             return;
         };
-        let room = room.clone();
+        // Not before what's connected is known: that's what's remembered.
+        if self.devices.is_none() {
+            return;
+        }
+        let (room, attempt) = (room.clone(), *attempt);
         let camera = self.camera_on;
         self.keep(cx);
         // The camera and microphone are the call's from here: it starts
         // once this window has let go of them (the shell stays busy).
-        let preview = self.preview.take().map(|(_, preview)| preview);
+        let preview = self.release_preview();
         let meter = self.meter.take();
         let lister = self.lister.clone();
         Shell::global(cx).update(cx, |_, cx| {
@@ -477,7 +516,9 @@ impl DeviceWindow {
                 })
                 .await;
                 let _ = shell.update(cx, |shell, cx| {
-                    shell.start_call_now(room, Some(camera), lister, cx)
+                    if shell.preflight_is(attempt) {
+                        shell.start_call_now(room, Some(camera), lister, cx)
+                    }
                 });
             })
             .detach();
@@ -777,10 +818,12 @@ impl Render for DeviceWindow {
                                 }),
                             ),
                         )
-                        .child(
+                        .child(if self.devices.is_some() {
                             button("join", "Join", Some(Icon::Phone), Kind::Primary, false)
-                                .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
-                        )
+                                .on_click(cx.listener(|this, _, window, cx| this.join(window, cx)))
+                        } else {
+                            dimmed_button("join", "Join", Some(Icon::Phone), Kind::Primary, false)
+                        })
                     })
                     .when(!joining, |el| {
                         el.child(

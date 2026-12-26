@@ -274,6 +274,9 @@ pub struct Shell {
     /// microphone and camera to use, or letting go of the preview's. Until
     /// it starts (or isn't joined after all), no other call does.
     checking_devices: bool,
+    /// Which check that is: one cancelled (or left behind by signing out)
+    /// starts nothing when it finishes.
+    preflight: u64,
     /// Someone to poke (room, account, name) once the call about to start
     /// is there: it may wait for the microphone and camera to be chosen.
     poke_after_join: Option<(String, String, String)>,
@@ -447,6 +450,12 @@ impl Shell {
     pub fn cancel_join(&mut self) {
         self.poke_after_join = None;
         self.checking_devices = false;
+        self.preflight += 1;
+    }
+
+    /// Whether the check `attempt` is still the one under way.
+    pub fn preflight_is(&self, attempt: u64) -> bool {
+        self.checking_devices && self.preflight == attempt
     }
 
     /// The call link for a room.
@@ -492,7 +501,8 @@ impl Shell {
         if self.store.devices.seen.is_none() {
             if devices::should_ask(&self.store.devices, &Default::default()) {
                 self.checking_devices = true;
-                devices::open_before_call(room, None, cx);
+                self.preflight += 1;
+                devices::open_before_call(room, None, self.preflight, cx);
                 return;
             }
             return self.start_call_now(room, None, None, cx);
@@ -500,6 +510,8 @@ impl Shell {
         // Listing opens the audio device module, which the call is about
         // to open anyway: it's handed on, so it opens once.
         self.checking_devices = true;
+        self.preflight += 1;
+        let attempt = self.preflight;
         cx.spawn(async move |shell, cx| {
             let (lister, now) = cx
                 .background_spawn(async move {
@@ -509,8 +521,11 @@ impl Shell {
                 })
                 .await;
             let _ = shell.update(cx, |shell, cx| {
+                if !shell.preflight_is(attempt) {
+                    return;
+                }
                 if devices::should_ask(&shell.store.devices, &now) {
-                    devices::open_before_call(room, Some(lister), cx);
+                    devices::open_before_call(room, Some(lister), attempt, cx);
                 } else {
                     shell.start_call_now(room, None, Some(lister), cx);
                 }
@@ -982,6 +997,7 @@ fn main() {
             naming: false,
             quitting: false,
             checking_devices: false,
+            preflight: 0,
             poke_after_join: None,
             save_soon: None,
         });

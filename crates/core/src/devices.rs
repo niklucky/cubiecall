@@ -11,7 +11,7 @@
 //! open none of them.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use livekit::PlatformAudio;
@@ -77,11 +77,24 @@ static CHOICE: Mutex<Choice> = Mutex::new(Choice {
     camera: None,
 });
 
+/// How many times another camera was chosen: a camera that started opening
+/// before the last change opens again as the one chosen now.
+static CAMERA_CHOICES: AtomicU64 = AtomicU64::new(0);
+
 /// Use these from now on: for every call's audio from its start, and for
 /// every camera as it opens. A call already going changes its sound with
-/// [`crate::Engine::use_chosen_devices`]; its camera, by starting it again.
+/// [`crate::Engine::use_chosen_devices`]; its camera, with
+/// [`crate::Engine::restart_camera`] (one still starting changes by itself).
 pub fn choose(choice: Choice) {
-    *CHOICE.lock() = choice;
+    let mut chosen = CHOICE.lock();
+    if chosen.camera != choice.camera {
+        CAMERA_CHOICES.fetch_add(1, Ordering::Relaxed);
+    }
+    *chosen = choice;
+}
+
+pub(crate) fn camera_choices() -> u64 {
+    CAMERA_CHOICES.load(Ordering::Relaxed)
 }
 
 pub fn chosen() -> Choice {
@@ -193,64 +206,81 @@ static APPLIED: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None
 
 /// Points `audio` at the chosen microphone and speaker. `live` while a
 /// call's sound runs: then only the one that changed is stopped, changed
-/// and started again. Blocks while it does.
-pub(crate) fn apply(audio: &PlatformAudio, live: bool) {
+/// and started again, and one that fails goes back to what it was. Blocks
+/// while it does. What failed, in words.
+pub(crate) fn apply(audio: &PlatformAudio, live: bool) -> Vec<String> {
     let mut applied = APPLIED.lock();
     if !live {
         *applied = (None, None);
     }
     let choice = chosen();
-    let mic = audio
-        .recording_devices()
-        .find(|d| match &choice.microphone {
-            Some(want) => key(d.id.as_str(), &d.name) == want,
-            None => d.index == 0,
-        })
-        .or_else(|| audio.recording_devices().next());
-    if let Some(mic) = mic
-        && applied.0.as_deref() != Some(mic.id.as_str())
-    {
-        let result = if live {
-            audio.switch_recording_device(&mic.id)
-        } else {
-            audio.set_recording_device(&mic.id)
-        };
-        match result {
-            Ok(()) => {
-                tracing::info!(microphone = %mic.name, live, "microphone");
-                applied.0 = Some(mic.id.to_string());
+    let mut failed = Vec::new();
+    // The same for both sides; their types differ.
+    macro_rules! side {
+        ($what:literal, $want:expr, $list:ident, $set:ident, $switch:ident, $applied:expr) => {{
+            let found = audio
+                .$list()
+                .find(|d| match $want {
+                    Some(want) => key(d.id.as_str(), &d.name) == want,
+                    None => d.index == 0,
+                })
+                .or_else(|| audio.$list().next());
+            if let Some(device) = found
+                && $applied.as_deref() != Some(device.id.as_str())
+            {
+                let result = if live {
+                    audio.$switch(&device.id)
+                } else {
+                    audio.$set(&device.id)
+                };
+                match result {
+                    Ok(()) => {
+                        tracing::info!(device = %device.name, live, $what);
+                        $applied = Some(device.id.to_string());
+                    }
+                    Err(e) => {
+                        tracing::warn!(device = %device.name, "choose {}: {e}", $what);
+                        failed.push(format!("{} {} didn't start: {e}", $what, device.name));
+                        // The one before, if it's still here; else unknown,
+                        // so the next choice is applied whatever it is.
+                        let before = $applied
+                            .take()
+                            .filter(|_| live)
+                            .and_then(|id| audio.$list().find(|d| d.id.as_str() == id));
+                        if let Some(before) = before
+                            && audio.$switch(&before.id).is_ok()
+                        {
+                            $applied = Some(before.id.to_string());
+                        }
+                    }
+                }
             }
-            Err(e) => tracing::warn!(microphone = %mic.name, "choose microphone: {e}"),
-        }
+        }};
     }
-    let speaker = audio
-        .playout_devices()
-        .find(|d| match &choice.speaker {
-            Some(want) => key(d.id.as_str(), &d.name) == want,
-            None => d.index == 0,
-        })
-        .or_else(|| audio.playout_devices().next());
-    if let Some(speaker) = speaker
-        && applied.1.as_deref() != Some(speaker.id.as_str())
-    {
-        let result = if live {
-            audio.switch_playout_device(&speaker.id)
-        } else {
-            audio.set_playout_device(&speaker.id)
-        };
-        match result {
-            Ok(()) => {
-                tracing::info!(speaker = %speaker.name, live, "speaker");
-                applied.1 = Some(speaker.id.to_string());
-            }
-            Err(e) => tracing::warn!(speaker = %speaker.name, "choose speaker: {e}"),
-        }
-    }
+    side!(
+        "microphone",
+        &choice.microphone,
+        recording_devices,
+        set_recording_device,
+        switch_recording_device,
+        applied.0
+    );
+    side!(
+        "speaker",
+        &choice.speaker,
+        playout_devices,
+        set_playout_device,
+        switch_playout_device,
+        applied.1
+    );
+    failed
 }
 
 /// How long [`CameraPreview::wait`] and [`MicLevel::wait`] wait for the
-/// device to be let go. Longer only while access is still being asked.
-const RELEASE_WAIT: Duration = Duration::from_secs(2);
+/// device to be let go: a camera that's still opening finishes first, and
+/// on Windows that may take ten seconds (its first frame). Longer only
+/// while access is still being asked.
+const RELEASE_WAIT: Duration = Duration::from_secs(12);
 
 /// Ends when its thread does: it holds the other end.
 type Done = std::sync::mpsc::Receiver<()>;
@@ -269,6 +299,11 @@ pub struct CameraPreview {
 }
 
 impl CameraPreview {
+    /// Turns the camera off, now; [`CameraPreview::wait`] until it is.
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
     /// Turns the camera off and blocks until it's let go (a frame or two),
     /// so something else can open it.
     pub fn wait(mut self) {
@@ -445,7 +480,13 @@ fn meter(microphone: Option<String>, out: &AtomicU32, stop: &AtomicBool) -> anyh
                 out.store(shown.to_bits(), Ordering::Relaxed);
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => break,
+            // A test's recording ends; a microphone stops only on failure
+            // (unplugged, say).
+            Err(_) if fake => break,
+            Err(_) => {
+                out.store(0f32.to_bits(), Ordering::Relaxed);
+                anyhow::bail!("The microphone stopped. Is it still connected?");
+            }
         }
     }
     stop_flag.store(true, Ordering::Relaxed);

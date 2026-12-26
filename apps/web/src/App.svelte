@@ -14,6 +14,7 @@
     DisconnectReason,
     Room,
     RoomEvent,
+    ConnectionState,
     Track,
     type RemoteTrack,
     type VideoCodec,
@@ -190,7 +191,9 @@
       // that speaker from its first sound, and a camera turned on later
       // opens as that one.
       const list = await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? [];
-      const speaker = canChooseSpeaker ? connected(list, 'audiooutput', chosenDevice('audiooutput')) : '';
+      // Hidden until the microphone is allowed, the one chosen may still be
+      // here: tried anyway, as each voice's element is routed to it.
+      const speaker = canChooseSpeaker ? connected(list, 'audiooutput', chosenDevice('audiooutput')) || chosenDevice('audiooutput') : '';
       const camera = options.videoDeviceId || connected(list, 'videoinput', chosenDevice('videoinput'));
       const microphone = options.audioDeviceId || connected(list, 'audioinput', chosenDevice('audioinput'));
       const r = new Room({
@@ -206,7 +209,7 @@
       // Lets headless tests inspect the call over the DevTools protocol.
       if (import.meta.env.DEV) Object.assign(window, { cubieRoom: r });
       r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-        if (track.kind === Track.Kind.Audio) document.body.appendChild(track.attach());
+        if (track.kind === Track.Kind.Audio) void playThrough(r, track, speaker);
         refresh();
       })
         .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
@@ -313,6 +316,22 @@
     }
   }
 
+  /** A voice, through the speaker in use (or `speaker`, chosen before):
+   *  its element is routed first, so no sound comes out of another one.
+   *  Attached, it follows the speaker as it changes. */
+  async function playThrough(r: Room, track: RemoteTrack, speaker: string) {
+    const element = document.createElement('audio');
+    const sink = r.getActiveDevice('audiooutput') || speaker;
+    if (sink && sink !== 'default' && 'setSinkId' in element) {
+      await (element as HTMLAudioElement & { setSinkId(id: string): Promise<void> }).setSinkId(sink).catch(() => {});
+    }
+    // Gone meanwhile (unsubscribed, or the call left): nothing to play.
+    const subscribed = [...r.remoteParticipants.values()]
+      .some((p) => [...p.trackPublications.values()].some((pub) => pub.track === track));
+    if (r.state === ConnectionState.Disconnected || !subscribed) return;
+    document.body.appendChild(track.attach(element));
+  }
+
   /** The microphone and speaker this browser chose last time, once it shows
    *  them (after the microphone is allowed); the camera came from the lobby. */
   async function useChosen(r: Room) {
@@ -365,9 +384,9 @@
     videoinput: { label: 'Camera', icon: 'video', none: 'Turn your camera on to choose one.' },
     audiooutput: { label: 'Speaker', icon: 'volume', none: 'Your speakers show once your microphone is allowed.' },
   };
-  // How loud the microphone is, while Settings are open: a copy of it, so
-  // the call's own track is left alone. Its audio context starts in the
-  // click that opens Settings: Safari starts one only in a click.
+  // How loud the microphone is, while Settings are open. Its audio context
+  // starts in the click that opens Settings: Safari starts one only in a
+  // click.
   let meterAudio: AudioContext | undefined;
   function wakeMeter() {
     try {
@@ -387,8 +406,9 @@
     const track = panel === 'settings' && micOn ? room?.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack : undefined;
     const context = meterAudio;
     if (!track || !context) return;
-    const copy = track.mediaStreamTrack.clone();
-    const source = context.createMediaStreamSource(new MediaStream([copy]));
+    // The call's own track, not a copy: a copy would hold the old
+    // microphone open while it switches (Safari can't open both).
+    const source = context.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
     const analyser = context.createAnalyser();
     analyser.fftSize = 1024;
     source.connect(analyser);
@@ -399,7 +419,7 @@
       const db = 10 * Math.log10(Math.max(power, 1e-12));
       micLevel = Math.min(1, Math.max(0, (db + 60) / 60));
     }, 80);
-    return () => { clearInterval(timer); source.disconnect(); copy.stop(); micLevel = 0; };
+    return () => { clearInterval(timer); source.disconnect(); micLevel = 0; };
   });
   $effect(() => {
     if (panel !== 'settings') return;

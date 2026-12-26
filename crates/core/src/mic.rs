@@ -202,6 +202,7 @@ mod win {
     use std::time::Duration;
 
     use anyhow::Context as _;
+    use parking_lot::Mutex;
     use windows::Win32::Media::MediaFoundation::{
         IMFMediaSource, IMFSample, IMFSourceReader, MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME,
         MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_AUDCAP_ENDPOINT_ID,
@@ -220,28 +221,49 @@ mod win {
     /// How long opening may take before it counts as failed.
     const OPEN_WAIT: Duration = Duration::from_secs(5);
 
-    /// How long dropping [`Capture`] waits for the device to be let go.
+    /// How long dropping [`Capture`] waits for the device to be let go,
+    /// before it shuts the device down under a read that's stuck (which
+    /// makes the read return), and then again.
     const STOP_WAIT: Duration = Duration::from_millis(500);
+
+    /// The source, for [`Capture`]'s drop to shut down from another thread.
+    /// Media Foundation's objects are free-threaded, as in `camera_win`.
+    struct Stuck(IMFMediaSource);
+    // SAFETY: see above; only `Shutdown` is called on it, under the lock.
+    unsafe impl Send for Stuck {}
+
+    type Unblock = Arc<Mutex<Option<Stuck>>>;
 
     /// Capture runs while it's held. Dropped, it waits (briefly) for the
     /// thread to let go of the device after the read under way (~10 ms).
     struct Capture {
         stop: Arc<AtomicBool>,
+        unblock: Unblock,
         done: std::sync::mpsc::Receiver<()>,
     }
 
     impl Drop for Capture {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::Relaxed);
+            if self.done.recv_timeout(STOP_WAIT).is_ok() {
+                return;
+            }
+            if let Some(stuck) = self.unblock.lock().as_ref() {
+                tracing::warn!("microphone read stuck: shutting it down");
+                // SAFETY: a live source; see `Stuck`.
+                let _ = unsafe { stuck.0.Shutdown() };
+            }
             let _ = self.done.recv_timeout(STOP_WAIT);
         }
     }
 
-    /// Shuts the device down however the thread ends.
-    struct Shutdown(IMFMediaSource);
+    /// Shuts the device down however the thread ends, and takes it from
+    /// [`Capture`]'s reach first.
+    struct Shutdown(IMFMediaSource, Unblock);
 
     impl Drop for Shutdown {
         fn drop(&mut self) {
+            self.1.lock().take();
             // SAFETY: a source we created; shutting it down twice only errs.
             let _ = unsafe { self.0.Shutdown() };
         }
@@ -263,17 +285,23 @@ mod win {
         let (ready_tx, ready) = std::sync::mpsc::sync_channel::<anyhow::Result<()>>(1);
         let (wanted, stopping) = (microphone.map(str::to_owned), stop.clone());
         let (finished, done) = std::sync::mpsc::channel::<()>();
+        let unblock = Unblock::default();
+        let slot = unblock.clone();
         std::thread::Builder::new()
             .name("mic-capture".into())
             .spawn(move || {
                 let _finished = finished;
-                let result = capture(wanted.as_deref(), &frames, &stopping, &ready_tx);
+                let result = capture(wanted.as_deref(), &frames, &stopping, &ready_tx, slot);
                 if let Err(e) = result {
                     let _ = ready_tx.try_send(Err(e));
                 }
             })?;
         match ready.recv_timeout(OPEN_WAIT) {
-            Ok(Ok(())) => Ok(Box::new(Capture { stop, done })),
+            Ok(Ok(())) => Ok(Box::new(Capture {
+                stop,
+                unblock,
+                done,
+            })),
             Ok(Err(e)) => Err(e),
             Err(_) => {
                 stop.store(true, Ordering::Relaxed);
@@ -287,12 +315,13 @@ mod win {
         frames: &SyncSender<Vec<f32>>,
         stop: &AtomicBool,
         ready: &SyncSender<anyhow::Result<()>>,
+        unblock: Unblock,
     ) -> anyhow::Result<()> {
         let _com = Com::init()?;
         let _mf = MediaFoundation::start()?;
         // SAFETY: COM and Media Foundation are started on this thread, which
         // owns every object made here until it ends.
-        let (reader, _source, format) = unsafe { reader(wanted)? };
+        let (reader, _source, format) = unsafe { reader(wanted, unblock)? };
         let _ = ready.try_send(Ok(()));
         while !stop.load(Ordering::Relaxed) {
             let mut flags = 0u32;
@@ -321,7 +350,10 @@ mod win {
     ///
     /// # Safety
     /// COM and Media Foundation are started on this thread.
-    unsafe fn reader(wanted: Option<&str>) -> anyhow::Result<(IMFSourceReader, Shutdown, Format)> {
+    unsafe fn reader(
+        wanted: Option<&str>,
+        unblock: Unblock,
+    ) -> anyhow::Result<(IMFSourceReader, Shutdown, Format)> {
         unsafe {
             let mut attributes = None;
             MFCreateAttributes(&mut attributes, 2).context("device attributes")?;
@@ -352,7 +384,8 @@ mod win {
                     MFCreateDeviceSource(&attributes).context("open the microphone")?
                 }
             };
-            let source = Shutdown(source);
+            *unblock.lock() = Some(Stuck(source.clone()));
+            let source = Shutdown(source, unblock);
             let reader = MFCreateSourceReaderFromMediaSource(&source.0, None)
                 .context("start the microphone")?;
             let float = MFCreateMediaType()?;
