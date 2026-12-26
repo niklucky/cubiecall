@@ -177,9 +177,11 @@ impl SignInWindow {
             return;
         }
         self.error = "".into();
-        let server = Shell::global(cx).read(cx).args.server.clone();
+        let shell = Shell::global(cx).read(cx);
+        let server = shell.args.server.clone();
+        let invite = shell.auth_attempt.invite();
         self.working = Some(cx.spawn_in(window, async move |this, cx| {
-            let sent = auth::request_code(&server, &email).await;
+            let sent = auth::request_code(&server, &email, invite.as_deref()).await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.working = None;
                 match sent {

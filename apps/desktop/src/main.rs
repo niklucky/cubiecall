@@ -23,6 +23,7 @@ mod geometry;
 mod handle;
 mod home;
 mod keys;
+mod links;
 #[cfg(target_os = "macos")]
 mod menus;
 mod models;
@@ -213,19 +214,6 @@ pub(crate) fn default_name() -> String {
         .unwrap_or_else(|_| "desktop".into())
 }
 
-/// The room in a call link: `cubie://join/<room>`.
-fn room_from_link(url: &str) -> Option<String> {
-    let (scheme, path) = url.split_once("://")?;
-    if !matches!(scheme, "cubie" | "quipcall") {
-        return None;
-    }
-    let room = path
-        .strip_prefix("join/")
-        .or_else(|| path.strip_prefix("open/"))?;
-    let room = room.split(['/', '?', '#']).next()?;
-    cubie_protocol::is_valid_room_id(room).then(|| room.to_owned())
-}
-
 fn usage() -> ! {
     eprintln!(
         "usage: cubie-desktop [--server URL] [--reserve URL] [--web URL] [--name NAME] [--room ROOM] [--camera] [--regular]"
@@ -240,7 +228,9 @@ pub struct Shell {
     pub auth_attempt: auth::SignInAttempt,
     pub auth_message: String,
     /// The call a link asked for, joined once signed in and named.
-    pending_room: Option<String>,
+    pending_link: Option<links::PendingLink>,
+    /// A link is being looked up or asked about (`links.rs`).
+    opening_link: bool,
     pub args: Args,
     pub store: Store,
     call: Option<(Entity<Call>, Subscription)>,
@@ -303,14 +293,15 @@ impl Shell {
     }
 
     /// Join the room of a call link someone sent.
-    pub fn join_link(&mut self, id: String, cx: &mut Context<Self>) {
+    /// `name`: what the server calls it, for a room not saved here.
+    pub fn join_link(&mut self, id: String, name: Option<String>, cx: &mut Context<Self>) {
         if self.in_call() {
             tracing::info!("ignoring link to {id}: already in a call");
             return;
         }
         let saved = self.store.rooms.iter().find(|r| r.id == id);
         let room = RoomRef {
-            name: saved.map_or_else(|| "Call".into(), |r| r.name.clone()),
+            name: saved.map_or_else(|| name.unwrap_or_else(|| "Call".into()), |r| r.name.clone()),
             one_time: saved.is_none(),
             id,
         };
@@ -849,7 +840,8 @@ fn main() {
     let app = gpui_platform::application()
         .with_assets(assets::Assets)
         .with_quit_mode(gpui::QuitMode::Explicit);
-    // Call links (`cubie://join/<room>`) arrive here, before or after launch.
+    // Call links (`cubie://join/<room>`, `cubie://invite/<token>`) arrive
+    // here, before or after launch.
     let (links_tx, links) = async_channel::unbounded::<String>();
     app.on_open_urls(move |urls| {
         for url in urls {
@@ -874,7 +866,8 @@ fn main() {
             room_creation: auth::PendingOperation::default(),
             auth_attempt: auth::SignInAttempt::default(),
             auth_message: String::new(),
-            pending_room: None,
+            pending_link: None,
+            opening_link: false,
             args,
             store,
             call: None,
@@ -937,17 +930,13 @@ fn main() {
 
         cx.spawn(async move |cx| {
             while let Ok(url) = links.recv().await {
-                match room_from_link(&url) {
-                    Some(room) => cx.update(|cx| {
-                        Shell::global(cx).update(cx, |s, cx| {
-                            if s.in_call() {
-                                return;
-                            }
-                            s.join_link(room, cx);
-                        })
-                    }),
-                    None => tracing::warn!("not a call link: {url}"),
-                }
+                cx.update(|cx| {
+                    Shell::global(cx).update(cx, |s, cx| match s.find_link(&url) {
+                        // From another app or a page: ask first.
+                        Some(link) => s.open_link(link, true, cx),
+                        None => tracing::warn!("not a call link: {url}"),
+                    })
+                });
             }
         })
         .detach();
@@ -962,8 +951,6 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::room_from_link;
-
     // The snapshot feature enables GPUI's test executor.
     #[cfg(feature = "snapshot")]
     #[gpui::test]
@@ -1016,26 +1003,5 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(elapsed >= Duration::from_secs(3));
         assert!(elapsed < Duration::from_secs(6), "quit took {elapsed:?}");
-    }
-
-    #[test]
-    fn call_links() {
-        let room = |url| room_from_link(url);
-        assert_eq!(
-            room("cubie://join/quick-1a2b3c4d").as_deref(),
-            Some("quick-1a2b3c4d")
-        );
-        assert_eq!(
-            room("cubie://join/room-1-ab12/").as_deref(),
-            Some("room-1-ab12")
-        );
-        assert_eq!(room("cubie://join/spike?x=1").as_deref(), Some("spike"));
-        assert_eq!(room("cubie://open/spike").as_deref(), Some("spike"));
-        assert_eq!(room("quipcall://join/spike").as_deref(), Some("spike"));
-        assert_eq!(room("quipcall://open/spike").as_deref(), Some("spike"));
-        assert_eq!(room("cubie://open/"), None);
-        assert_eq!(room("cubie://join/"), None);
-        assert_eq!(room("cubie://join/a%20b"), None);
-        assert_eq!(room("https://cubiecall.com/?room=spike"), None);
     }
 }

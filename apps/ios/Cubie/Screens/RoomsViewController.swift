@@ -20,10 +20,17 @@ final class RoomsViewController: ListViewController, UISearchResultsUpdating {
         super.viewDidLoad()
         title = "Rooms"
         tableView.register(UITableViewCell.self, forCellReuseIdentifier: "room")
-        navigationItem.rightBarButtonItem = UIBarButtonItem(
-            systemItem: .add,
-            primaryAction: UIAction { [weak self] _ in self?.newRoom() }
-        )
+        navigationItem.rightBarButtonItems = [
+            UIBarButtonItem(
+                systemItem: .add,
+                primaryAction: UIAction { [weak self] _ in self?.newRoom() }
+            ),
+            UIBarButtonItem(
+                title: "Join with a Link",
+                image: UIImage(systemName: "link"),
+                primaryAction: UIAction { [weak self] _ in self?.joinWithLink() }
+            ),
+        ]
         let search = UISearchController(searchResultsController: nil)
         search.searchResultsUpdater = self
         search.obscuresBackgroundDuringPresentation = false
@@ -114,6 +121,34 @@ final class RoomsViewController: ListViewController, UISearchResultsUpdating {
                     self?.say(error.shown)
                 }
             }
+        })
+        present(alert, animated: true)
+    }
+
+    /// A link someone sent: paste it (alone, or the message it came in).
+    private func joinWithLink() {
+        let alert = UIAlertController(
+            title: "Join with a Link",
+            message: "Paste the link to a Cubie call.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { field in
+            field.placeholder = "Link"
+            field.keyboardType = .URL
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+            field.clearButtonMode = .whileEditing
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Join", style: .default) { [weak self, weak alert] _ in
+            guard let self else { return }
+            let text = alert?.textFields?.first?.text ?? ""
+            guard let link = AppEnv.shared.client.findLink(text: text) else {
+                self.say("That isn’t a link to a Cubie call.")
+                return
+            }
+            // You pasted it and pressed Join: that's the yes.
+            SceneDelegate.go(to: link, asking: false, from: self)
         })
         present(alert, animated: true)
     }

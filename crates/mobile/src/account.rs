@@ -93,7 +93,7 @@ struct State {
 #[derive(uniffi::Object)]
 pub struct Client {
     pub(crate) server: String,
-    web: String,
+    pub(crate) web: String,
     state: Mutex<State>,
     pub(crate) store: Arc<Store>,
 }
@@ -219,18 +219,22 @@ impl Client {
     }
 
     /// Start signing in: the server emails a 6-digit code to `email`. An
-    /// address without an account is an error that says so (the app can't
-    /// register one). Then [`Client::sign_in_code`] with what the person
-    /// types.
-    pub async fn sign_in_start(&self, email: String) -> Result<(), AppError> {
-        let sent = request(
-            &self.server,
-            None,
-            "/auth/request",
-            Some(json!({"email": email.trim(), "app": true})),
-            "POST",
-        )
-        .await?;
+    /// address without an account is an error that says so, unless `invite`
+    /// is a private room's invitation ([`Link::Invite`]), which lets someone
+    /// new make their account. Then [`Client::sign_in_code`] with what the
+    /// person types.
+    ///
+    /// [`Link::Invite`]: crate::Link::Invite
+    pub async fn sign_in_start(
+        &self,
+        email: String,
+        invite: Option<String>,
+    ) -> Result<(), AppError> {
+        let mut body = json!({"email": email.trim(), "app": true});
+        if let Some(invite) = invite {
+            body["invite"] = json!(invite);
+        }
+        let sent = request(&self.server, None, "/auth/request", Some(body), "POST").await?;
         let id = sent["id"]
             .as_str()
             .ok_or_else(|| anyhow::anyhow!("The server's sign-in answer makes no sense"))?
@@ -357,7 +361,7 @@ impl Client {
 
     /// A request as you. If the server says the session has ended, it's
     /// forgotten: the app goes back to signing in.
-    async fn authorized(
+    pub(crate) async fn authorized(
         &self,
         path: &str,
         body: Option<Value>,

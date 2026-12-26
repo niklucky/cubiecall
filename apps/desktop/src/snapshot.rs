@@ -49,7 +49,12 @@
 //!   on the active window), `invite` (Invite modal for the call's room),
 //!   `poke-away` (pokes the first person who stepped away from the call),
 //!   `poke-join` / `poke-no` (answers a poke: join that call while this one
-//!   waits, or not now), `leave-waiting` (leaves the call on hold).
+//!   waits, or not now), `leave-waiting` (leaves the call on hold),
+//!   `open-url=<url>` (as if another app or a page opened that link),
+//!   `paste-link=<text>` (opens Home's Join with a link and types it there),
+//!   `join-pasted` (presses its Join), `prompt-answer=<n>` (presses button
+//!   `n`, from 0, of the question the app asks: with a script running,
+//!   questions such as "Join …?" go to the log, not the screen).
 
 use std::time::Duration;
 
@@ -150,6 +155,26 @@ fn act(action: &str, cx: &mut App) {
             })
             .unwrap_or_else(|| "000000".to_owned());
         crate::sign_in::script_code(&code, cx);
+        return;
+    }
+    if let Some(url) = action.strip_prefix("open-url=") {
+        let url = url.to_owned();
+        Shell::global(cx).update(cx, |s, cx| match s.find_link(&url) {
+            Some(link) => s.open_link(link, true, cx),
+            None => tracing::warn!("script: not a call link: {url}"),
+        });
+        return;
+    }
+    if let Some(text) = action.strip_prefix("paste-link=") {
+        crate::home::script_paste_link(text, cx);
+        return;
+    }
+    if action == "join-pasted" {
+        crate::home::script_join_pasted(cx);
+        return;
+    }
+    if let Some(n) = action.strip_prefix("prompt-answer=") {
+        crate::links::script::answer(n.parse().unwrap_or(0));
         return;
     }
     if let Some(name) = action.strip_prefix("name=") {

@@ -1,0 +1,7 @@
+## Call links open the Cubie app
+
+When someone sends you a link to a call and you have Cubie on your Mac or iPhone, the joining page offers **Open in the Cubie app**. Once the app has opened a link in your browser, the next ones open there by themselves; **Join in the browser instead** is always one click away. The app says which call it is and asks before joining, since your microphone turns on when you join.
+
+## Join with a link in the app
+
+Got a link in a message? Press the link button next to **+** on the Mac's Home, or **Join with a Link** in the iPhone's Rooms, and paste it, on its own or with the message around it. Links to private rooms work too: the app takes the invitation, and someone new to Cubie can make their account with it right in the app.

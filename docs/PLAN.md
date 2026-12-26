@@ -298,7 +298,8 @@ Set to the least we think can work. We raise a line only when a real call hits i
 - [ ] Files in a room. *The same question, plus where they're stored; the Mac's Files tab is an empty state today.*
 - [ ] Recordings in a room's history as something to play. *They stay on the recorder's Mac until uploading exists (Later).*
 - [ ] Create, rename and close rooms; quick calls; share sheets
-- [ ] Room links open the app: `cubie://` (built; a link asks "Join This Call?" first, since any app or page can open one and joining turns the microphone on) and https://cubiecall.com links
+- [x] ~~Room links open the app: `cubie://`, a link pasted into Rooms (**Join with a Link**), and private rooms' invitations (taken in the app, and someone new makes their account with one)~~ *A link from elsewhere asks "Join “…”?" first, since any app or page can open one and joining turns the microphone on; the server says first why a link can't get you in. The Mac does the same (Home's link button).*
+- [ ] https://cubiecall.com links open the app (universal links): built (`Cubie.entitlements`, and `CUBIE_IOS_APP_ID` makes nginx serve the association). To do: set `CUBIE_IOS_APP_ID` for production, `make deploy`, and try a TestFlight build on a phone.
 - [ ] Call history on the phone; your name; offline and error states
 - [ ] Session lifecycle as on the Mac: expired sessions return to sign-in from anywhere (built for the list and for joining)
 
@@ -363,7 +364,7 @@ Friends on Windows call the Mac users: the same app on GPUI's DirectX 11 backend
 - [ ] Check on a real Windows 10 and 11 machine: sign in, a call with a Mac with video both ways, the widget dragged with bubbles riding on it, a share, two displays at different scales, then memory and CPU (`video_win.rs` copies every frame; measure before optimising)
 - [ ] Clicks through the widget's clear parts. *On the Mac they reach the app underneath; on Windows the space between the pill and its cards takes them. Needs the widget to hand the platform the shapes it draws, for a window region.*
 - [ ] Hold to talk on Windows looks at the keys every 50 ms, and at the bit that says one went down since the last look. *A low-level keyboard hook would see every press, but in an unsigned exe it looks like a keylogger to antivirus heuristics; revisit with code signing.*
-- [ ] Recording (AVAssetWriter on the Mac; Windows hides Record and shows who records), call links (`cubie://`), updates (testers download again for now), code signing (Azure Trusted Signing)
+- [ ] Recording (AVAssetWriter on the Mac; Windows hides Record and shows who records), call links (`cubie://`: registered per user at launch and handed to the running app; pasting a link into Home works already), updates (testers download again for now), code signing (Azure Trusted Signing)
 
 **Done when:** a friend on Windows installs it from the download page and spends a call with Mac users seeing and hearing each other.
 

@@ -5,7 +5,7 @@ section: Start here
 order: 3
 ---
 
-A link to a call opens in your browser, so you don't need the app. For a quick call, or a room that's open to anyone with its link, you don't need an account either. A [private room](#private-rooms) asks you to sign in.
+A link to a call opens in your browser, so you don't need the app. For a quick call, or a room that's open to anyone with its link, you don't need an account either. A [private room](#private-rooms) asks you to sign in. With Cubie on your Mac or iPhone, you can [join in the app](#in-the-app) instead.
 
 ## From a link
 
@@ -28,6 +28,21 @@ If you're signed in to a different account that can't access the room, use **Use
 If the owner shared the invitation link with you separately, Cubie asks you to verify your email with a six-digit code. When the invitation names an address, Cubie fills it in for you. Both kinds of invitation can create a Cubie account for you when you first join.
 
 Opening a private room's link without an invitation shows "You need an invitation". Ask the room's owner for one.
+
+## In the app
+
+On a Mac or an iPhone, the joining page has **Open in the Cubie app** under **Join call**. Your browser may ask whether to open Cubie: choose **Open**. Cubie says which call the link is for and asks before joining, because your microphone turns on when you join. The app needs your Cubie account; without one, join in the browser.
+
+Once the app has opened a link in your browser, the next links open in the app by themselves. To stay in the browser, press **Join in the browser instead**; the page then offers the button again next time.
+
+On an iPhone with Cubie installed, tapping a link in Messages, Mail or another app can open Cubie straight away.
+
+You can also paste a link into the app:
+
+- **Mac**: on Home, press the link button next to **+**, paste the link and press **Join**.
+- **iPhone**: in **Rooms**, tap the link button, paste the link and tap **Join**.
+
+The link can be on its own or inside the message it came in. A private room's invitation works the same way: the app takes it, and if you're new to Cubie you can make your account with it when you sign in.
 
 ## In the call, in a browser
 
