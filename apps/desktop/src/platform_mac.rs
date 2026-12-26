@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use gpui::{
-    App, AsyncApp, Context, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions,
+    App, AsyncApp, Context, EntityId, Size, WeakEntity, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowOptions,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -554,32 +554,32 @@ pub fn resize_with<V: 'static>(
             return;
         }
         set_frame(&ns, size, &mask, anchor, Some(&gpui_view));
-        let number = ns.windowNumber();
         // Not kept alive by the waits below.
         drop((ns, gpui_view));
         if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
             place_now(placements);
         }
-        redraw_after_resize(view, number, cx).await;
+        redraw_after_resize(view, cx).await;
     })
     .detach();
 }
 
 thread_local! {
-    /// Resizes so far, by window number: only the latest resize of a window
-    /// draws it again afterwards.
-    static RESIZES: RefCell<HashMap<isize, u64>> = RefCell::new(HashMap::new());
+    /// The latest resize of each view, numbered across all views: only the
+    /// latest resize of a view draws it again afterwards.
+    static RESIZES: RefCell<(u64, HashMap<EntityId, u64>)> = RefCell::new((0, HashMap::new()));
 }
 
 /// Draw the view again after a resize: see [`REDRAW_AFTER_RESIZE`]. A newer
-/// resize of the same window takes over.
-async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, number: isize, cx: &mut AsyncApp) {
-    let latest = |n| RESIZES.with(|r| r.borrow().get(&number) == Some(&n));
+/// resize of the same view takes over.
+async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, cx: &mut AsyncApp) {
+    let id = view.entity_id();
+    let latest = |n| RESIZES.with(|r| r.borrow().1.get(&id) == Some(&n));
     let mine = RESIZES.with(|r| {
-        let mut r = r.borrow_mut();
-        let n = r.entry(number).or_default();
-        *n += 1;
-        *n
+        let (count, latest) = &mut *r.borrow_mut();
+        *count += 1;
+        latest.insert(id, *count);
+        *count
     });
     for wait in REDRAW_AFTER_RESIZE {
         cx.background_executor().timer(wait).await;
@@ -591,7 +591,7 @@ async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, number: isize, cx:
         }
     }
     if latest(mine) {
-        RESIZES.with(|r| r.borrow_mut().remove(&number));
+        RESIZES.with(|r| r.borrow_mut().1.remove(&id));
     }
 }
 
@@ -682,12 +682,11 @@ pub fn move_with<V: 'static>(
             );
             pin_stale_frame(&gpui_view, ns.frame(), target);
             ns.setFrame_display(target, true);
-            let number = ns.windowNumber();
             drop((ns, gpui_view));
             if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
                 place_now(placements);
             }
-            redraw_after_resize(view, number, cx).await;
+            redraw_after_resize(view, cx).await;
         }
     })
     .detach();
