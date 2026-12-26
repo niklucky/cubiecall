@@ -258,6 +258,9 @@ pub struct Shell {
     /// Signed in with an account that has no name yet: Home waits for
     /// "What should people call you?".
     naming: bool,
+    /// The session that last expired, until the sign-in it opened ends: a
+    /// link that was on its way with it goes on once signed in again.
+    expired_session: Option<String>,
     quitting: bool,
 }
 
@@ -879,6 +882,7 @@ fn main() {
             home: None,
             home_pending: false,
             naming: false,
+            expired_session: None,
             quitting: false,
             save_soon: None,
         });

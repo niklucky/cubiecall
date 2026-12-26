@@ -59,6 +59,8 @@ impl Shell {
             if !pinned {
                 self.pending_link = Some(PendingLink { link, ask });
             }
+            // The question may have been closed: it's what goes on to it.
+            cx.defer(crate::onboarding::open_first_run);
             return;
         }
         if self.args.session.is_none() {
@@ -112,8 +114,11 @@ impl Shell {
         expired: bool,
         cx: &mut Context<Self>,
     ) {
-        // The session expired: the link goes on once signed in again.
-        if expired && (self.expire_session(session.as_deref(), cx) || self.expired_meanwhile()) {
+        // The session expired (this answer says so, or another request
+        // found out first): the link goes on once signed in again.
+        if (expired && self.expire_session(session.as_deref(), cx))
+            || self.expired_meanwhile(session.as_deref())
+        {
             self.opening_link = false;
             self.sign_in_for(PendingLink { link, ask }, cx);
             return;
@@ -194,8 +199,9 @@ impl Shell {
                 // to, is still there to take once signed in again. Whether
                 // this answer or another request found out first; not after
                 // a sign-out or another account, though.
-                if room.as_ref().is_err_and(auth::unauthorized)
-                    && (s.expire_session(session.as_deref(), cx) || s.expired_meanwhile())
+                if (room.as_ref().is_err_and(auth::unauthorized)
+                    && s.expire_session(session.as_deref(), cx))
+                    || s.expired_meanwhile(session.as_deref())
                 {
                     let link = CallLink::Invite(token);
                     s.sign_in_for(PendingLink { link, ask: false }, cx);

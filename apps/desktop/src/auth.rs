@@ -423,16 +423,18 @@ impl Shell {
         );
         self.store.save();
         self.auth_message = SESSION_EXPIRED.into();
+        self.expired_session = expected.map(str::to_owned);
         cx.notify();
         true
     }
 
-    /// The session expired since and the sign-in window asks for a new one:
-    /// not a sign-out (which says nothing) or another account.
-    pub fn expired_meanwhile(&self) -> bool {
-        self.args.session.is_none()
+    /// `session` expired since and the sign-in window asks for a new one:
+    /// not a sign-out or another account.
+    pub fn expired_meanwhile(&self, session: Option<&str>) -> bool {
+        session.is_some()
+            && self.args.session.is_none()
             && self.auth_attempt.pending()
-            && self.auth_message == SESSION_EXPIRED
+            && self.expired_session.as_deref() == session
     }
 
     pub(crate) fn recover_auth(
@@ -487,6 +489,7 @@ impl Shell {
         }
         save(&self.args.server, &token)
             .map_err(|e| format!("Cannot save session in Keychain: {e}"))?;
+        self.expired_session = None;
         self.pending_link = self.auth_attempt.link();
         self.auth_attempt.cancel();
         self.store.bind_rooms(Some(&p.id));
@@ -668,6 +671,7 @@ impl Shell {
         self.store.save();
         self.auth_message.clear();
         self.naming = false;
+        self.expired_session = None;
         // Back to where a Mac without an account starts. The sign-in window
         // opens before home closes, or the app would quit with no window.
         self.sign_in(None, cx);
