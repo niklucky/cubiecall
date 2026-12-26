@@ -5,6 +5,7 @@
 //! inside costs nothing extra. GPUI can't round video corners itself.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::time::Duration;
 
@@ -553,21 +554,41 @@ pub fn resize_with<V: 'static>(
             return;
         }
         set_frame(&ns, size, &mask, anchor, Some(&gpui_view));
+        let number = ns.windowNumber();
+        // Not kept alive by the waits below.
+        drop((ns, gpui_view));
         if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
             place_now(placements);
         }
-        redraw_after_resize(view, cx).await;
+        redraw_after_resize(view, number, cx).await;
     })
     .detach();
 }
 
-/// Draw the view again after a resize: see [`REDRAW_AFTER_RESIZE`].
-async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, cx: &mut AsyncApp) {
+thread_local! {
+    /// Resizes so far, by window number: only the latest resize of a window
+    /// draws it again afterwards.
+    static RESIZES: RefCell<HashMap<isize, u64>> = RefCell::new(HashMap::new());
+}
+
+/// Draw the view again after a resize: see [`REDRAW_AFTER_RESIZE`]. A newer
+/// resize of the same window takes over.
+async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, number: isize, cx: &mut AsyncApp) {
+    let latest = |n| RESIZES.with(|r| r.borrow().get(&number) == Some(&n));
+    let mine = RESIZES.with(|r| {
+        let mut r = r.borrow_mut();
+        let n = r.entry(number).or_default();
+        *n += 1;
+        *n
+    });
     for wait in REDRAW_AFTER_RESIZE {
         cx.background_executor().timer(wait).await;
-        if view.update(cx, |_, cx| cx.notify()).is_err() {
+        if !latest(mine) || view.update(cx, |_, cx| cx.notify()).is_err() {
             return;
         }
+    }
+    if latest(mine) {
+        RESIZES.with(|r| r.borrow_mut().remove(&number));
     }
 }
 
@@ -580,27 +601,52 @@ async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, cx: &mut AsyncApp)
 /// the next frame. With no edge staying, as when the window moves, the frame
 /// is centred: out of place for a moment, but never squashed.
 fn pin_stale_frame(view: &NSView, from: NSRect, to: NSRect) {
-    let same = |a: f64, b: f64| (a - b).abs() < 0.5;
-    let left = same(from.origin.x, to.origin.x);
-    let right = same(from.origin.x + from.size.width, to.origin.x + to.size.width);
-    // AppKit's y axis points up.
-    let bottom = same(from.origin.y, to.origin.y);
-    let top = same(
-        from.origin.y + from.size.height,
-        to.origin.y + to.size.height,
-    );
-    // An axis whose size doesn't change keeps both edges: either will do.
     use NSViewLayerContentsPlacement as P;
-    let placement = match (top, bottom, left, right) {
-        (true, _, true, _) => P::TopLeft,
-        (true, _, _, true) => P::TopRight,
-        (true, ..) => P::Top,
-        (_, true, true, _) => P::BottomLeft,
-        (_, true, _, true) => P::BottomRight,
-        (_, true, ..) => P::Bottom,
-        (.., true, _) => P::Left,
-        (.., true) => P::Right,
-        _ => P::Center,
+    let same = |a: f64, b: f64| (a - b).abs() < 0.5;
+    // Per axis: -1 the start (left, top), 0 the middle, 1 the end. An axis
+    // whose size doesn't change keeps both edges, so it keeps the pin it
+    // had: a frame from before an earlier resize may still be on its way.
+    let pin = |start: bool, end: bool, had: i8| match (start, end) {
+        (true, true) if had != 0 => had,
+        (true, _) => -1,
+        (_, true) => 1,
+        _ => 0,
+    };
+    let had = match view.layerContentsPlacement() {
+        P::TopLeft => (-1, -1),
+        P::Top => (-1, 0),
+        P::TopRight => (-1, 1),
+        P::Left => (0, -1),
+        P::Right => (0, 1),
+        P::BottomLeft => (1, -1),
+        P::Bottom => (1, 0),
+        P::BottomRight => (1, 1),
+        _ => (0, 0),
+    };
+    // AppKit's y axis points up.
+    let v = pin(
+        same(
+            from.origin.y + from.size.height,
+            to.origin.y + to.size.height,
+        ),
+        same(from.origin.y, to.origin.y),
+        had.0,
+    );
+    let h = pin(
+        same(from.origin.x, to.origin.x),
+        same(from.origin.x + from.size.width, to.origin.x + to.size.width),
+        had.1,
+    );
+    let placement = match (v, h) {
+        (-1, -1) => P::TopLeft,
+        (-1, 0) => P::Top,
+        (-1, _) => P::TopRight,
+        (0, -1) => P::Left,
+        (0, 0) => P::Center,
+        (0, _) => P::Right,
+        (_, -1) => P::BottomLeft,
+        (_, 0) => P::Bottom,
+        _ => P::BottomRight,
     };
     view.setLayerContentsPlacement(placement);
 }
@@ -632,10 +678,12 @@ pub fn move_with<V: 'static>(
             );
             pin_stale_frame(&gpui_view, ns.frame(), target);
             ns.setFrame_display(target, true);
+            let number = ns.windowNumber();
+            drop((ns, gpui_view));
             if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
                 place_now(placements);
             }
-            redraw_after_resize(view, cx).await;
+            redraw_after_resize(view, number, cx).await;
         }
     })
     .detach();
