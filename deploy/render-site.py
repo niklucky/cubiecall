@@ -2,6 +2,7 @@
 """Render a deployment's public settings, nginx sites, and download page."""
 import argparse
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -70,6 +71,37 @@ def render_downloads(output, public, reserve, team):
             target.write_text(substitute((ROOT / "download" / name).read_text(), values))
 
 
+def app_links(app_id):
+    """nginx's answer to /.well-known/apple-app-site-association: a call link
+    (`/?room=…`, `/#roomInvite=…`) opens the iPhone app where it's installed."""
+    if not app_id:
+        return ""
+    if not re.fullmatch(r"[A-Z0-9]{10}\.[A-Za-z0-9.-]+", app_id):
+        raise ValueError("CUBIE_IOS_APP_ID must be <team id>.<bundle id>")
+    body = json.dumps({"applinks": {"details": [{
+        "appIDs": [app_id],
+        "components": [
+            # A room's link, and a private room's invitation. `?*`, not `*`:
+            # Apple matches a missing query item as "", so `*` would take the
+            # home page and every other link to `/` too.
+            {"/": "/", "?": {"room": "?*"}},
+            {"/": "/", "#": "roomInvite=?*"},
+        ],
+    }]}}, separators=(",", ":"))
+    # It goes in an nginx string in single quotes.
+    if "'" in body or "\\" in body:
+        raise ValueError("CUBIE_IOS_APP_ID makes the association unquotable")
+    return (
+        "    # iPhone universal links. Before the alias redirects: Apple fetches\n"
+        "    # it from every domain the app lists, and follows no redirect.\n"
+        "    location = /.well-known/apple-app-site-association {\n"
+        "        default_type application/json;\n"
+        "        expires 1h;\n"
+        f"        return 200 '{body}';\n"
+        "    }\n"
+    )
+
+
 def render(output, env, downloads_only):
     public, primary = origin(env.get("CUBIE_PUBLIC_URL", ""), "CUBIE_PUBLIC_URL")
     reserve, backup = origin(env.get("CUBIE_RESERVE_URL", ""), "CUBIE_RESERVE_URL", True)
@@ -107,6 +139,7 @@ def render(output, env, downloads_only):
         "LEGACY_GUEST_MAP": f'    "{old}:" 1;' if old else "",
         "RESERVE_PEER_MAP": f"    {peer} {backup};" if reserve else "",
         "RESERVE_REAL_IP": f"        set_real_ip_from {peer};\n        real_ip_header X-Real-IP;" if reserve else "",
+        "APP_LINKS": app_links(env.get("CUBIE_IOS_APP_ID", "")),
         "CANONICAL_REDIRECTS": "\n".join(
             f"        if ($host = {alias}) {{ return 308 {public}$request_uri; }}" for alias in redirects
         ),

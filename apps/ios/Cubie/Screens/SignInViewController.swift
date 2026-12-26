@@ -241,7 +241,7 @@ final class SignInViewController: UIViewController, UITextFieldDelegate {
     private func send() {
         let email = email
         run { [weak self] client in
-            try await client.signInStart(email: email)
+            try await client.signInStart(email: email, invite: AppEnv.shared.launchInvite)
             self?.sentAt = Date()
             return .code
         }

@@ -1,7 +1,9 @@
 //! The account on this computer: its session in the Keychain (Credential
 //! Manager on Windows), and signing in with a code the server emails. Only the app that asked for the code holds the
 //! challenge it goes with.
+use crate::links::PendingLink;
 use crate::{Shell, call::RoomRef, store::SavedRoom};
+use cubie_protocol::CallLink;
 use gpui::Context;
 use serde::Deserialize;
 use serde_json::json;
@@ -277,42 +279,54 @@ impl<T> Generation<T> {
 }
 /// Why the sign-in window opened without being asked for.
 pub const SESSION_EXPIRED: &str = "Your session expired. Sign in to continue.";
-/// A sign-in on its way: the window is open. `room`: the call a link asked
+/// A sign-in on its way: the window is open. `link`: the call a link asked
 /// for, joined once signed in.
 #[derive(Default)]
 pub struct SignIn {
-    room: Option<String>,
+    link: Option<PendingLink>,
 }
 pub type SignInAttempt = Generation<SignIn>;
 pub type PendingOperation = Generation<()>;
 impl SignInAttempt {
     /// One sign-in at a time: a link that arrives meanwhile changes where it
-    /// leads, not the window.
-    fn request(&mut self, room: Option<String>) -> u64 {
+    /// leads, not the window. Except once it leads to an invitation: its code
+    /// may already be on its way with that invitation, which the sign-in
+    /// claims, so another link would claim a second one.
+    fn request(&mut self, link: Option<PendingLink>) -> u64 {
         if !self.pending() {
-            return self.start(SignIn { room });
+            return self.start(SignIn { link });
         }
-        if room.is_some() {
-            self.payload.as_mut().unwrap().room = room;
+        if link.is_some() && self.invite().is_none() {
+            self.payload.as_mut().unwrap().link = link;
         }
         self.generation
     }
-    fn room(&self) -> Option<String> {
-        self.payload.as_ref().and_then(|p| p.room.clone())
+    fn link(&self) -> Option<PendingLink> {
+        self.payload.as_ref().and_then(|p| p.link.clone())
+    }
+    /// The invitation a link brought: someone new makes their account with it.
+    pub fn invite(&self) -> Option<String> {
+        match self.link()?.link {
+            CallLink::Invite(token) => Some(token),
+            CallLink::Room(_) => None,
+        }
     }
 }
 /// Ask the server to email a sign-in code. The answer is the challenge the
 /// code goes with. An address with no account is refused, in words for the
 /// person to read.
-pub async fn request_code(server: &str, email: &str) -> anyhow::Result<String> {
-    let sent = request(
-        server,
-        None,
-        "/auth/request",
-        Some(json!({"email":email,"app":true})),
-        "POST",
-    )
-    .await?;
+/// `invite`: a private room's invitation, which lets someone without an
+/// account make one.
+pub async fn request_code(
+    server: &str,
+    email: &str,
+    invite: Option<&str>,
+) -> anyhow::Result<String> {
+    let mut body = json!({"email":email,"app":true});
+    if let Some(invite) = invite {
+        body["invite"] = json!(invite);
+    }
+    let sent = request(server, None, "/auth/request", Some(body), "POST").await?;
     sent["id"]
         .as_str()
         .map(str::to_owned)
@@ -409,11 +423,21 @@ impl Shell {
         );
         self.store.save();
         self.auth_message = SESSION_EXPIRED.into();
+        self.expired_session = expected.map(str::to_owned);
         // A call being prepared was that session's.
         self.cancel_join();
         crate::devices::close_before_call(cx);
         cx.notify();
         true
+    }
+
+    /// `session` expired since and the sign-in window asks for a new one:
+    /// not a sign-out or another account.
+    pub fn expired_meanwhile(&self, session: Option<&str>) -> bool {
+        session.is_some()
+            && self.args.session.is_none()
+            && self.auth_attempt.pending()
+            && self.expired_session.as_deref() == session
     }
 
     pub(crate) fn recover_auth(
@@ -439,7 +463,18 @@ impl Shell {
             }
             self.room_creation.cancel();
         }
-        self.auth_attempt.request(room);
+        let link = room.map(|id| PendingLink {
+            link: CallLink::Room(id),
+            ask: false,
+        });
+        self.auth_attempt.request(link);
+        cx.defer(crate::sign_in::open);
+        cx.notify();
+    }
+    /// Sign in, then on to where `link` leads.
+    pub fn sign_in_for(&mut self, link: PendingLink, cx: &mut Context<Self>) {
+        self.room_creation.cancel();
+        self.auth_attempt.request(Some(link));
         cx.defer(crate::sign_in::open);
         cx.notify();
     }
@@ -457,7 +492,8 @@ impl Shell {
         }
         save(&self.args.server, &token)
             .map_err(|e| format!("Cannot save session in Keychain: {e}"))?;
-        self.pending_room = self.auth_attempt.room();
+        self.expired_session = None;
+        self.pending_link = self.auth_attempt.link();
         self.auth_attempt.cancel();
         self.store.bind_rooms(Some(&p.id));
         self.store.save();
@@ -478,8 +514,8 @@ impl Shell {
     }
     /// Signed in, with a name: on to the call a link asked for, or home.
     pub fn enter(&mut self, cx: &mut Context<Self>) {
-        match self.pending_room.take() {
-            Some(room) => self.join_link(room, cx),
+        match self.pending_link.take() {
+            Some(pending) => self.open_link(pending.link, pending.ask, cx),
             None => self.open_home(cx),
         }
     }
@@ -638,6 +674,7 @@ impl Shell {
         self.store.save();
         self.auth_message.clear();
         self.naming = false;
+        self.expired_session = None;
         // A call being prepared was the old account's.
         self.cancel_join();
         crate::devices::close_before_call(cx);
@@ -885,20 +922,29 @@ mod tests {
     }
 
     #[test]
-    fn a_link_during_sign_in_changes_where_it_leads_not_the_attempt() {
+    fn a_link_during_sign_in_changes_where_it_leads_until_an_invitation() {
         let mut attempt = SignInAttempt::default();
         let home = attempt.request(None);
         assert_eq!(attempt.request(None), home);
-        assert!(attempt.room().is_none());
-        assert_eq!(attempt.request(Some("room-a".into())), home);
-        assert_eq!(attempt.room().as_deref(), Some("room-a"));
+        let link = |link| Some(PendingLink { link, ask: true });
+        let invite = CallLink::Invite("0123456789abcdef".into());
+        assert!(attempt.link().is_none());
+        assert_eq!(attempt.request(link(CallLink::Room("room-a".into()))), home);
+        assert_eq!(attempt.link(), link(CallLink::Room("room-a".into())));
+        assert_eq!(attempt.invite(), None);
         // Asking again without a link keeps the call that was asked for.
         assert_eq!(attempt.request(None), home);
-        assert_eq!(attempt.request(Some("room-b".into())), home);
-        assert_eq!(attempt.room().as_deref(), Some("room-b"));
+        assert_eq!(attempt.request(link(invite.clone())), home);
+        assert_eq!(attempt.link(), link(invite));
+        assert_eq!(attempt.invite().as_deref(), Some("0123456789abcdef"));
+        // An invitation stays: its code may have been sent with it.
+        assert_eq!(attempt.request(link(CallLink::Room("room-b".into()))), home);
+        let other = CallLink::Invite("fedcba9876543210".into());
+        assert_eq!(attempt.request(link(other)), home);
+        assert_eq!(attempt.invite().as_deref(), Some("0123456789abcdef"));
         assert!(attempt.current(home));
         attempt.cancel();
-        assert!(attempt.room().is_none());
+        assert!(attempt.link().is_none());
         assert_ne!(attempt.request(None), home);
     }
     #[test]

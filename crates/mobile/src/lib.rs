@@ -15,6 +15,7 @@
 mod account;
 mod block;
 mod call;
+mod links;
 mod log;
 mod secrets;
 mod store;
@@ -23,6 +24,7 @@ mod video;
 
 pub use account::{Account, Client, ContactMatch, Room, RoomKind};
 pub use call::{Call, CallEvent, CallListener, Quality};
+pub use links::{Link, LinkCheck};
 pub use store::{CallRecord, Moment, MomentKind};
 
 uniffi::setup_scaffolding!();

@@ -25,18 +25,35 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         showRoot()
         window.makeKeyAndVisible()
 
-        if let room = connectionOptions.urlContexts.first.flatMap({ Self.room(in: $0.url) }) {
-            AppEnv.shared.launchRoom = room
-            AppEnv.shared.launchRoomAsks = true
+        let opened = connectionOptions.urlContexts.first?.url
+            ?? connectionOptions.userActivities.first(where: { $0.activityType == NSUserActivityTypeBrowsingWeb })?.webpageURL
+        if let url = opened {
+            take(url)
         }
-        joinLaunchRoom()
+        joinLaunchLink()
     }
 
+    /// `cubie://join/<room>`, `cubie://invite/<token>`, as on the Mac.
     func scene(_ scene: UIScene, openURLContexts contexts: Set<UIOpenURLContext>) {
-        guard let room = contexts.first.flatMap({ Self.room(in: $0.url) }) else { return }
-        AppEnv.shared.launchRoom = room
-        AppEnv.shared.launchRoomAsks = true
-        joinLaunchRoom()
+        guard let url = contexts.first?.url else { return }
+        take(url)
+        joinLaunchLink()
+    }
+
+    /// A link to the site, opened in the app instead of the browser
+    /// (universal links: the site's `apple-app-site-association`).
+    func scene(_ scene: UIScene, continue userActivity: NSUserActivity) {
+        guard userActivity.activityType == NSUserActivityTypeBrowsingWeb,
+              let url = userActivity.webpageURL else { return }
+        take(url)
+        joinLaunchLink()
+    }
+
+    /// Keep the call a link asks for until it can be gone to.
+    private func take(_ url: URL) {
+        guard let link = AppEnv.shared.client.findLink(text: url.absoluteString) else { return }
+        AppEnv.shared.launchLink = link
+        AppEnv.shared.launchLinkAsks = true
     }
 
     /// Signing in, or the tabs: whichever the session says.
@@ -65,42 +82,80 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
             guard let delegate = scene.delegate as? SceneDelegate else { continue }
             delegate.showRoot()
-            delegate.joinLaunchRoom()
+            delegate.joinLaunchLink()
         }
     }
 
-    private func joinLaunchRoom() {
-        guard AppEnv.shared.client.signedIn(), let room = AppEnv.shared.launchRoom,
+    private func joinLaunchLink() {
+        guard AppEnv.shared.client.signedIn(), let link = AppEnv.shared.launchLink,
               let root = window?.rootViewController, root.presentedViewController == nil
         else { return }
-        AppEnv.shared.launchRoom = nil
-        guard AppEnv.shared.launchRoomAsks else {
-            CallViewController.present(room: room, name: nil, from: root)
+        AppEnv.shared.launchLink = nil
+        let asks = AppEnv.shared.launchLinkAsks
+        AppEnv.shared.launchLinkAsks = false
+        // `-room` at launch: straight in.
+        if !asks, case let .room(id) = link {
+            CallViewController.present(room: id, name: nil, from: root)
             return
         }
-        AppEnv.shared.launchRoomAsks = false
-        let ask = UIAlertController(
-            title: "Join This Call?",
-            message: "A link opened Cubie to join a call. Your microphone turns on when you join.",
-            preferredStyle: .alert
-        )
-        ask.addAction(UIAlertAction(title: "Cancel", style: .cancel))
-        ask.addAction(UIAlertAction(title: "Join", style: .default) { [weak root] _ in
-            guard let root else { return }
-            CallViewController.present(room: room, name: nil, from: root)
-        })
-        root.present(ask, animated: true)
+        Self.go(to: link, asking: asks, from: root)
     }
 
-    /// `cubie://join/<room>` and `cubie://open/<room>`, as on the Mac.
-    private static func room(in url: URL) -> String? {
-        guard url.scheme == "cubie" || url.scheme == "quipcall",
-              url.host == "join" || url.host == "open" else { return nil }
-        let room = url.lastPathComponent
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_."))
-        let valid = (1...64).contains(room.utf8.count)
-            && room.unicodeScalars.allSatisfy { $0.isASCII && allowed.contains($0) }
-        return valid ? room : nil
+    /// Into the call `link` leads to. The server says first whether it can
+    /// get you in (and why not); a link from elsewhere asks before joining.
+    static func go(to link: Link, asking: Bool, from presenter: UIViewController) {
+        let client = AppEnv.shared.client
+        Task { @MainActor [weak presenter] in
+            do {
+                let check = try await client.checkLink(link: link)
+                guard let presenter else { return }
+                if let title = check.refusalTitle {
+                    tell(title, check.refusalDetail, from: presenter)
+                    return
+                }
+                guard asking else {
+                    try await accept(link, from: presenter)
+                    return
+                }
+                let ask = UIAlertController(
+                    title: check.question,
+                    message: "A link opened Cubie to join a call. Your microphone turns on when you join.",
+                    preferredStyle: .alert
+                )
+                ask.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+                ask.addAction(UIAlertAction(title: "Join", style: .default) { [weak presenter] _ in
+                    Task { @MainActor in
+                        guard let presenter else { return }
+                        do {
+                            try await accept(link, from: presenter)
+                        } catch AppError.SignedOut {
+                            SceneDelegate.signedOut()
+                        } catch {
+                            tell("Can’t Join", error.shown, from: presenter)
+                        }
+                    }
+                })
+                presenter.present(ask, animated: true)
+            } catch AppError.SignedOut {
+                SceneDelegate.signedOut()
+            } catch {
+                if let presenter { tell("Can’t Open This Link", error.shown, from: presenter) }
+            }
+        }
+    }
+
+    /// An invitation is taken first; then the call.
+    @MainActor
+    private static func accept(_ link: Link, from presenter: UIViewController) async throws {
+        let room = try await AppEnv.shared.client.acceptLink(link: link)
+        CallViewController.present(room: room, name: nil, from: presenter)
+    }
+
+    @MainActor
+    private static func tell(_ title: String, _ message: String?, from presenter: UIViewController) {
+        let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: "OK", style: .default))
+        presenter.present(alert, animated: true)
     }
 }
 
