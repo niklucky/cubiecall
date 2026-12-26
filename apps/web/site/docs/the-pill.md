@@ -13,7 +13,7 @@ During a call Cubie shows one small pill that floats above all your apps and nev
 - **The stack**: in a larger call, everyone who has been quiet for a while is gathered into one grey stack with "+N". Click it to see who's there.
 - **Four buttons**, always in the same place: **⋯** (more), **Share**, **Microphone** and **Leave**.
 
-**⋯** opens a card with the room's name and the call's time, then Camera, Invite, Call window, Home, Record and Transcribe.
+**⋯** opens a card with the room's name and the call's time, then Camera, Microphone and camera, Invite, Call window, Home, Record and Transcribe.
 
 ## Cameras
 

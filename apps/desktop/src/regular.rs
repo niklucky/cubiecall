@@ -1194,6 +1194,11 @@ impl Regular {
                         })),
                     )
                     .child(
+                        round_button("devices", Icon::Settings, BUTTON, Tone::Plain)
+                            .tooltip(tooltip("Microphone and camera"))
+                            .on_click(on(|c, cx| c.open_devices(cx))),
+                    )
+                    .child(
                         round_button("minimal", Icon::Minimize, BUTTON, Tone::Plain)
                             .tooltip(tooltip("Minimal: everyone in a small capsule"))
                             .on_click(to_minimal),

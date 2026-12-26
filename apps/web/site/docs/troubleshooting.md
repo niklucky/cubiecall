@@ -8,6 +8,7 @@ order: 30
 ## People can't hear me
 
 - Check the microphone button: a white button with a red icon means you're muted.
+- Check that Cubie uses the right microphone: choose **Microphone and camera** from the pill's **⋯** menu (or the gear in the call window, or **Settings** in a browser) and say something. The bar moves when the microphone hears you; if it doesn't, pick another one.
 - On a Mac, check **System Settings → Privacy & Security → Microphone** and make sure Cubie is allowed.
 - In a browser, click the icon beside the address and allow the microphone for the page, then reload.
 

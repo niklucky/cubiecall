@@ -18,6 +18,7 @@ mod auth;
 mod bubble;
 mod call;
 mod capsule;
+mod devices;
 mod fullscreen;
 mod geometry;
 mod handle;
@@ -262,6 +263,17 @@ pub struct Shell {
     /// link that was on its way with it goes on once signed in again.
     expired_session: Option<String>,
     quitting: bool,
+    /// Before a call starts: looking at what's connected, asking which
+    /// microphone and camera to use, or letting go of the preview's. Until
+    /// it starts (or isn't joined after all), no other call does.
+    checking_devices: bool,
+    /// Which check that is: one cancelled (or left behind by signing out)
+    /// starts nothing when it finishes. And for which room.
+    preflight: u64,
+    preflight_room: Option<String>,
+    /// People to poke (room, account, name) once the call about to start
+    /// is there: it may wait for the microphone and camera to be chosen.
+    poke_after_join: Vec<(String, String, String)>,
 }
 
 struct GlobalShell(Entity<Shell>);
@@ -414,14 +426,47 @@ impl Shell {
             }
             return;
         }
+        if self.checking_devices {
+            // Into the room being asked about: the poke goes once it starts.
+            if self.preflight_room.as_deref() == Some(room_id) {
+                self.poke_later(room_id, principal, name);
+            }
+            devices::focus(cx);
+            return;
+        }
+        // The call may start later (asking about devices first): the poke
+        // goes once it's there.
+        self.poke_after_join.clear();
+        self.poke_later(room_id, principal, name);
         if self.store.rooms.iter().any(|r| r.id == room_id) {
             self.join_saved(room_id, cx);
         } else {
             self.join_again(room_id, title, one_time, cx);
         }
-        if let Some(call) = self.call() {
-            call.update(cx, |c, cx| c.poke_or_queue(principal, name, cx));
+    }
+
+    fn poke_later(&mut self, room_id: &str, principal: &str, name: &str) {
+        if !self
+            .poke_after_join
+            .iter()
+            .any(|(r, p, _)| r == room_id && p == principal)
+        {
+            self.poke_after_join
+                .push((room_id.to_owned(), principal.to_owned(), name.to_owned()));
         }
+    }
+
+    /// Not joining after all (devices not chosen): nobody is poked, and
+    /// another call can start.
+    pub fn cancel_join(&mut self) {
+        self.poke_after_join.clear();
+        self.checking_devices = false;
+        self.preflight += 1;
+    }
+
+    /// Whether the check `attempt` is still the one under way.
+    pub fn preflight_is(&self, attempt: u64) -> bool {
+        self.checking_devices && self.preflight == attempt
     }
 
     /// The call link for a room.
@@ -447,15 +492,94 @@ impl Shell {
         cx.notify();
     }
 
+    /// Into `room`'s call, asking first which microphone and camera to use
+    /// if that's never been asked, or what's connected has changed since.
     fn start_call(&mut self, room: RoomRef, cx: &mut Context<Self>) {
         if self.args.session.is_none() {
+            self.poke_after_join.clear();
             self.sign_in(Some(room.id), cx);
             return;
         }
-        if self.call.is_some() {
+        if self.checking_devices {
+            // The one being asked about shows itself.
+            devices::focus(cx);
             return;
         }
+        if self.call.is_some() {
+            self.poke_after_join.clear();
+            return;
+        }
+        self.preflight_room = Some(room.id.clone());
+        if self.store.devices.seen.is_none() {
+            if devices::should_ask(&self.store.devices, &Default::default()) {
+                self.checking_devices = true;
+                self.preflight += 1;
+                devices::open_before_call(room, None, self.preflight, cx);
+                return;
+            }
+            return self.start_call_now(room, None, None, cx);
+        }
+        // Listing opens the audio device module, which the call is about
+        // to open anyway: it's handed on, so it opens once.
+        self.checking_devices = true;
+        self.preflight += 1;
+        let attempt = self.preflight;
+        cx.spawn(async move |shell, cx| {
+            let (lister, now) = cx
+                .background_spawn(async move {
+                    let lister = std::sync::Arc::new(cubie_core::devices::Lister::new());
+                    let now = lister.list();
+                    (lister, now)
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                if !shell.preflight_is(attempt) {
+                    return;
+                }
+                if devices::should_ask(&shell.store.devices, &now) {
+                    devices::open_before_call(room, Some(lister), attempt, cx);
+                } else {
+                    shell.start_call_now(room, None, Some(lister), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Into `room`'s call now. `camera`: on or off as chosen before it;
+    /// `lister` keeps the audio device module open until the call has it.
+    pub fn start_call_now(
+        &mut self,
+        room: RoomRef,
+        camera: Option<bool>,
+        lister: Option<std::sync::Arc<cubie_core::devices::Lister>>,
+        cx: &mut Context<Self>,
+    ) {
+        self.checking_devices = false;
+        if self.call.is_some() {
+            self.poke_after_join.clear();
+            return;
+        }
+        let pokes: Vec<_> = std::mem::take(&mut self.poke_after_join)
+            .into_iter()
+            .filter(|(id, _, _)| *id == room.id)
+            .collect();
+        if let Some(lister) = lister {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(20))
+                    .await;
+                drop(lister);
+            })
+            .detach();
+        }
         let call = Call::start(room, &self.args, cx);
+        if let Some(camera) = camera {
+            call.update(cx, |c, _| c.set_camera_on_join(camera));
+        }
+        for (_, principal, name) in pokes {
+            call.update(cx, |c, cx| c.poke_or_queue(&principal, &name, cx));
+        }
         let subscription = cx.subscribe(&call, |shell, call, ended: &Ended, cx| {
             shell.call_ended(&call, ended.clone(), cx)
         });
@@ -609,7 +733,9 @@ impl Shell {
                 self.name_waiting(cx);
             }
             None => {
-                self.start_call(room, cx);
+                // Straight in, with the devices of the call you were in:
+                // asking now would leave that one on hold behind a window.
+                self.start_call_now(room, None, None, cx);
                 // As the call you were looking at: the pill, or its window.
                 if let Some(call) = self.call() {
                     call.update(cx, |c, cx| c.set_mode(mode, cx));
@@ -754,7 +880,7 @@ impl Shell {
 /// and when one fails to open (which closes nothing).
 pub fn quit_if_idle(cx: &mut App) {
     let s = Shell::global(cx).read(cx);
-    if cx.windows().is_empty() && !s.in_call() && !s.home_pending {
+    if cx.windows().is_empty() && !s.in_call() && !s.home_pending && !s.checking_devices {
         cx.quit();
     }
 }
@@ -855,6 +981,7 @@ fn main() {
     app.on_reopen(menus::reopen);
     app.run(move |cx: &mut App| {
         let store = Store::load();
+        cubie_core::devices::choose(store.devices.choice());
         let mut args = args.clone();
         // A Mac without an account starts at sign-in. `--name` is how tests
         // and development look at home without one.
@@ -884,6 +1011,10 @@ fn main() {
             naming: false,
             expired_session: None,
             quitting: false,
+            checking_devices: false,
+            preflight: 0,
+            preflight_room: None,
+            poke_after_join: Vec::new(),
             save_soon: None,
         });
         cx.set_global(GlobalShell(shell.clone()));

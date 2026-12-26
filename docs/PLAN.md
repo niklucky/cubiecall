@@ -120,7 +120,7 @@ Design: [UI.md](UI.md).
 - [ ] Menu-bar mode: runs in the background, stays connected for presence, small idle footprint. Check that GPUI's GPU memory (~90 MB with the call window open) is released when no window is open.
 - [ ] `core`: call state machine with no UI code
 - [ ] Contacts: add by username, see who's online
-- [ ] Settings: mic, speaker, camera, default screen-share preset
+- [ ] Settings: ~~mic, speaker, camera~~ (the Microphone and camera window, asked before the first call and again when devices change), default screen-share preset
 - [ ] Noise suppression switch (off for music), desktop and web; the web client gets the same model in WASM. Then shrink the model's footprint: a pre-converted model to cut load-time memory, or our own inference on Accelerate instead of tract.
 
 **Done when:** the app starts in the menu bar, logs in, shows contacts with live presence, and meets the idle budget.
@@ -135,7 +135,7 @@ Design: [UI.md](UI.md).
 - [ ] Pokes for people who aren't in any call: needs the WebSocket hub (Stage 3). Today the poker is told "not in a call, so a poke can't reach them yet".
 - [ ] Pokes and "away" on the iPhone: the engine delivers the events (`ParticipantAway`, `Poked`, `PokeOver`), `crates/mobile` drops them for now.
 - [ ] Incoming-call window and ringtone
-- [ ] Device switching (mic, speaker, camera) during a call
+- [x] ~~Device switching (mic, speaker, camera) during a call~~ *Mac and Windows: the Microphone and camera window, from ⋯ or the call window's gear; sound switches live through WebRTC's audio device module, the camera restarts on the new one. Web: Settings in the side panel, remembered per browser. Checked by script with the fake camera and microphone (snapshots of both windows, a headless Chrome switching microphones). Not checked: real devices by hand, on Windows at all.*
 - [x] ~~Join the call again when the connection is lost (the Mac slept, the network went away)~~ *Once LiveKit gives up (after a sleep its token has expired: `JoinFailure`), the app gets a new token and connects again, with backoff, saying "Reconnecting…". Mic and camera come back as they were, and your Mac's transcript starts again unless another Mac took it over; a screen share and your recording stop. The iPhone app does the same (mic, camera, the call's history).*
 - [ ] Call history
 

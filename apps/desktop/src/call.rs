@@ -132,7 +132,7 @@ pub struct Video {
 impl Video {
     /// `max_fps` caps repaints (your own previews); remote video repaints on
     /// every frame.
-    fn new<T: 'static>(
+    pub(crate) fn new<T: 'static>(
         label: &str,
         key: Option<TrackKey>,
         max_fps: Option<u32>,
@@ -1047,6 +1047,42 @@ impl Call {
             Camera::Starting => {}
         }
         cx.notify();
+    }
+
+    /// Join with the camera on (or not), as chosen before the call.
+    pub fn set_camera_on_join(&mut self, on: bool) {
+        if self.status == Status::Joining {
+            self.camera_on_connect = on;
+        }
+    }
+
+    /// Another camera was chosen: yours, if it's on, changes over to it in
+    /// one go (nothing says it went off meanwhile). Still starting, the
+    /// engine opens the chosen one instead. Off, or joining again, it opens
+    /// as the chosen one when it starts.
+    pub fn camera_changed(&mut self, cx: &mut Context<Self>) {
+        if self.rejoin.is_some() || self.away {
+            return;
+        }
+        match self.camera {
+            Camera::On => {
+                if self.engine.restart_camera() {
+                    self.camera = Camera::Starting;
+                    cx.notify();
+                }
+            }
+            Camera::Starting | Camera::Off => {}
+        }
+    }
+
+    /// Another microphone or speaker was chosen: the call's sound changes over.
+    pub fn use_chosen_devices(&self) {
+        self.engine.use_chosen_devices();
+    }
+
+    /// Choose the microphone, speaker and camera.
+    pub fn open_devices(&self, cx: &mut Context<Self>) {
+        crate::devices::open_in_call(cx.entity(), cx);
     }
 
     /// Load picker choices and previews on the engine's worker pool.
@@ -2695,6 +2731,18 @@ impl Call {
             }
             Event::Error(message) => {
                 self.waiting_for = None;
+                // A microphone or speaker that didn't start was switched
+                // back: what's kept is what's in use, even if its window
+                // closed before that was known.
+                let now = cubie_core::devices::chosen();
+                Shell::global(cx).update(cx, |shell, _| {
+                    let kept = &mut shell.store.devices;
+                    if (&kept.microphone, &kept.speaker) != (&now.microphone, &now.speaker) {
+                        kept.microphone = now.microphone;
+                        kept.speaker = now.speaker;
+                        shell.store.save();
+                    }
+                });
                 // A failed start leaves nothing shared (a previous share is
                 // stopped before the new one starts).
                 if message.starts_with("screen share") {

@@ -155,7 +155,8 @@ pub fn open(call: Entity<Call>, cx: &mut App) -> Option<WindowHandle<Capsule>> {
 /// The card floating by the pill.
 #[derive(Clone, PartialEq)]
 enum Drawer {
-    /// The ⋯ menu: camera, invite, call window, home, record, transcribe.
+    /// The ⋯ menu: camera, microphone and camera, invite, call window,
+    /// home, record, transcribe.
     Menu,
     /// Everyone in the stack.
     People,
@@ -2013,7 +2014,7 @@ fn card_height(drawer: &Drawer, plan: &Plan) -> f32 {
             };
             12.0 + MENU_HEAD
                 + MENU_DATA
-                + (4 + plan.menu_extras) as f32 * MENU_ITEM
+                + (5 + plan.menu_extras) as f32 * MENU_ITEM
                 + rule
                 + waiting
         }
@@ -3088,6 +3089,17 @@ impl Capsule {
                 Box::new(|this, window, cx| {
                     this.set_open(None, window, cx);
                     this.call.update(cx, |c, cx| c.toggle_camera(cx));
+                }),
+            ))
+            .child(item(
+                "devices",
+                Icon::Settings,
+                "Microphone and camera".into(),
+                None,
+                false,
+                Box::new(|this, window, cx| {
+                    this.set_open(None, window, cx);
+                    this.call.update(cx, |c, cx| c.open_devices(cx));
                 }),
             ))
             .child(item(

@@ -18,7 +18,7 @@ Double-click the pill, or choose **Call window** from its **⋯** menu, and the 
 
 ## The buttons
 
-Under the video: microphone, camera, share, record and transcribe; then the side panel and the switch back to the pill; then **Leave**.
+Under the video: microphone, camera, share, record and transcribe; then the side panel, **Microphone and camera** (the gear) and the switch back to the pill; then **Leave**.
 
 The title bar shows the room's name and the call's time, with a house for Home and **Invite** for [room access](/docs/rooms-and-invitations/). While the call is recorded it shows "REC" with the time, or who is recording.
 

@@ -31,4 +31,6 @@ For people you talk to often, make a **room** with **+**. A room is a link that 
 
 ## 4. During the call
 
+Before your first call, Cubie shows your camera and a bar that moves when your microphone hears you, so you can pick the right ones. It asks again only when you connect or remove a microphone, speaker or camera.
+
 The call shows as [the pill](/docs/the-pill/): faces, and buttons for sharing, your microphone and leaving. Double-click it when you want a full window.

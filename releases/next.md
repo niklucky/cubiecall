@@ -5,3 +5,9 @@ When someone sends you a link to a call and you have Cubie on your Mac or iPhone
 ## Join with a link in the app
 
 Got a link in a message? Press the link button next to **+** on the Mac's Home, or **Join with a Link** in the iPhone's Rooms, and paste it, on its own or with the message around it. Links to private rooms work too: the app takes the invitation, and someone new to Cubie can make their account with it right in the app.
+
+## Choose your microphone, camera and speaker
+
+Before your first call, Cubie for Mac and Windows shows your camera and a bar that moves when your microphone hears you, so you can pick the right ones. It remembers them and asks again only when you connect or remove a device. During a call, choose **Microphone and camera** from the pill's **⋯** menu or press the gear in the call window. In a browser, **Settings** under the video does the same, and the browser remembers your choice for the next call.
+
+![Check your microphone and camera](next/devices.png)

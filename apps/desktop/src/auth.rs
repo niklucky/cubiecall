@@ -424,6 +424,9 @@ impl Shell {
         self.store.save();
         self.auth_message = SESSION_EXPIRED.into();
         self.expired_session = expected.map(str::to_owned);
+        // A call being prepared was that session's.
+        self.cancel_join();
+        crate::devices::close_before_call(cx);
         cx.notify();
         true
     }
@@ -672,6 +675,9 @@ impl Shell {
         self.auth_message.clear();
         self.naming = false;
         self.expired_session = None;
+        // A call being prepared was the old account's.
+        self.cancel_join();
+        crate::devices::close_before_call(cx);
         // Back to where a Mac without an account starts. The sign-in window
         // opens before home closes, or the app would quit with no window.
         self.sign_in(None, cx);

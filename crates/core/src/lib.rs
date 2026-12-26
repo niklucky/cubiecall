@@ -15,7 +15,9 @@ pub mod audio_tap;
 mod camera;
 #[cfg(feature = "denoise")]
 pub mod denoise;
+pub mod devices;
 pub mod http;
+mod mic;
 #[cfg(feature = "transcribe")]
 pub mod models;
 pub mod permissions;
@@ -703,6 +705,24 @@ impl Engine {
         }
     }
 
+    /// The microphone and speaker chosen ([`devices::choose`]), now: the
+    /// call's sound stops, changes over and goes on. A call still joining
+    /// takes them as its sound opens.
+    pub fn use_chosen_devices(&self) {
+        let audio = self.state.lock().audio.clone();
+        if let Some(audio) = audio {
+            // Blocks while the devices restart: off the UI thread. Changes
+            // queue up in order, and each applies the latest choice.
+            let (events, state) = (self.events.clone(), self.state.clone());
+            self.tasks.spawn(async move {
+                let failed = tokio::task::spawn_blocking(move || devices::apply_live(&audio))
+                    .await
+                    .unwrap_or_default();
+                devices_failed(failed, &state, &events).await;
+            });
+        }
+    }
+
     /// Step away from the call without leaving it, or come back. Away,
     /// everyone sees you're there but elsewhere ([`AWAY`]), and nothing of
     /// the call is received: no voice plays, no video is decoded. The call
@@ -738,6 +758,41 @@ impl Engine {
 
     /// Open the camera and publish it. Frames also go to `preview` (self-view).
     pub fn start_camera(&self, preview: Option<Arc<dyn FrameSink>>) {
+        self.open_camera(preview, None);
+    }
+
+    /// The camera that's on, as the one chosen now ([`devices::choose`]):
+    /// it stops and the chosen one starts, with the same self-view. Nothing
+    /// says it went off meanwhile; [`Event::CameraChanged`] says it's on
+    /// again, or an error that it isn't. False if no camera is on (or one
+    /// is still starting): there's nothing to change.
+    pub fn restart_camera(&self) -> bool {
+        let (room, old, preview) = {
+            let mut s = self.state.lock();
+            if s.camera_starting.is_some() {
+                return false;
+            }
+            let Some(old) = s.camera.take() else {
+                return false;
+            };
+            (s.room.clone(), old, s.camera_preview.clone())
+        };
+        let stop = async move {
+            match room {
+                Some(room) => old.stop(&room).await,
+                None => drop(old),
+            }
+        };
+        self.open_camera(preview, Some(stop.boxed()));
+        true
+    }
+
+    /// Starts the camera once `before` (the one it replaces stopping) is done.
+    fn open_camera(
+        &self,
+        preview: Option<Arc<dyn FrameSink>>,
+        before: Option<futures_util::future::BoxFuture<'static, ()>>,
+    ) {
         let start = {
             let mut s = self.state.lock();
             if s.camera.is_some() {
@@ -759,6 +814,9 @@ impl Engine {
         let state = self.state.clone();
         let events = self.events.clone();
         self.tasks.spawn(async move {
+            if let Some(before) = before {
+                before.await;
+            }
             let attempt = async || {
                 if !camera::synthetic() {
                     if permissions::status(MediaDevice::Camera) == Access::Undecided {
@@ -789,11 +847,15 @@ impl Engine {
                         .map(|p| Arc::as_ptr(p) as *const () as usize)
                 };
                 let shown = sink(&preview);
+                // Another camera chosen while this one opens: it's not shown,
+                // and the chosen one opens instead (the loop below).
+                let choices = devices::camera_choices();
                 let ours = |s: &State| {
                     s.connection == connection
                         && s.camera_starting == Some(start)
                         && !s.camera_unwanted
                         && sink(&s.camera_preview) == shown
+                        && devices::camera_choices() == choices
                 };
                 let camera = camera::Camera::start(&room, preview, || ours(&state.lock()))
                     .await
@@ -2309,6 +2371,44 @@ pub fn no_mic() -> bool {
     std::env::var_os("CUBIE_NO_MIC").is_some() || std::env::var_os("QUIPCALL_NO_MIC").is_some()
 }
 
+/// Says what didn't start. A speaker that didn't may have stopped what
+/// played: the call's voices are taken again, and WebRTC starts playing
+/// for a voice that arrives (not while you're away: none is wanted).
+async fn devices_failed(
+    failed: Vec<devices::Failed>,
+    state: &Arc<Mutex<State>>,
+    events: &async_channel::Sender<Event>,
+) {
+    if failed.iter().any(|f| f.speaker) {
+        let room = {
+            let s = state.lock();
+            s.room.clone().filter(|_| !s.away)
+        };
+        if let Some(room) = room {
+            let voices: Vec<_> = room
+                .remote_participants()
+                .values()
+                .flat_map(|p| p.track_publications().into_values())
+                .filter(|p| p.kind() == TrackKind::Audio && p.is_subscribed())
+                .collect();
+            tracing::info!(
+                voices = voices.len(),
+                "speaker failed: taking the voices again"
+            );
+            for voice in &voices {
+                voice.set_subscribed(false);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            for voice in &voices {
+                voice.set_subscribed(true);
+            }
+        }
+    }
+    for failure in failed {
+        let _ = events.send(Event::Error(failure.text)).await;
+    }
+}
+
 /// Ask before admission or opening WebRTC's audio device. Calling again after
 /// join only reads an answered permission; direct connect uses the same policy.
 async fn microphone_permission(events: &async_channel::Sender<Event>) -> anyhow::Result<bool> {
@@ -2358,6 +2458,10 @@ async fn connect(
             auto_gain_control: true,
             prefer_hardware_processing: true,
         })?;
+        // Before anything records or plays: then it's only a choice.
+        for failure in devices::apply_first(&audio) {
+            tracing::warn!("{}", failure.text);
+        }
         Some(audio)
     } else {
         tracing::warn!("CUBIE_NO_MIC set: no microphone, no speaker");
@@ -2403,6 +2507,18 @@ async fn connect(
         let _ = room.close().await;
         return Ok(());
     };
+    // Chosen while it connected (nothing to change until now): it changes
+    // over before anything is sent. Already applied, this changes nothing.
+    if let Some(audio) = audio.clone() {
+        let failed = tokio::task::spawn_blocking(move || devices::apply_live(&audio))
+            .await
+            .unwrap_or_default();
+        devices_failed(failed, &state, &events).await;
+        // Left meanwhile: leaving took the room and closes it.
+        if state.lock().connection != connection {
+            return Ok(());
+        }
+    }
     // Others can ask this Mac to transcribe.
     if let Some(model) = can_transcribe {
         let room = room.clone();

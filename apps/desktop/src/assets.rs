@@ -64,6 +64,7 @@ icons! {
     Settings => "settings",
     UserPlus => "user-plus",
     Video => "video",
+    Volume => "volume-2",
     VideoOff => "video-off",
     X => "x",
     Zap => "zap",

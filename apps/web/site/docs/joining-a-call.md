@@ -15,7 +15,7 @@ For a quick call or a room open to anyone with the link:
 2. Type your name. It's shown on your face in the call, and your browser remembers it for next time.
 3. Press **Join call**.
 
-Your microphone starts on and your camera off. The browser asks for the microphone when the call starts. If you turn the camera on before joining, you see yourself first: only you see your camera until you join.
+Your microphone starts on and your camera off. The browser asks for the microphone when the call starts. If you turn the camera on before joining, you see yourself first: only you see your camera until you join. With more than one microphone or camera, **Change microphone or camera** picks one, and your browser remembers it for next time.
 
 > Some apps open links in a built-in browser that can't make calls. If the page says "Open this link in Safari or Chrome", copy the link and open it there.
 
@@ -46,7 +46,7 @@ The link can be on its own or inside the message it came in. A private room's in
 
 ## In the call, in a browser
 
-Under the video: your microphone, your camera and screen sharing, then **People** and **Transcript**, then **Leave**. A microphone or camera that is off shows as a white button with a red icon.
+Under the video: your microphone, your camera and screen sharing, then **People**, **Transcript** and **Settings** (the gear), then **Leave**. Settings switches your microphone, camera and, in browsers that can, your speaker during the call; a bar shows when the microphone hears you. A microphone or camera that is off shows as a white button with a red icon.
 
 **Invite** at the top copies the call's link, so you can bring someone else in.
 

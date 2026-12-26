@@ -4,7 +4,7 @@
   import { CallConnectionError } from './call';
   import type { TestEntry } from './test-entry';
   import { loadJoinEntry, type JoinFlow } from './join-flow';
-  import { MediaPreview, type PreviewState, type JoinOptions } from './media';
+  import { MediaPreview, chooseDevice, chosenDevice, connected, type PreviewState, type JoinOptions } from './media';
   import { copy, firstName, problem } from './ui';
   import { keep, kept } from './site';
   import { AUTO_WAIT_MS, WAIT_MS, appLink, appPlatform, openApp, prefersApp, rememberApp } from './app-handoff';
@@ -116,11 +116,20 @@
     }
   });
   async function enumerate() {
-    try { const list = await navigator.mediaDevices?.enumerateDevices(); if (alive) devices = list ?? []; } catch { /* The switches still work. */ }
+    try {
+      const list = await navigator.mediaDevices?.enumerateDevices() ?? [];
+      if (!alive) return;
+      devices = list;
+      // What was chosen last time, once the browser shows it (after access is allowed).
+      audioId = connected(list, 'audioinput', audioId) || connected(list, 'audioinput', chosenDevice('audioinput'));
+      videoId = connected(list, 'videoinput', videoId) || connected(list, 'videoinput', chosenDevice('videoinput'));
+    } catch { /* The switches still work. */ }
   }
   async function camera() {
     await preview.set('video', !media.video && !media.videoBusy, videoId);
     await enumerate();
+    // The camera chosen last time shows only once the browser lets it be seen.
+    if (media.video && videoId && media.video.getSettings().deviceId !== videoId) await preview.set('video', true, videoId);
   }
   onMount(() => {
     void enumerate();
@@ -296,8 +305,8 @@
     {#if microphones.length > 1 || cameras.length > 1}
       {#if choosing}
         <div class="devices">
-          {#if microphones.length > 1}<label>Microphone<select bind:value={audioId} disabled={working}><option value="">Automatic</option>{#each microphones as d, i (d.deviceId)}<option value={d.deviceId}>{d.label || `Microphone ${i + 1}`}</option>{/each}</select></label>{/if}
-          {#if cameras.length > 1}<label>Camera<select bind:value={videoId} disabled={working || media.videoBusy} onchange={() => { if (media.video) void preview.set('video', true, videoId); }}><option value="">Automatic</option>{#each cameras as d, i (d.deviceId)}<option value={d.deviceId}>{d.label || `Camera ${i + 1}`}</option>{/each}</select></label>{/if}
+          {#if microphones.length > 1}<label>Microphone<select bind:value={audioId} disabled={working} onchange={() => chooseDevice('audioinput', audioId)}><option value="">Automatic</option>{#each microphones as d, i (d.deviceId)}<option value={d.deviceId}>{d.label || `Microphone ${i + 1}`}</option>{/each}</select></label>{/if}
+          {#if cameras.length > 1}<label>Camera<select bind:value={videoId} disabled={working || media.videoBusy} onchange={() => { chooseDevice('videoinput', videoId); if (media.video) void preview.set('video', true, videoId); }}><option value="">Automatic</option>{#each cameras as d, i (d.deviceId)}<option value={d.deviceId}>{d.label || `Camera ${i + 1}`}</option>{/each}</select></label>{/if}
         </div>
       {:else}
         <p class="foot"><button type="button" class="lk" onclick={() => (choosing = true)}>Change microphone or camera</button></p>

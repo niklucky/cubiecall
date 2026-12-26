@@ -1,3 +1,22 @@
+export type DeviceKind = 'audioinput' | 'videoinput' | 'audiooutput';
+const KEPT: Record<DeviceKind, string> = { audioinput: 'cubie.microphone', videoinput: 'cubie.camera', audiooutput: 'cubie.speaker' };
+
+/** The device last chosen in this browser, '' for the system's own. */
+// `localStorage` can throw where site data is blocked: then nothing is remembered.
+export function chosenDevice(kind: DeviceKind): string {
+  try { return localStorage.getItem(KEPT[kind]) ?? ''; } catch { return ''; }
+}
+export function chooseDevice(kind: DeviceKind, id: string): void {
+  try { localStorage.setItem(KEPT[kind], id); } catch { /* Chosen again next time. */ }
+}
+/** `id` while it is connected, else '' (the system's own). */
+export function connected(list: MediaDeviceInfo[], kind: DeviceKind, id: string): string {
+  return id && list.some(d => d.kind === kind && d.deviceId === id) ? id : '';
+}
+/** Whether this browser can play a call through another speaker. */
+export const canChooseSpeaker = typeof HTMLMediaElement !== 'undefined' && 'setSinkId' in HTMLMediaElement.prototype
+  && !/^((?!chrome|android).)*safari/i.test(typeof navigator === 'undefined' ? '' : navigator.userAgent);
+
 export type JoinOptions = {
   microphone: boolean;
   camera: boolean;

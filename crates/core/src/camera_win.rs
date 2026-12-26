@@ -17,7 +17,8 @@ use windows::Win32::Foundation::E_ACCESSDENIED;
 use windows::Win32::Media::MediaFoundation::{
     IMF2DBuffer2, IMFActivate, IMFMediaSource, IMFMediaType, IMFSample, IMFSourceReader,
     MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID, MF_E_HW_MFT_FAILED_START_STREAMING,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+    MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, MF_E_HW_MFT_FAILED_START_STREAMING,
     MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED, MF_E_VIDEO_RECORDING_DEVICE_PREEMPTED, MF_LOW_LATENCY,
     MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
     MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
@@ -73,6 +74,7 @@ impl Capture {
     pub(crate) fn start(
         source: NativeVideoSource,
         preview: Option<Arc<dyn FrameSink>>,
+        camera: Option<String>,
     ) -> anyhow::Result<Self> {
         let handler = Handler {
             source,
@@ -96,7 +98,7 @@ impl Capture {
                         let _ = ready_tx.send(Ok(()));
                         run_synthetic(handler, &stop);
                     } else {
-                        run_device(handler, &stop, &unblock, ready_tx);
+                        run_device(handler, camera.as_deref(), &stop, &unblock, ready_tx);
                     }
                 }
             })
@@ -182,12 +184,13 @@ impl Handler {
 /// [`Capture::start`]; later ones (the camera unplugged) end up in the log.
 fn run_device(
     mut handler: Handler,
+    camera: Option<&str>,
     stop: &AtomicBool,
     unblock: &Unblock,
     ready: SyncSender<anyhow::Result<()>>,
 ) {
     let mut ready = Some(ready);
-    let result = capture_device(&mut handler, stop, unblock, &mut ready);
+    let result = capture_device(&mut handler, camera, stop, unblock, &mut ready);
     // Stopping may have shut the camera down under a read: not an error.
     if stop.load(Ordering::Relaxed) {
         return;
@@ -210,6 +213,7 @@ fn run_device(
 
 fn capture_device(
     handler: &mut Handler,
+    camera: Option<&str>,
     stop: &AtomicBool,
     unblock: &Unblock,
     ready: &mut Option<SyncSender<anyhow::Result<()>>>,
@@ -217,7 +221,7 @@ fn capture_device(
     // Dropped in reverse: the device first, then Media Foundation, then COM.
     let _com = Com::init()?;
     let _mf = MediaFoundation::start()?;
-    let device = Device::open()?;
+    let device = Device::open(camera)?;
     // Before the device goes, take it back from `Capture`'s drop, waiting
     // out a shutdown it may be in the middle of.
     *unblock.lock() = Some(Stuck(device.media.clone()));
@@ -275,10 +279,10 @@ fn capture_device(
 }
 
 /// COM on this thread, for as long as it's held.
-struct Com;
+pub(crate) struct Com;
 
 impl Com {
-    fn init() -> anyhow::Result<Self> {
+    pub(crate) fn init() -> anyhow::Result<Self> {
         // SAFETY: called on our own capture thread; paired with
         // CoUninitialize in Drop. S_FALSE (already initialised) is a success
         // and is paired the same way.
@@ -298,10 +302,10 @@ impl Drop for Com {
 }
 
 /// Media Foundation started, for as long as it's held.
-struct MediaFoundation;
+pub(crate) struct MediaFoundation;
 
 impl MediaFoundation {
-    fn start() -> anyhow::Result<Self> {
+    pub(crate) fn start() -> anyhow::Result<Self> {
         // SAFETY: COM is initialised on this thread; paired with MFShutdown.
         // LITE: capture needs no network sources.
         unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.context("start Media Foundation")?;
@@ -362,28 +366,117 @@ struct Mode {
     subtype: GUID,
 }
 
+/// The cameras connected now, by name: Media Foundation's ids change with
+/// the port a camera is plugged into. Cameras that share a name are told
+/// apart by that id instead ([`ids`]).
+pub(crate) fn list() -> Vec<crate::devices::Device> {
+    let found = || -> anyhow::Result<Vec<(Option<String>, Option<String>)>> {
+        let _com = Com::init()?;
+        let _mf = MediaFoundation::start()?;
+        // SAFETY: as in `Device::open`.
+        let devices = unsafe { video_devices()? };
+        Ok(devices
+            .iter()
+            .map(|d| (friendly_name(d), link(d)))
+            .collect())
+    };
+    match found() {
+        Ok(found) => ids(&found)
+            .into_iter()
+            .zip(found)
+            .filter_map(|(id, (name, _))| Some(crate::devices::Device { id, name: name? }))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("list cameras: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// The camera's id with Media Foundation, which changes with its port.
+fn link(activate: &IMFActivate) -> Option<String> {
+    string_attribute(
+        activate,
+        &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK,
+    )
+}
+
+/// Each camera's id (`found`: names and links): its name, or if another
+/// has that name too, its name and link ("name|link"; plugged in
+/// elsewhere, it's asked again). [`at`] finds it again either way.
+fn ids(found: &[(Option<String>, Option<String>)]) -> Vec<String> {
+    found
+        .iter()
+        .enumerate()
+        .map(|(at, (name, link))| {
+            let name = name.as_deref().unwrap_or("");
+            let shared = found
+                .iter()
+                .filter(|(other, _)| other.as_deref() == Some(name))
+                .count()
+                > 1;
+            match link {
+                Some(link) if shared => format!("{name}|{link}"),
+                _ if shared => format!("{name} #{}", at + 1),
+                _ => name.to_owned(),
+            }
+        })
+        .collect()
+}
+
+/// Where the camera `id` is among `found`, even after its twin came or
+/// went (which changes how it's known): by id, else by its link, else by
+/// its name.
+fn at(found: &[(Option<String>, Option<String>)], id: &str) -> Option<usize> {
+    let ids = ids(found);
+    let (name, link) = id.split_once('|').map_or((id, None), |(n, l)| (n, Some(l)));
+    ids.iter()
+        .position(|i| i == id)
+        .or_else(|| link.and_then(|l| found.iter().position(|(_, f)| f.as_deref() == Some(l))))
+        .or_else(|| found.iter().position(|(n, _)| n.as_deref() == Some(name)))
+}
+
+/// Every video capture device, in the system's order.
+///
+/// # Safety
+/// COM and Media Foundation are started on this thread.
+unsafe fn video_devices() -> anyhow::Result<Vec<IMFActivate>> {
+    unsafe {
+        let mut attributes = None;
+        MFCreateAttributes(&mut attributes, 1).context("device attributes")?;
+        let attributes = attributes.context("device attributes")?;
+        attributes.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )?;
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        MFEnumDeviceSources(&attributes, &mut list, &mut count)
+            .map_err(|e| explain(e, "list cameras"))?;
+        Ok(take_devices(list, count))
+    }
+}
+
 impl Device {
-    fn open() -> anyhow::Result<Self> {
+    /// `camera`: its id ([`ids`]); `None`, or one that isn't here, is the first.
+    fn open(camera: Option<&str>) -> anyhow::Result<Self> {
         // SAFETY (whole block): Media Foundation calls on a thread where COM
         // and Media Foundation are started, with valid arguments; every
         // out-pointer is a local that outlives its call, and what the calls
         // allocate is freed or owned below.
         unsafe {
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1).context("device attributes")?;
-            let attributes = attributes.context("device attributes")?;
-            attributes.SetGUID(
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-            )?;
-            let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count = 0u32;
-            MFEnumDeviceSources(&attributes, &mut list, &mut count)
-                .map_err(|e| explain(e, "list cameras"))?;
-            let activate = take_devices(list, count)
-                .into_iter()
-                .next()
-                .context("no camera found")?;
+            let mut devices = video_devices()?;
+            let at = camera
+                .and_then(|id| {
+                    let found: Vec<_> = devices
+                        .iter()
+                        .map(|d| (friendly_name(d), link(d)))
+                        .collect();
+                    at(&found, id)
+                })
+                .unwrap_or(0);
+            anyhow::ensure!(at < devices.len(), "no camera found");
+            let activate = devices.swap_remove(at);
             tracing::info!(
                 camera = friendly_name(&activate).as_deref().unwrap_or("?"),
                 "opening camera"
@@ -469,7 +562,7 @@ impl Device {
 /// # Safety
 /// `list` is null or holds `count` initialised entries allocated with
 /// `CoTaskMemAlloc`.
-unsafe fn take_devices(list: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
+pub(crate) unsafe fn take_devices(list: *mut Option<IMFActivate>, count: u32) -> Vec<IMFActivate> {
     if list.is_null() {
         return Vec::new();
     }
@@ -487,14 +580,17 @@ unsafe fn take_devices(list: *mut Option<IMFActivate>, count: u32) -> Vec<IMFAct
 
 /// The camera's name as Windows shows it.
 fn friendly_name(activate: &IMFActivate) -> Option<String> {
+    string_attribute(activate, &MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME)
+}
+
+/// A device's text attribute, such as its name.
+pub(crate) fn string_attribute(activate: &IMFActivate, key: &GUID) -> Option<String> {
     let mut name = PWSTR::null();
     let mut len = 0u32;
     // SAFETY: valid out-pointers; on success `name` is a NUL-terminated string
     // allocated with CoTaskMemAlloc, which we free after copying it.
     unsafe {
-        activate
-            .GetAllocatedString(&MF_DEVSOURCE_ATTRIBUTE_FRIENDLY_NAME, &mut name, &mut len)
-            .ok()?;
+        activate.GetAllocatedString(key, &mut name, &mut len).ok()?;
         let text = name.to_string().ok();
         CoTaskMemFree(Some(name.0 as *const _));
         text
