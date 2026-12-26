@@ -327,9 +327,6 @@ struct State {
     /// Keeps the platform audio device module alive for the duration of a call.
     /// Without it remote audio has nowhere to play.
     audio: Option<PlatformAudio>,
-    /// Which call's sound `audio` is, for changing its devices
-    /// ([`devices::apply_live`]).
-    audio_module: u64,
     mic: Option<LocalAudioTrack>,
     /// The microphone, when it opens, opens muted (asked for by a phone,
     /// where mute can be pressed while the call is still joining).
@@ -712,19 +709,15 @@ impl Engine {
     /// call's sound stops, changes over and goes on. A call still joining
     /// takes them as its sound opens.
     pub fn use_chosen_devices(&self) {
-        let (audio, module) = {
-            let s = self.state.lock();
-            (s.audio.clone(), s.audio_module)
-        };
+        let audio = self.state.lock().audio.clone();
         if let Some(audio) = audio {
             // Blocks while the devices restart: off the UI thread. Changes
             // queue up in order, and each applies the latest choice.
             let events = self.events.clone();
             self.tasks.spawn(async move {
-                let failed =
-                    tokio::task::spawn_blocking(move || devices::apply_live(&audio, module))
-                        .await
-                        .unwrap_or_default();
+                let failed = tokio::task::spawn_blocking(move || devices::apply_live(&audio))
+                    .await
+                    .unwrap_or_default();
                 for failure in failed {
                     let _ = events.send(Event::Error(failure)).await;
                 }
@@ -2421,7 +2414,7 @@ async fn connect(
     let denoise = mic_allowed.then(|| tokio::task::spawn_blocking(denoise::prepare));
 
     // The platform ADM has to exist before the peer connections are created.
-    let (audio, audio_module) = if use_audio {
+    let audio = if use_audio {
         let audio = PlatformAudio::new().context("audio device")?;
         audio.configure_audio_processing(AudioProcessingOptions {
             echo_cancellation: true,
@@ -2430,14 +2423,13 @@ async fn connect(
             prefer_hardware_processing: true,
         })?;
         // Before anything records or plays: then it's only a choice.
-        let (module, failed) = devices::apply_first(&audio);
-        for failure in failed {
+        for failure in devices::apply_first(&audio) {
             tracing::warn!("{failure}");
         }
-        (Some(audio), module)
+        Some(audio)
     } else {
         tracing::warn!("CUBIE_NO_MIC set: no microphone, no speaker");
-        (None, 0)
+        None
     };
 
     let mut options = RoomOptions::default();
@@ -2463,7 +2455,6 @@ async fn connect(
                 traffic.new_connection(room.maybe_sid().map(Into::into));
             }
             s.audio = audio.clone();
-            s.audio_module = audio_module;
             s.poke_key = join.poke_key.clone();
             s.mine
                 .insert(room.local_participant().identity().to_string());
@@ -2483,7 +2474,7 @@ async fn connect(
     // Chosen while it connected (nothing to change until now): it changes
     // over before anything is sent. Already applied, this changes nothing.
     if let Some(audio) = audio.clone() {
-        let failed = tokio::task::spawn_blocking(move || devices::apply_live(&audio, audio_module))
+        let failed = tokio::task::spawn_blocking(move || devices::apply_live(&audio))
             .await
             .unwrap_or_default();
         for failure in failed {

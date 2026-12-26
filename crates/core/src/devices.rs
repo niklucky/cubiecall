@@ -199,107 +199,107 @@ fn default_alias(name: &str) -> bool {
         || name.starts_with("Communication - ")
 }
 
-/// What a call's audio device module was last pointed at (WebRTC's ids),
-/// and which call's it is. Its lock also keeps changes in order: each
+/// What WebRTC's audio device module (one for the whole app, shared by
+/// every call) was last pointed at: each device's [`key`], so a list that
+/// moved doesn't fool it. Its lock also keeps changes in order: each
 /// applies the latest choice, and one already applied changes nothing.
 struct Applied {
-    module: u64,
     microphone: Option<String>,
     speaker: Option<String>,
 }
 
 static APPLIED: Mutex<Applied> = Mutex::new(Applied {
-    module: 0,
     microphone: None,
     speaker: None,
 });
 
-/// Before a call's sound starts: points `audio` at the chosen devices.
-/// Returns the number [`apply_live`] takes for this call's sound, and what
-/// failed, in words.
-pub(crate) fn apply_first(audio: &PlatformAudio) -> (u64, Vec<String>) {
+/// Before a call's sound starts (the module may be a new one): points
+/// `audio` at the chosen devices. What failed, in words.
+pub(crate) fn apply_first(audio: &PlatformAudio) -> Vec<String> {
     let mut applied = APPLIED.lock();
     *applied = Applied {
-        module: applied.module + 1,
         microphone: None,
         speaker: None,
     };
-    let failed = apply(audio, false, &mut applied);
-    (applied.module, failed)
+    apply(audio, &mut applied)
 }
 
-/// While the call's sound runs (`module`, from [`apply_first`]): only the
-/// one that changed is stopped, changed and started again, and one that
-/// fails goes back to what it was. Another call's sound started since:
-/// nothing changes. Blocks while it does.
-pub(crate) fn apply_live(audio: &PlatformAudio, module: u64) -> Vec<String> {
-    let mut applied = APPLIED.lock();
-    if applied.module != module {
-        return Vec::new();
-    }
-    apply(audio, true, &mut applied)
+/// While a call's sound runs: only the one that changed is stopped,
+/// changed and started again. One that fails goes back to what it was, and
+/// the choice with it (unless something else was chosen meanwhile). Blocks
+/// while it does. What failed, in words.
+pub(crate) fn apply_live(audio: &PlatformAudio) -> Vec<String> {
+    apply(audio, &mut APPLIED.lock())
 }
 
-fn apply(audio: &PlatformAudio, live: bool, applied: &mut Applied) -> Vec<String> {
+fn apply(audio: &PlatformAudio, applied: &mut Applied) -> Vec<String> {
     let choice = chosen();
     let mut failed = Vec::new();
-    // The same for both sides; their types differ.
+    // The same for both sides; their types differ. `$restarted`: whether
+    // what was running runs again after going back.
     macro_rules! side {
-        ($what:literal, $want:expr, $list:ident, $set:ident, $switch:ident, $applied:expr) => {{
+        ($what:literal, $field:ident, $list:ident, $switch:ident, $restarted:expr) => {{
+            let want = &choice.$field;
             let found = audio
                 .$list()
-                .find(|d| match $want {
+                .find(|d| match want {
                     Some(want) => key(d.id.as_str(), &d.name) == want,
                     None => d.index == 0,
                 })
                 .or_else(|| audio.$list().next());
-            if let Some(device) = found
-                && $applied.as_deref() != Some(device.id.as_str())
+            let target = found.map(|d| (key(d.id.as_str(), &d.name).to_owned(), d));
+            if let Some((target, device)) = target
+                && applied.$field.as_deref() != Some(target.as_str())
             {
-                let result = if live {
-                    audio.$switch(&device.id)
-                } else {
-                    audio.$set(&device.id)
-                };
-                match result {
+                let running = audio.is_recording_initialized();
+                match audio.$switch(&device.id) {
                     Ok(()) => {
-                        tracing::info!(device = %device.name, live, $what);
-                        $applied = Some(device.id.to_string());
+                        tracing::info!(device = %device.name, $what);
+                        applied.$field = Some(target);
                     }
                     Err(e) => {
                         tracing::warn!(device = %device.name, "choose {}: {e}", $what);
-                        failed.push(format!("{} {} didn't start: {e}", $what, device.name));
-                        // The one before, if it's still here; else unknown,
-                        // so the next choice is applied whatever it is.
-                        let before = $applied
-                            .take()
-                            .filter(|_| live)
-                            .and_then(|id| audio.$list().find(|d| d.id.as_str() == id));
-                        if let Some(before) = before
-                            && audio.$switch(&before.id).is_ok()
-                        {
-                            $applied = Some(before.id.to_string());
+                        failed.push(format!("The {} {} didn't start: {e}", $what, device.name));
+                        // The one before, if it's still here and starts
+                        // again; else unknown, so the next choice is applied
+                        // whatever it is.
+                        let before = applied.$field.take().and_then(|k| {
+                            audio.$list().find(|d| key(d.id.as_str(), &d.name) == k)
+                        });
+                        let back = before.filter(|before| {
+                            audio.$switch(&before.id).is_ok() && $restarted(running)
+                        });
+                        applied.$field = back.as_ref().map(|d| key(d.id.as_str(), &d.name).to_owned());
+                        // What's chosen is what's in use, as far as it's known.
+                        let mut chosen = CHOICE.lock();
+                        if chosen.$field == *want {
+                            chosen.$field = applied.$field.clone();
                         }
                     }
                 }
             }
         }};
     }
+    // Recording that ran before runs again: switching back only sets the
+    // device when the failed switch left it stopped.
+    let recording = |running: bool| {
+        !running || audio.is_recording_initialized() || audio.start_recording().is_ok()
+    };
+    // LiveKit has no way to restart playout from here: it's trusted.
+    let playout = |_: bool| true;
     side!(
         "microphone",
-        &choice.microphone,
+        microphone,
         recording_devices,
-        set_recording_device,
         switch_recording_device,
-        applied.microphone
+        recording
     );
     side!(
         "speaker",
-        &choice.speaker,
+        speaker,
         playout_devices,
-        set_playout_device,
         switch_playout_device,
-        applied.speaker
+        playout
     );
     failed
 }

@@ -15,6 +15,7 @@
     Room,
     RoomEvent,
     ConnectionState,
+    TrackEvent,
     Track,
     type RemoteTrack,
     type VideoCodec,
@@ -329,6 +330,13 @@
     const subscribed = [...r.remoteParticipants.values()]
       .some((p) => [...p.trackPublications.values()].some((pub) => pub.track === track));
     if (r.state === ConnectionState.Disconnected || !subscribed) return;
+    // LiveKit detaches it before saying the track is gone: it leaves then.
+    const detached = (el: HTMLMediaElement) => {
+      if (el !== element) return;
+      element.remove();
+      track.off(TrackEvent.ElementDetached, detached);
+    };
+    track.on(TrackEvent.ElementDetached, detached);
     document.body.appendChild(track.attach(element));
   }
 
@@ -339,7 +347,12 @@
     for (const kind of ['audioinput', 'audiooutput'] as const) {
       if (kind === 'audiooutput' && !canChooseSpeaker) continue;
       const id = connected(list, kind, chosenDevice(kind));
-      if (id && room === r && r.getActiveDevice(kind) !== id) await r.switchActiveDevice(kind, id).catch(() => false);
+      // The speaker LiveKit was given may not have taken (it can't be used
+      // before the microphone is allowed): what the voices play through.
+      const differs = kind === 'audiooutput'
+        ? [...document.querySelectorAll<HTMLAudioElement>('body > audio')].some((e) => e.sinkId !== id)
+        : r.getActiveDevice(kind) !== id;
+      if (id && room === r && differs) await r.switchActiveDevice(kind, id).catch(() => false);
     }
   }
   async function listDevices() {

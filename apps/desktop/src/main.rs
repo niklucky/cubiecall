@@ -278,9 +278,9 @@ pub struct Shell {
     /// starts nothing when it finishes. And for which room.
     preflight: u64,
     preflight_room: Option<String>,
-    /// Someone to poke (room, account, name) once the call about to start
+    /// People to poke (room, account, name) once the call about to start
     /// is there: it may wait for the microphone and camera to be chosen.
-    poke_after_join: Option<(String, String, String)>,
+    poke_after_join: Vec<(String, String, String)>,
 }
 
 struct GlobalShell(Entity<Shell>);
@@ -435,15 +435,15 @@ impl Shell {
         if self.checking_devices {
             // Into the room being asked about: the poke goes once it starts.
             if self.preflight_room.as_deref() == Some(room_id) {
-                self.poke_after_join =
-                    Some((room_id.to_owned(), principal.to_owned(), name.to_owned()));
+                self.poke_later(room_id, principal, name);
             }
             devices::focus(cx);
             return;
         }
         // The call may start later (asking about devices first): the poke
         // goes once it's there.
-        self.poke_after_join = Some((room_id.to_owned(), principal.to_owned(), name.to_owned()));
+        self.poke_after_join.clear();
+        self.poke_later(room_id, principal, name);
         if self.store.rooms.iter().any(|r| r.id == room_id) {
             self.join_saved(room_id, cx);
         } else {
@@ -451,10 +451,21 @@ impl Shell {
         }
     }
 
+    fn poke_later(&mut self, room_id: &str, principal: &str, name: &str) {
+        if !self
+            .poke_after_join
+            .iter()
+            .any(|(r, p, _)| r == room_id && p == principal)
+        {
+            self.poke_after_join
+                .push((room_id.to_owned(), principal.to_owned(), name.to_owned()));
+        }
+    }
+
     /// Not joining after all (devices not chosen): nobody is poked, and
     /// another call can start.
     pub fn cancel_join(&mut self) {
-        self.poke_after_join = None;
+        self.poke_after_join.clear();
         self.checking_devices = false;
         self.preflight += 1;
     }
@@ -491,7 +502,7 @@ impl Shell {
     /// if that's never been asked, or what's connected has changed since.
     fn start_call(&mut self, room: RoomRef, cx: &mut Context<Self>) {
         if self.args.session.is_none() {
-            self.poke_after_join = None;
+            self.poke_after_join.clear();
             self.sign_in(Some(room.id), cx);
             return;
         }
@@ -501,7 +512,7 @@ impl Shell {
             return;
         }
         if self.call.is_some() {
-            self.poke_after_join = None;
+            self.poke_after_join.clear();
             return;
         }
         self.preflight_room = Some(room.id.clone());
@@ -552,13 +563,13 @@ impl Shell {
     ) {
         self.checking_devices = false;
         if self.call.is_some() {
-            self.poke_after_join = None;
+            self.poke_after_join.clear();
             return;
         }
-        let poke = self
-            .poke_after_join
-            .take()
-            .filter(|(id, _, _)| *id == room.id);
+        let pokes: Vec<_> = std::mem::take(&mut self.poke_after_join)
+            .into_iter()
+            .filter(|(id, _, _)| *id == room.id)
+            .collect();
         if let Some(lister) = lister {
             cx.spawn(async move |_, cx| {
                 cx.background_executor()
@@ -572,7 +583,7 @@ impl Shell {
         if let Some(camera) = camera {
             call.update(cx, |c, _| c.set_camera_on_join(camera));
         }
-        if let Some((_, principal, name)) = poke {
+        for (_, principal, name) in pokes {
             call.update(cx, |c, cx| c.poke_or_queue(&principal, &name, cx));
         }
         let subscription = cx.subscribe(&call, |shell, call, ended: &Ended, cx| {
@@ -1006,7 +1017,7 @@ fn main() {
             checking_devices: false,
             preflight: 0,
             preflight_room: None,
-            poke_after_join: None,
+            poke_after_join: Vec::new(),
             save_soon: None,
         });
         cx.set_global(GlobalShell(shell.clone()));

@@ -409,6 +409,9 @@ impl Shell {
         );
         self.store.save();
         self.auth_message = SESSION_EXPIRED.into();
+        // A call being prepared was that session's.
+        self.cancel_join();
+        crate::devices::close_before_call(cx);
         cx.notify();
         true
     }

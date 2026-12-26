@@ -402,7 +402,8 @@ fn link(activate: &IMFActivate) -> Option<String> {
 }
 
 /// Each camera's id (`found`: names and links): its name, or if another
-/// has that name too, its link (plugged in elsewhere, it's asked again).
+/// has that name too, its name and link ("name|link"; plugged in
+/// elsewhere, it's asked again). [`at`] finds it again either way.
 fn ids(found: &[(Option<String>, Option<String>)]) -> Vec<String> {
     found
         .iter()
@@ -415,12 +416,24 @@ fn ids(found: &[(Option<String>, Option<String>)]) -> Vec<String> {
                 .count()
                 > 1;
             match link {
-                Some(link) if shared => link.clone(),
+                Some(link) if shared => format!("{name}|{link}"),
                 _ if shared => format!("{name} #{}", at + 1),
                 _ => name.to_owned(),
             }
         })
         .collect()
+}
+
+/// Where the camera `id` is among `found`, even after its twin came or
+/// went (which changes how it's known): by id, else by its link, else by
+/// its name.
+fn at(found: &[(Option<String>, Option<String>)], id: &str) -> Option<usize> {
+    let ids = ids(found);
+    let (name, link) = id.split_once('|').map_or((id, None), |(n, l)| (n, Some(l)));
+    ids.iter()
+        .position(|i| i == id)
+        .or_else(|| link.and_then(|l| found.iter().position(|(_, f)| f.as_deref() == Some(l))))
+        .or_else(|| found.iter().position(|(n, _)| n.as_deref() == Some(name)))
 }
 
 /// Every video capture device, in the system's order.
@@ -459,7 +472,7 @@ impl Device {
                         .iter()
                         .map(|d| (friendly_name(d), link(d)))
                         .collect();
-                    ids(&found).iter().position(|i| i == id)
+                    at(&found, id)
                 })
                 .unwrap_or(0);
             anyhow::ensure!(at < devices.len(), "no camera found");

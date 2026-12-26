@@ -303,6 +303,7 @@ impl DeviceWindow {
             loop {
                 cx.background_executor().timer(METER).await;
                 let alive = this.update(cx, |this, cx| {
+                    this.follow_engine(cx);
                     let level = this.meter.as_ref().map_or(0.0, MicLevel::level);
                     if (level - this.level).abs() > 0.01 {
                         this.level = level;
@@ -314,6 +315,24 @@ impl DeviceWindow {
                 }
             }
         })
+    }
+
+    /// In a call, a microphone or speaker that didn't start was switched
+    /// back, and the choice with it: shown (and listened to) as it is.
+    fn follow_engine(&mut self, cx: &mut Context<Self>) {
+        if self.joining() {
+            return;
+        }
+        let now = devices::chosen();
+        if now.microphone != self.choice.microphone {
+            self.choice.microphone = now.microphone;
+            self.listen(cx);
+            cx.notify();
+        }
+        if now.speaker != self.choice.speaker {
+            self.choice.speaker = now.speaker;
+            cx.notify();
+        }
     }
 
     /// Your camera, here: the call's when it's on, else a preview of the
