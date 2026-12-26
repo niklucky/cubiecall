@@ -10,18 +10,20 @@ use std::time::Duration;
 
 use block2::RcBlock;
 use gpui::{
-    App, Context, Size, Window, WindowBackgroundAppearance, WindowBounds, WindowKind, WindowOptions,
+    App, AsyncApp, Context, Size, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowKind, WindowOptions,
 };
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
+use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplicationDidBecomeActiveNotification, NSApplicationDidChangeScreenParametersNotification,
     NSApplicationDidHideNotification, NSApplicationDidResignActiveNotification,
     NSApplicationDidUnhideNotification, NSEvent, NSMenu, NSMenuItem, NSScreen, NSSound, NSView,
-    NSWindow, NSWindowDidChangeOcclusionStateNotification, NSWindowDidChangeScreenNotification,
-    NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask, NSWindowWillCloseNotification,
-    NSWorkspace, NSWorkspaceActiveSpaceDidChangeNotification,
+    NSViewLayerContentsPlacement, NSWindow, NSWindowDidChangeOcclusionStateNotification,
+    NSWindowDidChangeScreenNotification, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowWillCloseNotification, NSWorkspace,
+    NSWorkspaceActiveSpaceDidChangeNotification,
 };
 use objc2_core_graphics::{CGEventSource, CGEventSourceStateID, CGEventType};
 use objc2_foundation::{
@@ -367,14 +369,19 @@ pub fn hidden_floating_options(bounds: WindowBounds) -> WindowOptions {
     }
 }
 
-fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+/// GPUI's view: the one whose layer it draws into.
+fn ns_view(window: &Window) -> Option<Retained<NSView>> {
     let handle = HasWindowHandle::window_handle(window).ok()?;
     let RawWindowHandle::AppKit(handle) = handle.as_raw() else {
         return None;
     };
     // SAFETY: GPUI hands out its live NSView; we're on the main thread.
     let view: &NSView = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-    view.window()
+    Some(view.retain())
+}
+
+fn ns_window(window: &Window) -> Option<Retained<NSWindow>> {
+    ns_view(window)?.window()
 }
 
 fn apply_mask(window: &NSWindow, mask: &Mask) {
@@ -512,11 +519,19 @@ pub fn resize(window: &Window, size: Size<f32>, mask: Mask, anchor: Anchor, cx: 
         .detach();
 }
 
+/// After a resize, the view draws again this long later, and again after the
+/// second wait. The frame GPUI drew just before the resize goes out through
+/// its display link a frame or two late, so it can reach the screen after
+/// the one AppKit took during the resize, and nothing replaces it until the
+/// view next draws (seconds, for a quiet pill).
+const REDRAW_AFTER_RESIZE: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
+
 /// Like [`resize`], but first runs `before` on the view, in the same turn as
 /// the frame change, so whatever the view draws next matches the new frame.
 /// Several resizes may be on their way at once; each brings its own state.
 /// `after` says where the windows riding on this one go now, in that same
-/// turn too.
+/// turn too. The view draws again shortly after (see
+/// [`REDRAW_AFTER_RESIZE`]).
 pub fn resize_with<V: 'static>(
     window: &Window,
     size: Size<f32>,
@@ -526,18 +541,73 @@ pub fn resize_with<V: 'static>(
     before: impl FnOnce(&mut V, &mut Context<V>) + 'static,
     after: impl FnOnce(&mut V, &mut Context<V>) -> Vec<Placement> + 'static,
 ) {
-    let Some(ns) = ns_window(window) else {
+    let Some(gpui_view) = ns_view(window) else {
+        return;
+    };
+    let Some(ns) = gpui_view.window() else {
         return;
     };
     cx.spawn(async move |view, cx| {
-        if view.update(cx, |v, cx| before(v, cx)).is_ok() {
-            set_frame(&ns, size, &mask, anchor);
-            if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
-                place_now(placements);
-            }
+        if view.update(cx, |v, cx| before(v, cx)).is_err() {
+            return;
         }
+        pin_stale_frame(&gpui_view, &ns, size, anchor);
+        set_frame(&ns, size, &mask, anchor);
+        if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
+            place_now(placements);
+        }
+        redraw_after_resize(view, cx).await;
     })
     .detach();
+}
+
+/// Draw the view again after a resize: see [`REDRAW_AFTER_RESIZE`].
+async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, cx: &mut AsyncApp) {
+    for wait in REDRAW_AFTER_RESIZE {
+        cx.background_executor().timer(wait).await;
+        if view.update(cx, |_, cx| cx.notify()).is_err() {
+            return;
+        }
+    }
+}
+
+/// A frame drawn for a window's old size that's on screen after a resize is
+/// stretched to the new size by default: the pill squashed to about half its
+/// height when the name card over it closed. Keep such a frame at its size
+/// instead, by the edges that stay where they are. Those are the pill's, so
+/// the pill shows where it is and only the card is missing (or cut off)
+/// until the next frame.
+fn pin_stale_frame(view: &NSView, ns: &NSWindow, size: Size<f32>, anchor: Anchor) {
+    let Anchor::Point { before, after } = anchor else {
+        return;
+    };
+    let frame = ns.frame();
+    let (w, h) = (size.width as f64, size.height as f64);
+    // The point stays on screen, so an edge stays where it is if the point
+    // is as far from it after the resize as before.
+    let same = |a: f64, b: f64| (a - b).abs() < 0.5;
+    let (before, after) = (
+        (before.0 as f64, before.1 as f64),
+        (after.0 as f64, after.1 as f64),
+    );
+    let left = same(before.0, after.0);
+    let right = same(frame.size.width - before.0, w - after.0);
+    let top = same(before.1, after.1);
+    let bottom = same(frame.size.height - before.1, h - after.1);
+    // An axis whose size doesn't change keeps both edges: either will do.
+    use NSViewLayerContentsPlacement as P;
+    let placement = match (top, bottom, left, right) {
+        (true, _, true, _) => P::TopLeft,
+        (true, _, _, true) => P::TopRight,
+        (true, ..) => P::Top,
+        (_, true, true, _) => P::BottomLeft,
+        (_, true, _, true) => P::BottomRight,
+        (_, true, ..) => P::Bottom,
+        (.., true, _) => P::Left,
+        (.., true) => P::Right,
+        _ => P::Center,
+    };
+    view.setLayerContentsPlacement(placement);
 }
 
 /// Move and resize `window` so the point `at` of its content (from its
@@ -566,6 +636,7 @@ pub fn move_with<V: 'static>(
             if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
                 place_now(placements);
             }
+            redraw_after_resize(view, cx).await;
         }
     })
     .detach();
