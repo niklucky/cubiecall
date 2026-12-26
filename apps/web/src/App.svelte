@@ -1,12 +1,12 @@
 <script lang="ts">
   import Face from './Face.svelte';
-  import Icon from './Icon.svelte';
+  import Icon, { type IconName } from './Icon.svelte';
   import Lobby from './Lobby.svelte';
   import { arrange, pinKey } from './layout';
   import { tick } from 'svelte';
   import { copy, firstName, hue, roomLink } from './ui';
   import { keep, kept } from './site';
-  import type { JoinOptions } from './media';
+  import { canChooseSpeaker, chooseDevice, chosenDevice, connected, type DeviceKind, type JoinOptions } from './media';
   import { videoTrack } from './video';
   import {
     ConnectionError,
@@ -15,6 +15,8 @@
     Room,
     RoomEvent,
     Track,
+    createAudioAnalyser,
+    type LocalAudioTrack,
     type RemoteTrack,
     type VideoCodec,
   } from 'livekit-client';
@@ -65,7 +67,8 @@
   let transcribedBy = $state<{ identity: string; name: string } | null>(null);
   let lines = $state<Line[]>([]);
   // The side panel (a sheet on a phone), and the share button's menu.
-  let panel = $state<'' | 'people' | 'transcript'>('');
+  type Panel = 'people' | 'transcript' | 'settings';
+  let panel = $state<'' | Panel>('');
   let shareMenu = $state(false);
   let popupMax = $state(0);
   let copied = $state(false);
@@ -110,6 +113,12 @@
   let poked = $state<Record<string, string>>({});
   // When each of those goes off screen again.
   const pokedTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  // Settings: the devices this browser has, the ones the call uses, and how
+  // loud the microphone is while they're open.
+  let devices = $state.raw<MediaDeviceInfo[]>([]);
+  let active = $state<Record<DeviceKind, string>>({ audioinput: '', videoinput: '', audiooutput: '' });
+  let micLevel = $state(0);
+  let deviceError = $state('');
 
   const refresh = () => {
     if (!room) return;
@@ -213,6 +222,7 @@
           sharing = null;
           panel = '';
           shareMenu = false;
+          deviceError = '';
           lastSpeaker = '';
           clearTimeout(speakerTimer);
           speakerAt = 0;
@@ -261,6 +271,8 @@
       ]) {
         r.on(ev, refresh);
       }
+      r.on(RoomEvent.ActiveDeviceChanged, () => { if (room === r) readActive(); })
+        .on(RoomEvent.MediaDevicesChanged, () => { if (room === r && panel === 'settings') void listDevices(); });
       try {
         await r.connect(url, token);
       } catch (e) {
@@ -283,6 +295,7 @@
         ...(options.microphone ? [r.localParticipant.setMicrophoneEnabled(true, { deviceId: options.audioDeviceId }).catch(e => { if (room === r) error = `Microphone could not start: ${e.message}`; })] : []),
         ...(options.camera ? [r.localParticipant.setCameraEnabled(true, { deviceId: options.videoDeviceId }).catch(e => { if (room === r) error = `Camera could not start: ${e.message}`; })] : []),
       ]);
+      if (room === r) await useChosen(r);
       if (room === r) refresh();
     } catch (e) {
       await connecting?.disconnect();
@@ -291,6 +304,73 @@
       throw e;
     }
   }
+
+  /** The microphone and speaker this browser chose last time, once it shows
+   *  them (after the microphone is allowed); the camera came from the lobby. */
+  async function useChosen(r: Room) {
+    const list = await navigator.mediaDevices?.enumerateDevices().catch(() => []) ?? [];
+    for (const kind of ['audioinput', 'audiooutput'] as const) {
+      if (kind === 'audiooutput' && !canChooseSpeaker) continue;
+      const id = connected(list, kind, chosenDevice(kind));
+      if (id && room === r && r.getActiveDevice(kind) !== id) await r.switchActiveDevice(kind, id).catch(() => {});
+    }
+  }
+  async function listDevices() {
+    try { devices = await navigator.mediaDevices?.enumerateDevices() ?? []; } catch { devices = []; }
+    readActive();
+  }
+  function readActive() {
+    if (!room) return;
+    active = {
+      audioinput: room.getActiveDevice('audioinput') ?? '',
+      videoinput: room.getActiveDevice('videoinput') ?? '',
+      audiooutput: room.getActiveDevice('audiooutput') ?? '',
+    };
+  }
+  // Without a name until access is allowed: those can't be chosen.
+  const devicesOf = (kind: DeviceKind) => devices.filter((d) => d.kind === kind && d.deviceId);
+  /** The one in use, or the system's own before any is chosen. */
+  function inUse(kind: DeviceKind) {
+    const list = devicesOf(kind);
+    if (list.some((d) => d.deviceId === active[kind])) return active[kind];
+    return (list.find((d) => d.deviceId === 'default') ?? list[0])?.deviceId ?? '';
+  }
+  async function useDevice(kind: DeviceKind, id: string) {
+    const r = room;
+    if (!r) return;
+    deviceError = '';
+    try {
+      await r.switchActiveDevice(kind, id);
+      chooseDevice(kind, id);
+    } catch (e) {
+      if (room === r) deviceError = `${DEVICE[kind].label} could not switch: ${(e as Error).message}`;
+    }
+    if (room === r) readActive();
+  }
+  const DEVICE: Record<DeviceKind, { label: string; icon: IconName; none: string }> = {
+    audioinput: { label: 'Microphone', icon: 'mic', none: 'Turn your microphone on to choose one.' },
+    videoinput: { label: 'Camera', icon: 'video', none: 'Turn your camera on to choose one.' },
+    audiooutput: { label: 'Speaker', icon: 'volume', none: 'Turn your microphone on to choose one.' },
+  };
+  // How loud the microphone is, while Settings are open: a copy of it, so
+  // the call's own track is left alone.
+  $effect(() => {
+    void active.audioinput;
+    const track = panel === 'settings' && micOn ? room?.localParticipant.getTrackPublication(Track.Source.Microphone)?.audioTrack : undefined;
+    if (!track) return;
+    const { calculateVolume, cleanup } = createAudioAnalyser(track as LocalAudioTrack, { cloneTrack: true });
+    const timer = setInterval(() => {
+      const db = 20 * Math.log10(Math.max(calculateVolume(), 1e-6));
+      micLevel = Math.min(1, Math.max(0, (db + 60) / 60));
+    }, 80);
+    return () => { clearInterval(timer); void cleanup(); micLevel = 0; };
+  });
+  $effect(() => {
+    if (panel !== 'settings') return;
+    void listDevices();
+    navigator.mediaDevices?.addEventListener('devicechange', listDevices);
+    return () => navigator.mediaDevices?.removeEventListener('devicechange', listDevices);
+  });
 
   function showPoke(next: Poke | null) {
     clearTimeout(pokeTimer);
@@ -499,7 +579,7 @@
     return `${h ? `${h}:` : ''}${mm}:${String(s % 60).padStart(2, '0')}`;
   });
 
-  function togglePanel(which: 'people' | 'transcript', from?: EventTarget | null) {
+  function togglePanel(which: Panel, from?: EventTarget | null) {
     if (panel === which) closePanel();
     else openPanel(which, from);
   }
@@ -515,7 +595,7 @@
   // What opened the panel: the button clicked (Safari doesn't focus buttons
   // on a click), taken before the stage turns inert under the sheet.
   let panelOpener: HTMLElement | null = null;
-  function openPanel(which: 'people' | 'transcript', from?: EventTarget | null) {
+  function openPanel(which: Panel, from?: EventTarget | null) {
     if (!panel) panelOpener = from instanceof HTMLElement ? from : null;
     panel = which;
     // Who can be poked may have changed since it was last asked.
@@ -615,6 +695,21 @@
 </script>
 
 <svelte:window onkeydown={keydown} onclick={closeMenus} />
+
+{#snippet chooser(kind: DeviceKind)}
+  {@const list = devicesOf(kind)}
+  {@const what = DEVICE[kind]}
+  <label class="field">
+    <span class="what"><Icon name={what.icon} size={15} />{what.label}</span>
+    {#if list.length}
+      <select value={inUse(kind)} onchange={(e) => useDevice(kind, e.currentTarget.value)}>
+        {#each list as d, i (d.deviceId)}<option value={d.deviceId}>{d.label || `${what.label} ${i + 1}`}</option>{/each}
+      </select>
+    {:else}
+      <span class="hint">{what.none}</span>
+    {/if}
+  </label>
+{/snippet}
 
 <main class:call={status === 'connected'}>
   {#if switching}
@@ -740,7 +835,7 @@
       {#if panel}
         <button class="scrim" aria-label="Close" tabindex="-1" onclick={closePanel}></button>
         <aside class="panel" bind:this={panelEl} role={narrow ? 'dialog' : 'complementary'}
-          aria-label={panel === 'people' ? 'People' : 'Transcript'}>
+          aria-label={panel === 'people' ? 'People' : panel === 'settings' ? 'Settings' : 'Transcript'}>
           <div class="tabs">
             <button class="tab" aria-pressed={panel === 'people'} onclick={() => openPanel('people')}>
               People <span class="n">{inCall.length}</span>
@@ -748,6 +843,7 @@
             {#if hasTranscript}
               <button class="tab" aria-pressed={panel === 'transcript'} onclick={() => openPanel('transcript')}>Transcript</button>
             {/if}
+            <button class="tab" aria-pressed={panel === 'settings'} onclick={() => openPanel('settings')}>Settings</button>
             <span class="sp"></span>
             <button class="icon-btn" aria-label="Close" onclick={closePanel}><Icon name="x" size={16} /></button>
           </div>
@@ -796,6 +892,18 @@
                 <Icon name={copied ? 'check' : 'copy'} size={14} />
               </button>
               <a href={`/?manage=${encodeURIComponent(roomName)}`} target="_blank" rel="noopener noreferrer">Room access</a>
+            </div>
+          {:else if panel === 'settings'}
+            <div class="scroll settings">
+              {@render chooser('audioinput')}
+              <div class="meter" role="meter" aria-label="Microphone level" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(micLevel * 100)}>
+                <i style:transform="scaleX({micLevel})"></i>
+              </div>
+              <p class="hint">{micOn ? 'Say something: the bar moves when it hears you.' : 'Your microphone is off.'}</p>
+              {@render chooser('videoinput')}
+              {#if canChooseSpeaker}{@render chooser('audiooutput')}{/if}
+              {#if deviceError}<p class="hint bad" role="alert">{deviceError}</p>{/if}
+              <p class="hint kept">This browser remembers what you choose for your next call.</p>
             </div>
           {:else}
             <div class="transcript-head">
@@ -872,6 +980,10 @@
             <Icon name="captions" size={20} />
           </button>
         {/if}
+        <button class="tb" class:sel={panel === 'settings'} onclick={(e) => togglePanel('settings', e.currentTarget)}
+          aria-label="Microphone and camera settings" title="Microphone and camera" aria-pressed={panel === 'settings'}>
+          <Icon name="settings" size={20} />
+        </button>
       </div>
       <button class="leave" onclick={leave} title="Leave the call" aria-label="Leave">
         <Icon name="phone-off" size={18} /><span>Leave</span>
@@ -1010,6 +1122,16 @@
   .bubble { max-width: 86%; padding: 6px 11px; border-radius: 14px; background: var(--raised2); line-height: 19px; font-size: 13.5px; overflow-wrap: anywhere; }
   .mine .bubble { background: color-mix(in srgb, var(--accent) 30%, var(--raised)); }
   .bubble.draft { color: var(--dim); }
+  .settings { display: flex; flex-direction: column; gap: 6px; padding-top: 14px; }
+  .field { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .field:first-child { margin-top: 0; }
+  .what { display: flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; color: var(--dim); }
+  .field select { width: 100%; height: 38px; padding: 0 10px; border: 0; border-radius: 10px; background: var(--stage); color: var(--text); font: inherit; font-size: 13.5px; }
+  .field select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .meter { height: 6px; margin-top: 4px; border-radius: 3px; background: var(--stage); overflow: hidden; }
+  .meter i { display: block; height: 100%; background: var(--live); transform-origin: left; transform: scaleX(0); transition: transform 80ms linear; }
+  .hint.bad { color: #ffb4ae; }
+  .hint.kept { margin-top: 14px; }
 
   /* Toolbar */
   .bar { flex: none; display: flex; align-items: center; justify-content: center; gap: 10px; padding: 12px; }
@@ -1053,5 +1175,5 @@
     .panel { position: absolute; left: 0; right: 0; bottom: 0; z-index: 6; width: auto; height: min(70%, 520px); margin: 0; border-radius: 18px 18px 0 0; box-shadow: 0 -12px 40px rgb(0 0 0 / 40%); }
     .tabs { height: 52px; }
   }
-  @media (prefers-reduced-motion: reduce) { .tile::after, .expand, .pick.corner { transition: none; } }
+  @media (prefers-reduced-motion: reduce) { .tile::after, .expand, .pick.corner, .meter i { transition: none; } }
 </style>

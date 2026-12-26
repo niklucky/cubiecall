@@ -1,0 +1,430 @@
+//! Which microphone, speaker and camera a call uses, and a look at them
+//! before it starts (a camera preview, the microphone's level).
+//!
+//! Microphones and speakers are WebRTC's audio device module's, which plays
+//! and records the call. They're known by name: its indices move when a
+//! device comes or goes, and a Mac's have no other id. Cameras are the
+//! system's, known by its id for them. Nothing chosen is the system's
+//! default, followed as it changes.
+//!
+//! Test instances (`CUBIE_NO_MIC`) list made-up microphones and speakers and
+//! open none of them.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
+
+use livekit::PlatformAudio;
+use livekit::webrtc::prelude::VideoResolution;
+use livekit::webrtc::video_source::native::NativeVideoSource;
+use parking_lot::Mutex;
+
+use crate::FrameSink;
+use crate::permissions::{self, MediaDevice};
+
+/// A microphone, speaker or camera.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Device {
+    /// What a [`Choice`] keeps: the name for sound, the system's id for a camera.
+    pub id: String,
+    pub name: String,
+}
+
+/// What's connected now.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Devices {
+    pub microphones: Vec<Device>,
+    pub speakers: Vec<Device>,
+    pub cameras: Vec<Device>,
+}
+
+impl Devices {
+    /// The same devices, in any order: what's remembered to tell whether
+    /// anything came or went since you last chose.
+    pub fn fingerprint(&self) -> Vec<String> {
+        let mut all: Vec<String> = [
+            ("mic", &self.microphones),
+            ("speaker", &self.speakers),
+            ("camera", &self.cameras),
+        ]
+        .iter()
+        .flat_map(|(kind, list)| list.iter().map(move |d| format!("{kind}:{}", d.id)))
+        .collect();
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    /// Whether there's anything to choose: more than one of something.
+    pub fn any_choice(&self) -> bool {
+        self.microphones.len() > 1 || self.speakers.len() > 1 || self.cameras.len() > 1
+    }
+}
+
+/// The devices to use; `None` is the system's default.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Choice {
+    pub microphone: Option<String>,
+    pub speaker: Option<String>,
+    pub camera: Option<String>,
+}
+
+static CHOICE: Mutex<Choice> = Mutex::new(Choice {
+    microphone: None,
+    speaker: None,
+    camera: None,
+});
+
+/// Use these from now on: for every call's audio from its start, and for
+/// every camera as it opens. A call already going changes its sound with
+/// [`crate::Engine::use_chosen_devices`]; its camera, by starting it again.
+pub fn choose(choice: Choice) {
+    *CHOICE.lock() = choice;
+}
+
+pub fn chosen() -> Choice {
+    CHOICE.lock().clone()
+}
+
+/// Lists the devices. Holds WebRTC's audio device module while it lives
+/// (the call reuses it), so asking again is cheap. Make it off the UI
+/// thread: the first one can take a moment.
+pub struct Lister {
+    audio: Option<PlatformAudio>,
+}
+
+impl Lister {
+    pub fn new() -> Self {
+        let audio = if crate::no_mic() {
+            None
+        } else {
+            PlatformAudio::new()
+                .inspect_err(|e| tracing::warn!("audio devices: {e}"))
+                .ok()
+        };
+        Self { audio }
+    }
+
+    pub fn list(&self) -> Devices {
+        let (microphones, speakers) = match &self.audio {
+            Some(audio) => (
+                real(audio.recording_devices().map(|d| (d.index, d.name))),
+                real(audio.playout_devices().map(|d| (d.index, d.name))),
+            ),
+            None if crate::no_mic() => (
+                fake(&["MacBook Pro Microphone", "Studio Display Microphone"]),
+                fake(&["MacBook Pro Speakers", "Studio Display Speakers"]),
+            ),
+            None => Default::default(),
+        };
+        Devices {
+            microphones,
+            speakers,
+            cameras: crate::camera::list(),
+        }
+    }
+}
+
+impl Default for Lister {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn fake(names: &[&str]) -> Vec<Device> {
+    names
+        .iter()
+        .map(|n| Device {
+            id: (*n).to_owned(),
+            name: (*n).to_owned(),
+        })
+        .collect()
+}
+
+/// WebRTC's list without the entries that stand for the system's default
+/// (a Mac's first is "default (…)", Windows' are "Default - …" and
+/// "Communication - …"): "System default" is a choice of its own.
+fn real(devices: impl Iterator<Item = (usize, String)>) -> Vec<Device> {
+    let mut list: Vec<Device> = Vec::new();
+    for (index, name) in devices {
+        tracing::debug!(index, %name, "audio device");
+        if name.is_empty() || default_alias(&name) || list.iter().any(|d| d.name == name) {
+            continue;
+        }
+        list.push(Device {
+            id: name.clone(),
+            name,
+        });
+    }
+    list
+}
+
+fn default_alias(name: &str) -> bool {
+    name.starts_with("default (")
+        || name.starts_with("Default - ")
+        || name.starts_with("Communication - ")
+}
+
+/// Points `audio` at the chosen microphone and speaker. `live` while a
+/// call's sound runs: then each is stopped, changed and started again.
+pub(crate) fn apply(audio: &PlatformAudio, live: bool) {
+    let choice = chosen();
+    let mic = audio
+        .recording_devices()
+        .find(|d| match &choice.microphone {
+            Some(name) => &d.name == name,
+            None => d.index == 0,
+        })
+        .or_else(|| audio.recording_devices().next());
+    if let Some(mic) = mic {
+        let result = if live {
+            audio.switch_recording_device(&mic.id)
+        } else {
+            audio.set_recording_device(&mic.id)
+        };
+        match result {
+            Ok(()) => tracing::info!(microphone = %mic.name, live, "microphone"),
+            Err(e) => tracing::warn!(microphone = %mic.name, "choose microphone: {e}"),
+        }
+    }
+    let speaker = audio
+        .playout_devices()
+        .find(|d| match &choice.speaker {
+            Some(name) => &d.name == name,
+            None => d.index == 0,
+        })
+        .or_else(|| audio.playout_devices().next());
+    if let Some(speaker) = speaker {
+        let result = if live {
+            audio.switch_playout_device(&speaker.id)
+        } else {
+            audio.set_playout_device(&speaker.id)
+        };
+        match result {
+            Ok(()) => tracing::info!(speaker = %speaker.name, live, "speaker"),
+            Err(e) => tracing::warn!(speaker = %speaker.name, "choose speaker: {e}"),
+        }
+    }
+}
+
+/// A camera shown only to you, before a call or to choose one. Dropping it
+/// turns the camera off.
+pub struct CameraPreview {
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for CameraPreview {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Opens `camera` (`None`: the system's default) and sends its frames to
+/// `sink`, asking for access first. `failed` hears why it couldn't.
+pub fn preview_camera(
+    camera: Option<String>,
+    sink: Arc<dyn FrameSink>,
+    failed: impl FnOnce(String) + Send + 'static,
+) -> CameraPreview {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopping = stop.clone();
+    let spawned = std::thread::Builder::new()
+        .name("camera-preview".into())
+        .spawn(move || {
+            // The video source keeps itself alive with a task of its own.
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => return failed(format!("{e:#}")),
+            };
+            rt.block_on(async move {
+                let stopped = || stopping.load(Ordering::Relaxed);
+                if !crate::camera::synthetic() && !permissions::request(MediaDevice::Camera).await {
+                    return failed(format!(
+                        "Camera access is off. Allow it in {}",
+                        permissions::where_to_allow(MediaDevice::Camera)
+                    ));
+                }
+                if stopped() {
+                    return;
+                }
+                // Its frames go nowhere but the preview.
+                let source = NativeVideoSource::new(
+                    VideoResolution {
+                        width: 1280,
+                        height: 720,
+                    },
+                    false,
+                );
+                let capture = match crate::camera::open(source, Some(sink), camera) {
+                    Ok(capture) => capture,
+                    Err(e) => return failed(format!("{e:#}")),
+                };
+                while !stopped() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                drop(capture);
+            });
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("camera preview thread: {e}");
+    }
+    CameraPreview { stop }
+}
+
+/// How loud a microphone is, while it's held: for a meter.
+pub struct MicLevel {
+    level: Arc<AtomicU32>,
+    stop: Arc<AtomicBool>,
+}
+
+impl MicLevel {
+    /// 0 (silence, or below -60 dBFS) to 1 (full scale), falling back
+    /// gently after a peak.
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Ordering::Relaxed))
+    }
+}
+
+impl Drop for MicLevel {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Listens to `microphone` (by name; `None`: the system's default) outside
+/// any call. A Mac's own capture, not WebRTC's, so it also works in a call.
+/// Test instances read `CUBIE_FAKE_MIC` instead, if it's set.
+pub fn listen_to_mic(
+    microphone: Option<String>,
+    failed: impl FnOnce(String) + Send + 'static,
+) -> MicLevel {
+    let level = Arc::new(AtomicU32::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (out, stopping) = (level.clone(), stop.clone());
+    let spawned = std::thread::Builder::new()
+        .name("mic-level".into())
+        .spawn(move || {
+            if let Err(e) = meter(microphone, &out, &stopping) {
+                failed(format!("{e:#}"));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!("mic level thread: {e}");
+    }
+    MicLevel { level, stop }
+}
+
+fn meter(microphone: Option<String>, out: &AtomicU32, stop: &AtomicBool) -> anyhow::Result<()> {
+    let stopped = || stop.load(Ordering::Relaxed);
+    let fake = crate::no_mic();
+    if fake && std::env::var_os("CUBIE_FAKE_MIC").is_none() {
+        return Ok(());
+    }
+    if !fake && !allowed(MediaDevice::Microphone) {
+        anyhow::bail!(
+            "Microphone access is off. Allow it in {}",
+            permissions::where_to_allow(MediaDevice::Microphone)
+        );
+    }
+    if stopped() {
+        return Ok(());
+    }
+    let (frames, from_mic) = std::sync::mpsc::sync_channel::<Vec<f32>>(64);
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let source: Box<dyn Send> = if fake {
+        Box::new(crate::mic::fake(frames, stop_flag.clone())?)
+    } else {
+        crate::mic::open(frames, microphone.as_deref())?
+    };
+    let mut shown = 0f32;
+    while !stopped() {
+        match from_mic.recv_timeout(Duration::from_millis(100)) {
+            Ok(samples) => {
+                let now = loudness(&samples);
+                // Up at once, down at about 12 dB a second (frames are ~10 ms).
+                shown = if now > shown {
+                    now
+                } else {
+                    (shown - 0.002 * samples.len() as f32 / 48.0).max(now)
+                };
+                out.store(shown.to_bits(), Ordering::Relaxed);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => break,
+        }
+    }
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(source);
+    Ok(())
+}
+
+/// RMS in dBFS, from -60 (0) to 0 (1).
+fn loudness(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mean = samples.iter().map(|s| s * s).sum::<f32>() / samples.len() as f32;
+    let db = 10.0 * mean.max(1e-12).log10();
+    ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// Asks for access if it hasn't been answered; whether it's allowed.
+fn allowed(device: MediaDevice) -> bool {
+    match tokio::runtime::Builder::new_current_thread().build() {
+        Ok(rt) => rt.block_on(permissions::request(device)),
+        Err(e) => {
+            tracing::warn!("permission runtime: {e}");
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_entries_are_not_devices() {
+        let list = real(
+            [
+                (0, "default (MacBook Pro Microphone)".to_owned()),
+                (1, "MacBook Pro Microphone".to_owned()),
+                (2, "Logitech BRIO".to_owned()),
+                (3, "Logitech BRIO".to_owned()),
+            ]
+            .into_iter(),
+        );
+        let names: Vec<_> = list.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["MacBook Pro Microphone", "Logitech BRIO"]);
+    }
+
+    #[test]
+    fn the_same_devices_in_another_order_are_the_same() {
+        let one = Devices {
+            microphones: fake(&["A", "B"]),
+            speakers: fake(&["C"]),
+            cameras: vec![],
+        };
+        let two = Devices {
+            microphones: fake(&["B", "A"]),
+            speakers: fake(&["C"]),
+            cameras: vec![],
+        };
+        assert_eq!(one.fingerprint(), two.fingerprint());
+        let three = Devices {
+            microphones: fake(&["A"]),
+            ..two
+        };
+        assert_ne!(one.fingerprint(), three.fingerprint());
+    }
+
+    #[test]
+    fn loudness_runs_from_quiet_to_full() {
+        assert_eq!(loudness(&[0.0; 480]), 0.0);
+        assert!((loudness(&[1.0; 480]) - 1.0).abs() < 1e-6);
+        assert!((loudness(&[0.1; 480]) - (40.0 / 60.0)).abs() < 1e-3);
+    }
+}

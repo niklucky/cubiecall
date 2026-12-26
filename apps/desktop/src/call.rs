@@ -132,7 +132,7 @@ pub struct Video {
 impl Video {
     /// `max_fps` caps repaints (your own previews); remote video repaints on
     /// every frame.
-    fn new<T: 'static>(
+    pub(crate) fn new<T: 'static>(
         label: &str,
         key: Option<TrackKey>,
         max_fps: Option<u32>,
@@ -1047,6 +1047,31 @@ impl Call {
             Camera::Starting => {}
         }
         cx.notify();
+    }
+
+    /// Join with the camera on (or not), as chosen before the call.
+    pub fn set_camera_on_join(&mut self, on: bool) {
+        if self.status == Status::Joining {
+            self.camera_on_connect = on;
+        }
+    }
+
+    /// Another camera was chosen: yours, if it's on, opens again as that one.
+    pub fn camera_changed(&mut self, cx: &mut Context<Self>) {
+        if self.camera == Camera::On && self.rejoin.is_none() && !self.away {
+            self.toggle_camera(cx);
+            self.toggle_camera(cx);
+        }
+    }
+
+    /// Another microphone or speaker was chosen: the call's sound changes over.
+    pub fn use_chosen_devices(&self) {
+        self.engine.use_chosen_devices();
+    }
+
+    /// Choose the microphone, speaker and camera.
+    pub fn open_devices(&self, cx: &mut Context<Self>) {
+        crate::devices::open_in_call(cx.entity(), cx);
     }
 
     /// Load picker choices and previews on the engine's worker pool.

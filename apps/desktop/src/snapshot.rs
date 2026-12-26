@@ -173,6 +173,14 @@ fn act(action: &str, cx: &mut App) {
         }
         return;
     }
+    if action.starts_with("devices-") {
+        for handle in cx.windows() {
+            if let Some(devices) = handle.downcast::<crate::devices::DeviceWindow>() {
+                let _ = devices.update(cx, |d, window, cx| d.scripted(action, window, cx));
+            }
+        }
+        return;
+    }
     if action == "room-new" {
         crate::rooms::open(None, cx);
         return;
@@ -482,6 +490,7 @@ fn act(action: &str, cx: &mut App) {
             }
         }
         "invite" => c.invite(cx),
+        "devices" => c.open_devices(cx),
         "transcript-window" => {
             let open = !c.transcript_open;
             c.set_transcript_open(open, cx)

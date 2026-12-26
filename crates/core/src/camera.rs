@@ -95,6 +95,27 @@ pub(crate) fn synthetic() -> bool {
         || std::env::var_os("QUIPCALL_FAKE_CAMERA").is_some()
 }
 
+/// The cameras connected now. The synthetic one stands for itself.
+pub(crate) fn list() -> Vec<crate::devices::Device> {
+    if synthetic() {
+        return vec![crate::devices::Device {
+            id: "synthetic".into(),
+            name: "Test pattern".into(),
+        }];
+    }
+    platform::list()
+}
+
+/// A camera's frames to `preview` only, published nowhere (see
+/// [`crate::devices::preview_camera`]). Blocks until it's up.
+pub(crate) fn open(
+    source: NativeVideoSource,
+    preview: Option<Arc<dyn FrameSink>>,
+    camera: Option<String>,
+) -> anyhow::Result<impl Send> {
+    platform::Capture::start(source, preview, camera)
+}
+
 pub(crate) struct Camera {
     _capture: platform::Capture,
     sid: TrackSid,
@@ -124,8 +145,9 @@ impl Camera {
             LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source.clone()));
 
         // `startRunning` blocks until the device is up (a few hundred ms).
+        let chosen = crate::devices::chosen().camera;
         let capture =
-            tokio::task::spawn_blocking(move || platform::Capture::start(source, preview))
+            tokio::task::spawn_blocking(move || platform::Capture::start(source, preview, chosen))
                 .await
                 .context("camera thread")??;
 
@@ -174,10 +196,15 @@ mod platform {
 
     pub(crate) struct Capture;
 
+    pub(crate) fn list() -> Vec<crate::devices::Device> {
+        Vec::new()
+    }
+
     impl Capture {
         pub(crate) fn start(
             _source: NativeVideoSource,
             _preview: Option<Arc<dyn FrameSink>>,
+            _camera: Option<String>,
         ) -> anyhow::Result<Self> {
             anyhow::bail!("camera capture is not implemented on this platform yet")
         }
@@ -217,10 +244,40 @@ mod platform {
         _guard: Box<dyn Send>,
     }
 
+    /// A Mac's cameras, the system's default first. A phone chooses front
+    /// or back instead.
+    pub(crate) fn list() -> Vec<crate::devices::Device> {
+        #[cfg(target_os = "ios")]
+        return Vec::new();
+        #[cfg(not(target_os = "ios"))]
+        // SAFETY: plain AVFoundation queries.
+        unsafe {
+            let Some(media) = AVMediaTypeVideo else {
+                return Vec::new();
+            };
+            let default = AVCaptureDevice::defaultDeviceWithMediaType(media)
+                .map(|d| d.uniqueID().to_string());
+            // The discovery session wants device types that differ by macOS
+            // version; this lists them all.
+            #[allow(deprecated)]
+            let mut list: Vec<crate::devices::Device> =
+                AVCaptureDevice::devicesWithMediaType(media)
+                    .iter()
+                    .map(|d| crate::devices::Device {
+                        id: d.uniqueID().to_string(),
+                        name: d.localizedName().to_string(),
+                    })
+                    .collect();
+            list.sort_by_key(|d| Some(&d.id) != default.as_ref());
+            list
+        }
+    }
+
     impl Capture {
         pub(crate) fn start(
             source: NativeVideoSource,
             preview: Option<Arc<dyn FrameSink>>,
+            camera: Option<String>,
         ) -> anyhow::Result<Self> {
             let handler = Handler {
                 source,
@@ -231,7 +288,7 @@ mod platform {
             let guard: Box<dyn Send> = if synthetic() {
                 Box::new(SyntheticCapture::start(handler)?)
             } else {
-                Box::new(DeviceCapture::start(handler)?)
+                Box::new(DeviceCapture::start(handler, camera)?)
             };
             Ok(Self { _guard: guard })
         }
@@ -319,16 +376,22 @@ mod platform {
     unsafe impl Send for DeviceCapture {}
 
     impl DeviceCapture {
-        fn start(handler: Handler) -> anyhow::Result<Self> {
+        fn start(handler: Handler, camera: Option<String>) -> anyhow::Result<Self> {
             // SAFETY: plain AVFoundation setup calls with valid arguments. The
             // delegate and queue are kept alive by `Capture`.
             unsafe {
                 let media = AVMediaTypeVideo.context("AVMediaTypeVideo")?;
+                // The one chosen, if it's here; else the system's.
                 #[cfg(not(target_os = "ios"))]
-                let device = AVCaptureDevice::defaultDeviceWithMediaType(media)
+                let device = camera
+                    .and_then(|id| AVCaptureDevice::deviceWithUniqueID(&NSString::from_str(&id)))
+                    .or_else(|| AVCaptureDevice::defaultDeviceWithMediaType(media))
                     .context("no camera found")?;
                 #[cfg(target_os = "ios")]
-                let device = ios::device(media).context("no camera found")?;
+                let device = {
+                    let _ = camera;
+                    ios::device(media).context("no camera found")?
+                };
                 tracing::info!(camera = %device.localizedName(), "opening camera");
                 let input = AVCaptureDeviceInput::deviceInputWithDevice_error(&device)
                     .map_err(|e| anyhow::anyhow!("open camera: {}", e.localizedDescription()))?;

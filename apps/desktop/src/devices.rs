@@ -1,0 +1,755 @@
+//! Microphone, speaker and camera: which ones a call uses.
+//!
+//! Asked before your first call, with your camera and your microphone's
+//! level to see that they work, and again when what's connected changes.
+//! In a call the same window (⋯ › Microphone and camera, or the call
+//! window's settings button) changes them at once. What you choose is kept
+//! (`store::DeviceSettings`) and used by every call from then on.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use cubie_core::devices::{self, CameraPreview, Choice, Device, Devices, Lister, MicLevel};
+use gpui::prelude::*;
+use gpui::{
+    App, Bounds, Context, Div, Entity, FontWeight, ObjectFit, SharedString, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, px, rgb, size,
+};
+
+use crate::Shell;
+use crate::assets::Icon;
+use crate::call::{Call, Camera, RoomRef, Video};
+use crate::store::DeviceSettings;
+use crate::theme::{ACCENT, BG, SPEAKING, STAGE, TEXT, TEXT_DIM, TEXT_FAINT, white};
+use crate::ui::{Kind, Tone, avatar, button, icon, round_button, rounded_video, tooltip};
+
+const WIDTH: f32 = 440.0;
+const HEIGHT: f32 = 740.0;
+const PREVIEW_H: f32 = 216.0;
+/// How often the window looks for devices that came or went.
+const RELIST: Duration = Duration::from_secs(2);
+/// How often the meter moves.
+const METER: Duration = Duration::from_millis(33);
+
+/// What the window is for.
+enum Purpose {
+    /// Before a call: Join starts it.
+    Join(RoomRef),
+    /// In a call: each choice takes effect at once.
+    Call(Entity<Call>),
+}
+
+/// Whether to ask before joining: never asked, or what's connected changed
+/// since (and there's something to choose). Test instances (`CUBIE_NO_MIC`)
+/// are only asked with `CUBIE_ASK_DEVICES` set.
+pub fn should_ask(settings: &DeviceSettings, now: &Devices) -> bool {
+    if cubie_core::no_mic() && std::env::var_os("CUBIE_ASK_DEVICES").is_none() {
+        return false;
+    }
+    match &settings.seen {
+        None => true,
+        Some(seen) => *seen != now.fingerprint() && now.any_choice(),
+    }
+}
+
+/// Before joining `room`: choose, look, then Join.
+pub fn open_before_call(room: RoomRef, lister: Option<Arc<Lister>>, cx: &mut App) {
+    open(Purpose::Join(room), lister, cx);
+}
+
+/// During `call`.
+pub fn open_in_call(call: Entity<Call>, cx: &mut App) {
+    open(Purpose::Call(call), None, cx);
+}
+
+/// Home again, unless a call started meanwhile.
+fn back_home(cx: &mut App) {
+    Shell::global(cx).update(cx, |shell, cx| {
+        if !shell.in_call() {
+            shell.open_home(cx);
+        }
+    });
+}
+
+/// Deferred: it's asked for from inside the shell's update, and the
+/// window reads the shell while it's being built.
+fn open(purpose: Purpose, lister: Option<Arc<Lister>>, cx: &mut App) {
+    cx.defer(move |cx| open_now(purpose, lister, cx));
+}
+
+fn open_now(purpose: Purpose, lister: Option<Arc<Lister>>, cx: &mut App) {
+    // One at a time: the one open shows itself, unless this one is for
+    // another call (or none).
+    for handle in cx.windows() {
+        if let Some(existing) = handle.downcast::<DeviceWindow>() {
+            let same = existing
+                .read(cx)
+                .is_ok_and(|w| match (&w.purpose, &purpose) {
+                    (Purpose::Call(a), Purpose::Call(b)) => a == b,
+                    _ => false,
+                });
+            let _ = existing.update(cx, |_, window, _| {
+                if same {
+                    window.activate_window();
+                } else {
+                    window.remove_window();
+                }
+            });
+            if same {
+                return;
+            }
+        }
+    }
+    let joining = matches!(purpose, Purpose::Join(_));
+    let bounds = Bounds::centered(None, size(px(WIDTH), px(HEIGHT)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(
+                if joining {
+                    "Before you join"
+                } else {
+                    "Microphone and camera"
+                }
+                .into(),
+            ),
+            appears_transparent: crate::ui::SEE_THROUGH_TITLEBAR,
+            ..Default::default()
+        }),
+        is_resizable: false,
+        ..Default::default()
+    };
+    let opened = cx.open_window(options, |window, cx| {
+        cx.new(|cx| DeviceWindow::new(purpose, lister, window, cx))
+    });
+    if let Err(e) = opened {
+        tracing::warn!("open devices window: {e:#}");
+    }
+}
+
+pub struct DeviceWindow {
+    purpose: Purpose,
+    lister: Option<Arc<Lister>>,
+    /// `None` until the first list is in.
+    devices: Option<Devices>,
+    choice: Choice,
+    /// Before a call: join with the camera on. In one: the call's camera.
+    camera_on: bool,
+    /// Your camera shown here only (before a call, or in one with the
+    /// call's camera off).
+    preview: Option<(Video, CameraPreview)>,
+    camera_error: Option<String>,
+    meter: Option<MicLevel>,
+    level: f32,
+    mic_error: Option<String>,
+    _tasks: Vec<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl DeviceWindow {
+    fn new(
+        purpose: Purpose,
+        lister: Option<Arc<Lister>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let choice = Shell::global(cx).read(cx).store.devices.choice();
+        let mut subscriptions = Vec::new();
+        let camera_on = match &purpose {
+            Purpose::Join(_) => {
+                // Closed without joining: back to Home (a `--room` launch
+                // has none, and no windows would quit the app).
+                window.on_window_should_close(cx, |_, cx| {
+                    back_home(cx);
+                    true
+                });
+                true
+            }
+            Purpose::Call(call) => {
+                // The call's camera turning on or off changes what's shown.
+                subscriptions.push(cx.observe(call, |this, call, cx| {
+                    let on = call.read(cx).camera != Camera::Off;
+                    if on != this.camera_on {
+                        this.camera_on = on;
+                        this.show_camera(cx);
+                    }
+                    cx.notify();
+                }));
+                // The call ended: nothing left to change.
+                subscriptions.push(cx.observe_release_in(call, window, |_, _, window, _| {
+                    window.remove_window();
+                }));
+                call.read(cx).camera != Camera::Off
+            }
+        };
+        // In a call, closing it is "Done": what was chosen is kept. Before
+        // one, only joining keeps it; cancelled, it's asked again next time.
+        subscriptions.push(cx.on_release(|this: &mut Self, cx| {
+            if !this.joining() {
+                this.keep(cx);
+            }
+        }));
+        let mut this = Self {
+            purpose,
+            lister,
+            devices: None,
+            choice,
+            camera_on,
+            preview: None,
+            camera_error: None,
+            meter: None,
+            level: 0.0,
+            mic_error: None,
+            _tasks: Vec::new(),
+            _subscriptions: subscriptions,
+        };
+        this._tasks.push(this.watch_devices(cx));
+        this._tasks.push(this.watch_level(cx));
+        this.show_camera(cx);
+        this.listen(cx);
+        this
+    }
+
+    fn joining(&self) -> bool {
+        matches!(self.purpose, Purpose::Join(_))
+    }
+
+    /// Lists now, then every [`RELIST`] while the window is open.
+    fn watch_devices(&self, cx: &mut Context<Self>) -> Task<()> {
+        let given = self.lister.clone();
+        cx.spawn(async move |this, cx| {
+            let lister = match given {
+                Some(lister) => lister,
+                None => {
+                    cx.background_spawn(async move { Arc::new(Lister::new()) })
+                        .await
+                }
+            };
+            loop {
+                let list = {
+                    let lister = lister.clone();
+                    cx.background_spawn(async move { lister.list() }).await
+                };
+                let more = this.update(cx, |this, cx| {
+                    this.lister.get_or_insert_with(|| lister.clone());
+                    if this.devices.as_ref() != Some(&list) {
+                        this.devices = Some(list);
+                        cx.notify();
+                    }
+                });
+                if more.is_err() {
+                    break;
+                }
+                cx.background_executor().timer(RELIST).await;
+            }
+        })
+    }
+
+    /// Moves the meter while something is heard.
+    fn watch_level(&self, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(METER).await;
+                let alive = this.update(cx, |this, cx| {
+                    let level = this.meter.as_ref().map_or(0.0, MicLevel::level);
+                    if (level - this.level).abs() > 0.01 {
+                        this.level = level;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+    }
+
+    /// Your camera, here: the call's when it's on, else a preview of the
+    /// one chosen while the switch is on.
+    fn show_camera(&mut self, cx: &mut Context<Self>) {
+        self.preview = None;
+        self.camera_error = None;
+        let calls_own = matches!(&self.purpose, Purpose::Call(_)) && self.camera_on;
+        if !self.camera_on || calls_own {
+            cx.notify();
+            return;
+        }
+        let (video, sink) = Video::new("device-preview", None, Some(30), cx);
+        let this = cx.weak_entity();
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        let preview = devices::preview_camera(self.choice.camera.clone(), sink, move |e| {
+            let _ = tx.try_send(e);
+        });
+        self._tasks.push(cx.spawn(async move |_, cx| {
+            if let Ok(e) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    tracing::warn!("camera preview: {e}");
+                    this.camera_error = Some(e);
+                    this.preview = None;
+                    cx.notify();
+                });
+            }
+        }));
+        self.preview = Some((video, preview));
+        cx.notify();
+    }
+
+    /// The chosen microphone's level, for the meter.
+    fn listen(&mut self, cx: &mut Context<Self>) {
+        self.meter = None;
+        self.mic_error = None;
+        let this = cx.weak_entity();
+        let (tx, rx) = async_channel::bounded::<String>(1);
+        self.meter = Some(devices::listen_to_mic(
+            self.choice.microphone.clone(),
+            move |e| {
+                let _ = tx.try_send(e);
+            },
+        ));
+        self._tasks.push(cx.spawn(async move |_, cx| {
+            if let Ok(e) = rx.recv().await {
+                let _ = this.update(cx, |this, cx| {
+                    tracing::warn!("mic level: {e}");
+                    this.mic_error = Some(e);
+                    cx.notify();
+                });
+            }
+        }));
+    }
+
+    fn choose_microphone(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        if self.choice.microphone == name {
+            return;
+        }
+        self.choice.microphone = name;
+        self.listen(cx);
+        self.apply_sound(cx);
+    }
+
+    fn choose_speaker(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        if self.choice.speaker == name {
+            return;
+        }
+        self.choice.speaker = name;
+        self.apply_sound(cx);
+    }
+
+    fn choose_camera(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.choice.camera.as_ref() == Some(&id) {
+            return;
+        }
+        self.choice.camera = Some(id);
+        devices::choose(self.choice.clone());
+        if let Purpose::Call(call) = &self.purpose {
+            // The call's camera, if it's on, opens again as the new one.
+            call.update(cx, |c, cx| c.camera_changed(cx));
+        }
+        self.show_camera(cx);
+    }
+
+    /// In a call, the sound changes over now.
+    fn apply_sound(&mut self, cx: &mut Context<Self>) {
+        devices::choose(self.choice.clone());
+        if let Purpose::Call(call) = &self.purpose {
+            call.read(cx).use_chosen_devices();
+        }
+        cx.notify();
+    }
+
+    fn toggle_camera(&mut self, cx: &mut Context<Self>) {
+        match &self.purpose {
+            Purpose::Join(_) => {
+                self.camera_on = !self.camera_on;
+                self.show_camera(cx);
+            }
+            // The observer above follows what the call does.
+            Purpose::Call(call) => call.update(cx, |c, cx| c.toggle_camera(cx)),
+        }
+    }
+
+    /// Remember the choice, and what was connected when it was made.
+    fn keep(&mut self, cx: &mut App) {
+        let seen = self.devices.as_ref().map(Devices::fingerprint);
+        let choice = self.choice.clone();
+        devices::choose(choice.clone());
+        Shell::global(cx).update(cx, |shell, _| {
+            let kept = &mut shell.store.devices;
+            kept.microphone = choice.microphone;
+            kept.speaker = choice.speaker;
+            kept.camera = choice.camera;
+            if let Some(seen) = seen {
+                kept.seen = Some(seen);
+            }
+            shell.store.save();
+        });
+    }
+
+    /// `devices-join`, `devices-cancel` and `devices-camera` in a
+    /// snapshot script.
+    #[cfg(feature = "snapshot")]
+    pub fn scripted(&mut self, action: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match action {
+            "devices-join" => self.join(window, cx),
+            "devices-cancel" => {
+                back_home(cx);
+                window.remove_window();
+            }
+            "devices-camera" => self.toggle_camera(cx),
+            _ => tracing::warn!(%action, "script: unknown devices action"),
+        }
+    }
+
+    fn join(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Purpose::Join(room) = &self.purpose else {
+            return;
+        };
+        let room = room.clone();
+        let camera = self.camera_on;
+        // The camera is the call's from here.
+        self.preview = None;
+        self.meter = None;
+        self.keep(cx);
+        let lister = self.lister.clone();
+        Shell::global(cx).update(cx, |shell, cx| {
+            shell.start_call_now(room, Some(camera), lister, cx)
+        });
+        window.remove_window();
+    }
+
+    fn preview_view(&self, cx: &mut Context<Self>) -> Div {
+        let frame = match &self.purpose {
+            Purpose::Call(call) if self.camera_on => call
+                .read(cx)
+                .me
+                .read(cx)
+                .video
+                .as_ref()
+                .and_then(|v| v.sink.latest()),
+            _ => self.preview.as_ref().and_then(|(v, _)| v.sink.latest()),
+        };
+        let name = Shell::global(cx).read(cx).args.name.clone();
+        let caption = if let Some(e) = &self.camera_error {
+            Some(e.clone())
+        } else if !self.camera_on {
+            Some("Your camera is off".to_owned())
+        } else if frame.is_none() {
+            Some("Starting your camera…".to_owned())
+        } else {
+            None
+        };
+        let camera_on = self.camera_on;
+        div()
+            .relative()
+            .w_full()
+            .h(px(PREVIEW_H))
+            .flex_none()
+            .rounded(px(14.0))
+            .bg(rgb(STAGE))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .map(|el| match frame {
+                Some(frame) => el.child(div().absolute().inset_0().child(rounded_video(
+                    frame,
+                    14.0,
+                    0.0,
+                    ObjectFit::Cover,
+                ))),
+                None => el.child(avatar(&name, 72.0)).children(caption.map(|c| {
+                    div()
+                        .px(px(24.0))
+                        .text_size(px(12.0))
+                        .text_color(rgb(TEXT_DIM))
+                        .text_center()
+                        .child(c)
+                })),
+            })
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(12.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        round_button(
+                            "camera",
+                            if camera_on {
+                                Icon::Video
+                            } else {
+                                Icon::VideoOff
+                            },
+                            38.0,
+                            if camera_on { Tone::Plain } else { Tone::Off },
+                        )
+                        .tooltip(tooltip(if camera_on {
+                            "Turn camera off"
+                        } else {
+                            "Turn camera on"
+                        }))
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_camera(cx))),
+                    ),
+            )
+    }
+}
+
+/// A list's row: a check by the one in use.
+fn row(id: SharedString, label: String, chosen: bool) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(30.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(8.0))
+        .rounded(px(7.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(white(0.06)))
+        .child(
+            div()
+                .size(px(16.0))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(chosen, |el| el.child(icon(Icon::Check, 14.0, rgb(ACCENT)))),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(if chosen { rgb(TEXT) } else { rgb(TEXT_DIM) })
+                .when(chosen, |el| el.font_weight(FontWeight::MEDIUM))
+                .child(label),
+        )
+}
+
+fn heading(glyph: Icon, title: &'static str) -> Div {
+    div()
+        .mt(px(14.0))
+        .mb(px(4.0))
+        .px(px(8.0))
+        .flex()
+        .items_center()
+        .gap(px(7.0))
+        .text_size(px(12.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(TEXT_DIM))
+        .child(icon(glyph, 13.0, rgb(TEXT_DIM)))
+        .child(title)
+}
+
+/// The sound devices with "System default" first.
+fn sound_rows(
+    kind: &'static str,
+    list: &[Device],
+    chosen: &Option<String>,
+) -> Vec<(SharedString, String, bool, Option<String>)> {
+    // A choice that isn't connected now counts as the default.
+    let chosen = chosen.as_ref().filter(|c| list.iter().any(|d| &d.id == *c));
+    let mut rows = vec![(
+        SharedString::from(format!("{kind}-default")),
+        "System default".to_owned(),
+        chosen.is_none(),
+        None,
+    )];
+    rows.extend(list.iter().enumerate().map(|(i, d)| {
+        (
+            SharedString::from(format!("{kind}-{i}")),
+            d.name.clone(),
+            chosen == Some(&d.id),
+            Some(d.id.clone()),
+        )
+    }));
+    rows
+}
+
+impl Render for DeviceWindow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let joining = self.joining();
+        let devices = self.devices.clone();
+        let preview = self.preview_view(cx);
+
+        let mut list = div().flex().flex_col();
+        match &devices {
+            None => {
+                list = list.child(
+                    div()
+                        .mt(px(18.0))
+                        .px(px(8.0))
+                        .text_color(rgb(TEXT_FAINT))
+                        .child("Looking for your devices…"),
+                );
+            }
+            Some(d) => {
+                if !d.cameras.is_empty() {
+                    list = list.child(heading(Icon::Video, "Camera"));
+                    // Nothing chosen (or not here): the system's, listed first.
+                    let chosen = self
+                        .choice
+                        .camera
+                        .as_ref()
+                        .filter(|c| d.cameras.iter().any(|cam| &cam.id == *c))
+                        .cloned()
+                        .or_else(|| d.cameras.first().map(|c| c.id.clone()));
+                    for (i, camera) in d.cameras.iter().enumerate() {
+                        let id = camera.id.clone();
+                        list =
+                            list.child(
+                                row(
+                                    format!("camera-{i}").into(),
+                                    camera.name.clone(),
+                                    chosen.as_ref() == Some(&camera.id),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.choose_camera(id.clone(), cx),
+                                )),
+                            );
+                    }
+                }
+                list = list
+                    .child(heading(Icon::Mic, "Microphone"))
+                    .child(self.meter_view());
+                for (id, label, chosen, value) in
+                    sound_rows("mic", &d.microphones, &self.choice.microphone)
+                {
+                    list = list.child(row(id, label, chosen).on_click(cx.listener(
+                        move |this, _, _, cx| this.choose_microphone(value.clone(), cx),
+                    )));
+                }
+                list = list.child(heading(Icon::Volume, "Speaker"));
+                for (id, label, chosen, value) in
+                    sound_rows("speaker", &d.speakers, &self.choice.speaker)
+                {
+                    list = list.child(row(id, label, chosen).on_click(
+                        cx.listener(move |this, _, _, cx| this.choose_speaker(value.clone(), cx)),
+                    ));
+                }
+            }
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .text_size(px(13.0))
+            .pt(px(if crate::ui::SEE_THROUGH_TITLEBAR {
+                40.0
+            } else {
+                16.0
+            }))
+            .child(
+                div()
+                    .px(px(24.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child(if joining {
+                                "Check your microphone and camera"
+                            } else {
+                                "Microphone and camera"
+                            }),
+                    )
+                    .child(div().text_color(rgb(TEXT_DIM)).child(if joining {
+                        "Choose what Cubie uses. It's kept for your next calls."
+                    } else {
+                        "Changes apply to the call now."
+                    }))
+                    .child(div().mt(px(12.0)).child(preview)),
+            )
+            .child(
+                div()
+                    .id("devices")
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(16.0))
+                    .pb(px(8.0))
+                    .overflow_y_scroll()
+                    .child(list),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(24.0))
+                    .py(px(14.0))
+                    .border_t_1()
+                    .border_color(white(0.06))
+                    .flex()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .when(joining, |el| {
+                        el.child(
+                            button("cancel", "Cancel", None, Kind::Secondary, false).on_click(
+                                cx.listener(|_, _, window, cx| {
+                                    back_home(cx);
+                                    window.remove_window();
+                                }),
+                            ),
+                        )
+                        .child(
+                            button("join", "Join", Some(Icon::Phone), Kind::Primary, false)
+                                .on_click(cx.listener(|this, _, window, cx| this.join(window, cx))),
+                        )
+                    })
+                    .when(!joining, |el| {
+                        el.child(
+                            button("done", "Done", None, Kind::Primary, false)
+                                .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                        )
+                    }),
+            )
+    }
+}
+
+impl DeviceWindow {
+    /// How loud the chosen microphone is, or why it can't be heard.
+    fn meter_view(&self) -> Div {
+        if let Some(e) = &self.mic_error {
+            return div()
+                .px(px(8.0))
+                .mb(px(4.0))
+                .text_size(px(12.0))
+                .text_color(rgb(TEXT_FAINT))
+                .child(e.clone());
+        }
+        div()
+            .mx(px(8.0))
+            .mb(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex_1()
+                    .h(px(5.0))
+                    .rounded_full()
+                    .bg(white(0.08))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(self.level.clamp(0.0, 1.0)))
+                            .rounded_full()
+                            .bg(rgb(SPEAKING)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(11.0))
+                    .text_color(rgb(TEXT_FAINT))
+                    .child("Say something"),
+            )
+    }
+}

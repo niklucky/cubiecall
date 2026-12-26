@@ -15,7 +15,9 @@ pub mod audio_tap;
 mod camera;
 #[cfg(feature = "denoise")]
 pub mod denoise;
+pub mod devices;
 pub mod http;
+mod mic;
 #[cfg(feature = "transcribe")]
 pub mod models;
 pub mod permissions;
@@ -700,6 +702,19 @@ impl Engine {
         } else {
             // Not published yet (still joining): it opens as asked.
             s.mic_opens_muted = !enabled;
+        }
+    }
+
+    /// The microphone and speaker chosen ([`devices::choose`]), now: the
+    /// call's sound stops, changes over and goes on. A call still joining
+    /// takes them as its sound opens.
+    pub fn use_chosen_devices(&self) {
+        let audio = self.state.lock().audio.clone();
+        if let Some(audio) = audio {
+            // Blocks while the devices restart: off the UI thread.
+            self.tasks.spawn(async move {
+                let _ = tokio::task::spawn_blocking(move || devices::apply(&audio, true)).await;
+            });
         }
     }
 
@@ -2358,6 +2373,8 @@ async fn connect(
             auto_gain_control: true,
             prefer_hardware_processing: true,
         })?;
+        // Before anything records or plays: then it's only a choice.
+        devices::apply(&audio, false);
         Some(audio)
     } else {
         tracing::warn!("CUBIE_NO_MIC set: no microphone, no speaker");

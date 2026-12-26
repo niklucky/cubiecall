@@ -324,6 +324,33 @@ pub struct TranscriptionSettings {
     pub accept_asks: bool,
 }
 
+/// The microphone, speaker and camera chosen; `None` is the system's
+/// default. Asked before the first call, and again when what's connected
+/// is no longer what it was then.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceSettings {
+    #[serde(default)]
+    pub microphone: Option<String>,
+    #[serde(default)]
+    pub speaker: Option<String>,
+    #[serde(default)]
+    pub camera: Option<String>,
+    /// What was connected when you last chose
+    /// (`cubie_core::devices::Devices::fingerprint`); `None`: never asked.
+    #[serde(default)]
+    pub seen: Option<Vec<String>>,
+}
+
+impl DeviceSettings {
+    pub fn choice(&self) -> cubie_core::devices::Choice {
+        cubie_core::devices::Choice {
+            microphone: self.microphone.clone(),
+            speaker: self.speaker.clone(),
+            camera: self.camera.clone(),
+        }
+    }
+}
+
 /// The call widget, as set in Settings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallSettings {
@@ -451,6 +478,8 @@ pub struct Store {
     pub recording: RecordingSettings,
     #[serde(default)]
     pub call: CallSettings,
+    #[serde(default)]
+    pub devices: DeviceSettings,
     #[serde(default)]
     pub summaries: SummarySettings,
 }

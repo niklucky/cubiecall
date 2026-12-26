@@ -18,6 +18,7 @@ mod auth;
 mod bubble;
 mod call;
 mod capsule;
+mod devices;
 mod fullscreen;
 mod geometry;
 mod handle;
@@ -269,6 +270,8 @@ pub struct Shell {
     /// "What should people call you?".
     naming: bool,
     quitting: bool,
+    /// Looking at what's connected before a call starts.
+    checking_devices: bool,
 }
 
 struct GlobalShell(Entity<Shell>);
@@ -453,15 +456,71 @@ impl Shell {
         cx.notify();
     }
 
+    /// Into `room`'s call, asking first which microphone and camera to use
+    /// if that's never been asked, or what's connected has changed since.
     fn start_call(&mut self, room: RoomRef, cx: &mut Context<Self>) {
         if self.args.session.is_none() {
             self.sign_in(Some(room.id), cx);
             return;
         }
+        if self.call.is_some() || self.checking_devices {
+            return;
+        }
+        if self.store.devices.seen.is_none() {
+            if devices::should_ask(&self.store.devices, &Default::default()) {
+                devices::open_before_call(room, None, cx);
+                return;
+            }
+            return self.start_call_now(room, None, None, cx);
+        }
+        // Listing opens the audio device module, which the call is about
+        // to open anyway: it's handed on, so it opens once.
+        self.checking_devices = true;
+        cx.spawn(async move |shell, cx| {
+            let (lister, now) = cx
+                .background_spawn(async move {
+                    let lister = std::sync::Arc::new(cubie_core::devices::Lister::new());
+                    let now = lister.list();
+                    (lister, now)
+                })
+                .await;
+            let _ = shell.update(cx, |shell, cx| {
+                shell.checking_devices = false;
+                if devices::should_ask(&shell.store.devices, &now) {
+                    devices::open_before_call(room, Some(lister), cx);
+                } else {
+                    shell.start_call_now(room, None, Some(lister), cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Into `room`'s call now. `camera`: on or off as chosen before it;
+    /// `lister` keeps the audio device module open until the call has it.
+    pub fn start_call_now(
+        &mut self,
+        room: RoomRef,
+        camera: Option<bool>,
+        lister: Option<std::sync::Arc<cubie_core::devices::Lister>>,
+        cx: &mut Context<Self>,
+    ) {
         if self.call.is_some() {
             return;
         }
+        if let Some(lister) = lister {
+            cx.spawn(async move |_, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(20))
+                    .await;
+                drop(lister);
+            })
+            .detach();
+        }
         let call = Call::start(room, &self.args, cx);
+        if let Some(camera) = camera {
+            call.update(cx, |c, _| c.set_camera_on_join(camera));
+        }
         let subscription = cx.subscribe(&call, |shell, call, ended: &Ended, cx| {
             shell.call_ended(&call, ended.clone(), cx)
         });
@@ -860,6 +919,7 @@ fn main() {
     app.on_reopen(menus::reopen);
     app.run(move |cx: &mut App| {
         let store = Store::load();
+        cubie_core::devices::choose(store.devices.choice());
         let mut args = args.clone();
         // A Mac without an account starts at sign-in. `--name` is how tests
         // and development look at home without one.
@@ -887,6 +947,7 @@ fn main() {
             home_pending: false,
             naming: false,
             quitting: false,
+            checking_devices: false,
             save_soon: None,
         });
         cx.set_global(GlobalShell(shell.clone()));

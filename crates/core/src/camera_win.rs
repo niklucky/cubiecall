@@ -73,6 +73,7 @@ impl Capture {
     pub(crate) fn start(
         source: NativeVideoSource,
         preview: Option<Arc<dyn FrameSink>>,
+        camera: Option<String>,
     ) -> anyhow::Result<Self> {
         let handler = Handler {
             source,
@@ -96,7 +97,7 @@ impl Capture {
                         let _ = ready_tx.send(Ok(()));
                         run_synthetic(handler, &stop);
                     } else {
-                        run_device(handler, &stop, &unblock, ready_tx);
+                        run_device(handler, camera.as_deref(), &stop, &unblock, ready_tx);
                     }
                 }
             })
@@ -182,12 +183,13 @@ impl Handler {
 /// [`Capture::start`]; later ones (the camera unplugged) end up in the log.
 fn run_device(
     mut handler: Handler,
+    camera: Option<&str>,
     stop: &AtomicBool,
     unblock: &Unblock,
     ready: SyncSender<anyhow::Result<()>>,
 ) {
     let mut ready = Some(ready);
-    let result = capture_device(&mut handler, stop, unblock, &mut ready);
+    let result = capture_device(&mut handler, camera, stop, unblock, &mut ready);
     // Stopping may have shut the camera down under a read: not an error.
     if stop.load(Ordering::Relaxed) {
         return;
@@ -210,6 +212,7 @@ fn run_device(
 
 fn capture_device(
     handler: &mut Handler,
+    camera: Option<&str>,
     stop: &AtomicBool,
     unblock: &Unblock,
     ready: &mut Option<SyncSender<anyhow::Result<()>>>,
@@ -217,7 +220,7 @@ fn capture_device(
     // Dropped in reverse: the device first, then Media Foundation, then COM.
     let _com = Com::init()?;
     let _mf = MediaFoundation::start()?;
-    let device = Device::open()?;
+    let device = Device::open(camera)?;
     // Before the device goes, take it back from `Capture`'s drop, waiting
     // out a shutdown it may be in the middle of.
     *unblock.lock() = Some(Stuck(device.media.clone()));
@@ -362,28 +365,70 @@ struct Mode {
     subtype: GUID,
 }
 
+/// The cameras connected now, by name: Media Foundation's ids change with
+/// the port a camera is plugged into.
+pub(crate) fn list() -> Vec<crate::devices::Device> {
+    let names = || -> anyhow::Result<Vec<String>> {
+        let _com = Com::init()?;
+        let _mf = MediaFoundation::start()?;
+        // SAFETY: as in `Device::open`.
+        let devices = unsafe { video_devices()? };
+        Ok(devices.iter().filter_map(friendly_name).collect())
+    };
+    match names() {
+        Ok(names) => names
+            .into_iter()
+            .map(|name| crate::devices::Device {
+                id: name.clone(),
+                name,
+            })
+            .collect(),
+        Err(e) => {
+            tracing::warn!("list cameras: {e:#}");
+            Vec::new()
+        }
+    }
+}
+
+/// Every video capture device, in the system's order.
+///
+/// # Safety
+/// COM and Media Foundation are started on this thread.
+unsafe fn video_devices() -> anyhow::Result<Vec<IMFActivate>> {
+    unsafe {
+        let mut attributes = None;
+        MFCreateAttributes(&mut attributes, 1).context("device attributes")?;
+        let attributes = attributes.context("device attributes")?;
+        attributes.SetGUID(
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+            &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
+        )?;
+        let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count = 0u32;
+        MFEnumDeviceSources(&attributes, &mut list, &mut count)
+            .map_err(|e| explain(e, "list cameras"))?;
+        Ok(take_devices(list, count))
+    }
+}
+
 impl Device {
-    fn open() -> anyhow::Result<Self> {
+    /// `camera`: its name; `None`, or one that isn't here, is the first.
+    fn open(camera: Option<&str>) -> anyhow::Result<Self> {
         // SAFETY (whole block): Media Foundation calls on a thread where COM
         // and Media Foundation are started, with valid arguments; every
         // out-pointer is a local that outlives its call, and what the calls
         // allocate is freed or owned below.
         unsafe {
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1).context("device attributes")?;
-            let attributes = attributes.context("device attributes")?;
-            attributes.SetGUID(
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                &MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID,
-            )?;
-            let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
-            let mut count = 0u32;
-            MFEnumDeviceSources(&attributes, &mut list, &mut count)
-                .map_err(|e| explain(e, "list cameras"))?;
-            let activate = take_devices(list, count)
-                .into_iter()
-                .next()
-                .context("no camera found")?;
+            let mut devices = video_devices()?;
+            let at = camera
+                .and_then(|name| {
+                    devices
+                        .iter()
+                        .position(|d| friendly_name(d).as_deref() == Some(name))
+                })
+                .unwrap_or(0);
+            anyhow::ensure!(at < devices.len(), "no camera found");
+            let activate = devices.swap_remove(at);
             tracing::info!(
                 camera = friendly_name(&activate).as_deref().unwrap_or("?"),
                 "opening camera"
