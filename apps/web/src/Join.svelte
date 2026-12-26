@@ -50,6 +50,8 @@
   const inApp = $derived(platform ? appLink({ roomId, invitation }) : null);
   let handoff = $state<'none' | 'opening' | 'opened'>('none');
   let slow = $state(false);
+  /** This browser opens the app by itself: the person asked for it. */
+  let always = $state(false);
   let stopWatching: (() => void) | undefined;
   let slowTimer: ReturnType<typeof setTimeout> | undefined;
   let triedApp = false;
@@ -168,7 +170,7 @@
     preview.stop();
     handoff = 'opening'; slow = false;
     slowTimer = setTimeout(() => { slow = true; }, 3000);
-    stopWatching = openApp(inApp, platform!, () => { clearTimeout(slowTimer); handoff = 'opened'; rememberApp(true); }, {
+    stopWatching = openApp(inApp, platform!, () => { clearTimeout(slowTimer); handoff = 'opened'; always = prefersApp(); }, {
       wait: auto ? AUTO_WAIT_MS : WAIT_MS,
       gaveUp: () => { if (auto) { clearTimeout(slowTimer); handoff = 'none'; rememberApp(false); } },
     });
@@ -212,7 +214,9 @@
 
 {#if handoff === 'opened'}
   <Notice icon="check" good title="Opened in Cubie"><p class="sub">Join the call there. You can close this tab.</p>
-    <button class="btn quiet" onclick={inBrowser}>Join in the browser instead</button></Notice>
+    <button class="btn quiet" onclick={inBrowser}>Join in the browser instead</button>
+    {#if !always}<p class="foot"><button type="button" class="lk" onclick={() => { rememberApp(true); always = true; }}>Always open links in the app</button></p>
+    {:else}<p class="foot">Links open in the app in this browser.</p>{/if}</Notice>
 {:else if handoff === 'opening'}
   <section class="col notice" aria-live="polite"><div class="mark spin"></div><h1>Opening Cubie…</h1>
     <p class="sub">If your browser asks, choose Open.</p>

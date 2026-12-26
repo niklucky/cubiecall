@@ -33,7 +33,7 @@ Opening a private room's link without an invitation shows "You need an invitatio
 
 On a Mac or an iPhone, the joining page has **Open in the Cubie app** under **Join call**. Your browser may ask whether to open Cubie: choose **Open**. Cubie says which call the link is for and asks before joining, because your microphone turns on when you join. The app needs your Cubie account; without one, join in the browser.
 
-Once the app has opened a link in your browser, the next links open in the app by themselves. To stay in the browser, press **Join in the browser instead**; the page then offers the button again next time.
+Once the app has opened, the page offers **Always open links in the app**: press it, and that browser opens the next links in the app by itself. To stay in the browser, press **Join in the browser instead**; the page then offers the button again next time.
 
 On an iPhone with Cubie installed, tapping a link in Messages, Mail or another app can open Cubie straight away.
 

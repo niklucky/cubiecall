@@ -1,7 +1,10 @@
 // Opening a call link in the Cubie app instead of the browser. A page can't
 // tell whether the app is installed: it hands the link over and watches
-// whether the page loses focus the way it does when the app comes forward. Once that has worked, this browser opens the app by itself for
-// the next links, until the person joins in the browser instead.
+// whether the page loses focus the way it does when the app comes forward.
+// That's a guess (the browser's own "Open Cubie?" can look the same), so it
+// only changes what the page says. The browser opens the app by itself for
+// the next links only once the person asks for it, until they join in the
+// browser instead.
 
 /** The apps that open call links: the Mac's and the iPhone's. Windows and
  *  Android have none yet. */
