@@ -317,14 +317,21 @@
     }
   }
 
+  /** Said while the call plays through the default speaker because the
+   *  one chosen can't be used yet; gone once it is. */
+  const SPEAKER_FALLBACK = 'Playing through your default speaker: the one you chose can’t be used yet.';
   /** A voice, through the speaker in use (or `speaker`, chosen before):
    *  its element is routed first, so no sound comes out of another one.
-   *  Attached, it follows the speaker as it changes. */
+   *  The chosen one can't be used yet (before the microphone is allowed,
+   *  say): it plays through the default one, and says so. Attached, it
+   *  follows the speaker as it changes. */
   async function playThrough(r: Room, track: RemoteTrack, speaker: string) {
     const element = document.createElement('audio');
     const sink = r.getActiveDevice('audiooutput') || speaker;
     if (sink && sink !== 'default' && 'setSinkId' in element) {
-      await (element as HTMLAudioElement & { setSinkId(id: string): Promise<void> }).setSinkId(sink).catch(() => {});
+      const routed = await (element as HTMLAudioElement & { setSinkId(id: string): Promise<void> })
+        .setSinkId(sink).then(() => true, () => false);
+      if (!routed && r.state !== ConnectionState.Disconnected && !error) error = SPEAKER_FALLBACK;
     }
     // Gone meanwhile (unsubscribed, or the call left): nothing to play.
     const subscribed = [...r.remoteParticipants.values()]
@@ -352,7 +359,10 @@
       const differs = kind === 'audiooutput'
         ? [...document.querySelectorAll<HTMLAudioElement>('body > audio')].some((e) => e.sinkId !== id)
         : r.getActiveDevice(kind) !== id;
-      if (id && room === r && differs) await r.switchActiveDevice(kind, id).catch(() => false);
+      if (id && room === r && differs) {
+        const switched = await r.switchActiveDevice(kind, id).catch(() => false);
+        if (switched && kind === 'audiooutput' && room === r && error === SPEAKER_FALLBACK) error = '';
+      }
     }
   }
   async function listDevices() {
@@ -389,7 +399,10 @@
     if (room !== r) return;
     // Kept only when it worked, for this call's room.
     if (failed) deviceError = `${DEVICE[kind].label} could not switch: ${failed}`;
-    else chooseDevice(kind, id);
+    else {
+      chooseDevice(kind, id);
+      if (kind === 'audiooutput' && error === SPEAKER_FALLBACK) error = '';
+    }
     readActive();
   }
   const DEVICE: Record<DeviceKind, { label: string; icon: IconName; none: string }> = {
