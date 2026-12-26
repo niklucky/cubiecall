@@ -85,7 +85,20 @@ impl Shell {
             let entry = auth::request(&server, session.as_deref(), "/entry", Some(body), "POST")
                 .await
                 .and_then(|value| Ok(serde_json::from_value::<Entry>(value)?));
-            let _ = this.update(cx, |s, cx| s.entered(link, ask, session, entry, cx));
+            // `/entry` takes a dead session for a guest, and tells a guest to
+            // sign in. Is that why? (A live one hears it too, from an
+            // invitation for another email.)
+            let expired = match &entry {
+                Ok(entry) if entry.state == "signin" => {
+                    auth::request(&server, session.as_deref(), "/auth/me", None, "GET")
+                        .await
+                        .is_err_and(|e| auth::unauthorized(&e))
+                }
+                _ => false,
+            };
+            let _ = this.update(cx, |s, cx| {
+                s.entered(link, ask, session, entry, expired, cx)
+            });
         })
         .detach();
     }
@@ -96,8 +109,15 @@ impl Shell {
         ask: bool,
         session: Option<String>,
         entry: anyhow::Result<Entry>,
+        expired: bool,
         cx: &mut Context<Self>,
     ) {
+        // The session expired: the link goes on once signed in again.
+        if expired && (self.expire_session(session.as_deref(), cx) || self.expired_meanwhile()) {
+            self.opening_link = false;
+            self.sign_in_for(PendingLink { link, ask }, cx);
+            return;
+        }
         // Signed out or in as someone else meanwhile: that link was theirs.
         if self.args.session != session {
             self.opening_link = false;
