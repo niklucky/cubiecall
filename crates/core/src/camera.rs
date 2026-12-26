@@ -144,12 +144,15 @@ impl Camera {
         let track =
             LocalVideoTrack::create_video_track("camera", RtcVideoSource::Native(source.clone()));
 
-        // `startRunning` blocks until the device is up (a few hundred ms).
+        // `startRunning` blocks until the device is up (a few hundred ms),
+        // once no preview holds a camera (one just closed may be letting go).
         let chosen = crate::devices::chosen().camera;
-        let capture =
-            tokio::task::spawn_blocking(move || platform::Capture::start(source, preview, chosen))
-                .await
-                .context("camera thread")??;
+        let capture = tokio::task::spawn_blocking(move || {
+            crate::devices::cameras_released();
+            platform::Capture::start(source, preview, chosen)
+        })
+        .await
+        .context("camera thread")??;
 
         if !wanted() {
             // Stopping AVFoundation blocks until capture has wound down.

@@ -172,8 +172,6 @@ pub struct DeviceWindow {
     /// Your camera shown here only (before a call, or in one with the
     /// call's camera off).
     preview: Option<(Video, CameraPreview)>,
-    /// A preview turned off and still letting go of the camera.
-    releasing: Option<CameraPreview>,
     camera_error: Option<String>,
     meter: Option<MicLevel>,
     level: f32,
@@ -248,7 +246,6 @@ impl DeviceWindow {
             choice,
             camera_on,
             preview: None,
-            releasing: None,
             camera_error: None,
             meter: None,
             level: 0.0,
@@ -322,22 +319,17 @@ impl DeviceWindow {
     /// Your camera, here: the call's when it's on, else a preview of the
     /// one chosen while the switch is on.
     fn show_camera(&mut self, cx: &mut Context<Self>) {
-        // The next one opens once this one has let go of its camera.
-        let before = self.release_preview();
+        // Whatever opens a camera next waits until this one has let go.
+        self.preview = None;
         self.camera_error = None;
         let calls_own = matches!(&self.purpose, Purpose::Call(_)) && self.camera_on;
         if !self.camera_on || calls_own {
-            // Off: it stops now, and whatever opens the camera next waits.
-            if let Some(before) = &before {
-                before.stop();
-            }
-            self.releasing = before;
             cx.notify();
             return;
         }
         let (video, sink) = Video::new("device-preview", None, Some(30), cx);
         let (tx, rx) = async_channel::bounded::<String>(1);
-        let preview = devices::preview_camera(self.choice.camera.clone(), sink, before, move |e| {
+        let preview = devices::preview_camera(self.choice.camera.clone(), sink, move |e| {
             let _ = tx.try_send(e);
         });
         self.preview_failed = Some(cx.spawn(async move |this, cx| {
@@ -354,23 +346,14 @@ impl DeviceWindow {
         cx.notify();
     }
 
-    /// The preview shown, or the one still letting go of the camera: for
-    /// whatever opens it next to wait on.
-    fn release_preview(&mut self) -> Option<CameraPreview> {
-        let shown = self.preview.take().map(|(_, preview)| preview);
-        let releasing = self.releasing.take();
-        // Both: the shown one opened after the other let go.
-        shown.or(releasing)
-    }
-
     /// The chosen microphone's level, for the meter.
     fn listen(&mut self, cx: &mut Context<Self>) {
-        let before = self.meter.take();
+        // The next one listens once this one has let go.
+        self.meter = None;
         self.mic_error = None;
         let (tx, rx) = async_channel::bounded::<String>(1);
         self.meter = Some(devices::listen_to_mic(
             self.choice.microphone.clone(),
-            before,
             move |e| {
                 let _ = tx.try_send(e);
             },
@@ -443,15 +426,9 @@ impl DeviceWindow {
             // The observer above follows what the call does. Turned on,
             // it opens once the preview here has let go of the camera.
             Purpose::Call(call) => {
-                let call = call.clone();
-                let preview = self.release_preview();
-                cx.spawn(async move |_, cx| {
-                    if let Some(preview) = preview {
-                        cx.background_spawn(async move { preview.wait() }).await;
-                    }
-                    let _ = call.update(cx, |c, cx| c.toggle_camera(cx));
-                })
-                .detach();
+                if let Some(call) = call.upgrade() {
+                    call.update(cx, |c, cx| c.toggle_camera(cx));
+                }
             }
         }
     }
@@ -501,7 +478,7 @@ impl DeviceWindow {
         self.keep(cx);
         // The camera and microphone are the call's from here: it starts
         // once this window has let go of them (the shell stays busy).
-        let preview = self.release_preview();
+        let preview = self.preview.take().map(|(_, preview)| preview);
         let meter = self.meter.take();
         let lister = self.lister.clone();
         Shell::global(cx).update(cx, |_, cx| {

@@ -199,20 +199,48 @@ fn default_alias(name: &str) -> bool {
         || name.starts_with("Communication - ")
 }
 
-/// What the running audio device module was last pointed at (WebRTC's ids,
-/// microphone then speaker). Its lock also keeps changes in order: each
+/// What a call's audio device module was last pointed at (WebRTC's ids),
+/// and which call's it is. Its lock also keeps changes in order: each
 /// applies the latest choice, and one already applied changes nothing.
-static APPLIED: Mutex<(Option<String>, Option<String>)> = Mutex::new((None, None));
+struct Applied {
+    module: u64,
+    microphone: Option<String>,
+    speaker: Option<String>,
+}
 
-/// Points `audio` at the chosen microphone and speaker. `live` while a
-/// call's sound runs: then only the one that changed is stopped, changed
-/// and started again, and one that fails goes back to what it was. Blocks
-/// while it does. What failed, in words.
-pub(crate) fn apply(audio: &PlatformAudio, live: bool) -> Vec<String> {
+static APPLIED: Mutex<Applied> = Mutex::new(Applied {
+    module: 0,
+    microphone: None,
+    speaker: None,
+});
+
+/// Before a call's sound starts: points `audio` at the chosen devices.
+/// Returns the number [`apply_live`] takes for this call's sound, and what
+/// failed, in words.
+pub(crate) fn apply_first(audio: &PlatformAudio) -> (u64, Vec<String>) {
     let mut applied = APPLIED.lock();
-    if !live {
-        *applied = (None, None);
+    *applied = Applied {
+        module: applied.module + 1,
+        microphone: None,
+        speaker: None,
+    };
+    let failed = apply(audio, false, &mut applied);
+    (applied.module, failed)
+}
+
+/// While the call's sound runs (`module`, from [`apply_first`]): only the
+/// one that changed is stopped, changed and started again, and one that
+/// fails goes back to what it was. Another call's sound started since:
+/// nothing changes. Blocks while it does.
+pub(crate) fn apply_live(audio: &PlatformAudio, module: u64) -> Vec<String> {
+    let mut applied = APPLIED.lock();
+    if applied.module != module {
+        return Vec::new();
     }
+    apply(audio, true, &mut applied)
+}
+
+fn apply(audio: &PlatformAudio, live: bool, applied: &mut Applied) -> Vec<String> {
     let choice = chosen();
     let mut failed = Vec::new();
     // The same for both sides; their types differ.
@@ -263,7 +291,7 @@ pub(crate) fn apply(audio: &PlatformAudio, live: bool) -> Vec<String> {
         recording_devices,
         set_recording_device,
         switch_recording_device,
-        applied.0
+        applied.microphone
     );
     side!(
         "speaker",
@@ -271,15 +299,14 @@ pub(crate) fn apply(audio: &PlatformAudio, live: bool) -> Vec<String> {
         playout_devices,
         set_playout_device,
         switch_playout_device,
-        applied.1
+        applied.speaker
     );
     failed
 }
 
-/// How long [`CameraPreview::wait`] and [`MicLevel::wait`] wait for the
-/// device to be let go: a camera that's still opening finishes first, and
-/// on Windows that may take ten seconds (its first frame). Longer only
-/// while access is still being asked.
+/// How long a device waits for another to let go of it: a camera that's
+/// still opening finishes first, and on Windows that may take ten seconds
+/// (its first frame).
 const RELEASE_WAIT: Duration = Duration::from_secs(12);
 
 /// Ends when its thread does: it holds the other end.
@@ -291,19 +318,74 @@ fn wait_for(done: Option<Done>) {
     }
 }
 
+/// How many previews (or meters) hold a device now. Whatever opens one of
+/// the same kind next waits until none does: a preview just closed may
+/// still be letting go, and some systems give a device to one at a time.
+struct Holders {
+    count: Mutex<usize>,
+    changed: parking_lot::Condvar,
+}
+
+impl Holders {
+    const fn new() -> Self {
+        Self {
+            count: Mutex::new(0),
+            changed: parking_lot::Condvar::new(),
+        }
+    }
+
+    /// Waits (at most [`RELEASE_WAIT`]) until none holds one.
+    fn released(&self) {
+        let mut count = self.count.lock();
+        self.wait(&mut count);
+    }
+
+    /// Waits until none holds one, then holds one itself until it's dropped.
+    fn hold(&'static self) -> Held {
+        let mut count = self.count.lock();
+        self.wait(&mut count);
+        *count += 1;
+        Held(self)
+    }
+
+    fn wait(&self, count: &mut parking_lot::MutexGuard<'_, usize>) {
+        let until = std::time::Instant::now() + RELEASE_WAIT;
+        while **count > 0 {
+            if self.changed.wait_until(count, until).timed_out() {
+                tracing::warn!("a device wasn't let go in time: opening it anyway");
+                break;
+            }
+        }
+    }
+}
+
+struct Held(&'static Holders);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut count = self.0.count.lock();
+        *count = count.saturating_sub(1);
+        self.0.changed.notify_all();
+    }
+}
+
+static CAMERAS: Holders = Holders::new();
+static MICROPHONES: Holders = Holders::new();
+
+/// Waits until no preview holds a camera: for a call's to open.
+pub(crate) fn cameras_released() {
+    CAMERAS.released();
+}
+
 /// A camera shown only to you, before a call or to choose one. Dropping it
-/// turns the camera off a moment later; [`CameraPreview::wait`] until it is.
+/// turns the camera off a moment later (and the next camera to open waits
+/// for that); [`CameraPreview::wait`] until it is.
 pub struct CameraPreview {
     stop: Arc<AtomicBool>,
     done: Option<Done>,
 }
 
 impl CameraPreview {
-    /// Turns the camera off, now; [`CameraPreview::wait`] until it is.
-    pub fn stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-
     /// Turns the camera off and blocks until it's let go (a frame or two),
     /// so something else can open it.
     pub fn wait(mut self) {
@@ -319,12 +401,11 @@ impl Drop for CameraPreview {
 }
 
 /// Opens `camera` (`None`: the system's default) and sends its frames to
-/// `sink`, asking for access first, once `after` (the preview before it)
-/// has let go of its camera. `failed` hears why it couldn't.
+/// `sink`, asking for access first, once no other preview holds a camera.
+/// `failed` hears why it couldn't.
 pub fn preview_camera(
     camera: Option<String>,
     sink: Arc<dyn FrameSink>,
-    after: Option<CameraPreview>,
     failed: impl FnOnce(String) + Send + 'static,
 ) -> CameraPreview {
     let stop = Arc::new(AtomicBool::new(false));
@@ -334,9 +415,6 @@ pub fn preview_camera(
         .name("camera-preview".into())
         .spawn(move || {
             let _finished = finished;
-            if let Some(after) = after {
-                after.wait();
-            }
             // The video source keeps itself alive with a task of its own.
             let rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_time()
@@ -353,6 +431,7 @@ pub fn preview_camera(
                         permissions::where_to_allow(MediaDevice::Camera)
                     ));
                 }
+                let _held = CAMERAS.hold();
                 if stopped() {
                     return;
                 }
@@ -411,12 +490,11 @@ impl Drop for MicLevel {
 }
 
 /// Listens to `microphone` (a [`Device::id`]; `None`: the system's default)
-/// outside any call, once `after` (the one before) has let go of its own. The system's own capture, not WebRTC's, so it also
-/// works in a call.
+/// outside any call, once no other meter holds one. The system's own
+/// capture, not WebRTC's, so it also works in a call.
 /// Test instances read `CUBIE_FAKE_MIC` instead, if it's set.
 pub fn listen_to_mic(
     microphone: Option<String>,
-    after: Option<MicLevel>,
     failed: impl FnOnce(String) + Send + 'static,
 ) -> MicLevel {
     let level = Arc::new(AtomicU32::new(0));
@@ -427,9 +505,6 @@ pub fn listen_to_mic(
         .name("mic-level".into())
         .spawn(move || {
             let _finished = finished;
-            if let Some(after) = after {
-                after.wait();
-            }
             if let Err(e) = meter(microphone, &out, &stopping) {
                 failed(format!("{e:#}"));
             }
@@ -456,6 +531,7 @@ fn meter(microphone: Option<String>, out: &AtomicU32, stop: &AtomicBool) -> anyh
             permissions::where_to_allow(MediaDevice::Microphone)
         );
     }
+    let _held = MICROPHONES.hold();
     if stopped() {
         return Ok(());
     }

@@ -275,8 +275,9 @@ pub struct Shell {
     /// it starts (or isn't joined after all), no other call does.
     checking_devices: bool,
     /// Which check that is: one cancelled (or left behind by signing out)
-    /// starts nothing when it finishes.
+    /// starts nothing when it finishes. And for which room.
     preflight: u64,
+    preflight_room: Option<String>,
     /// Someone to poke (room, account, name) once the call about to start
     /// is there: it may wait for the microphone and camera to be chosen.
     poke_after_join: Option<(String, String, String)>,
@@ -432,6 +433,11 @@ impl Shell {
             return;
         }
         if self.checking_devices {
+            // Into the room being asked about: the poke goes once it starts.
+            if self.preflight_room.as_deref() == Some(room_id) {
+                self.poke_after_join =
+                    Some((room_id.to_owned(), principal.to_owned(), name.to_owned()));
+            }
             devices::focus(cx);
             return;
         }
@@ -498,6 +504,7 @@ impl Shell {
             self.poke_after_join = None;
             return;
         }
+        self.preflight_room = Some(room.id.clone());
         if self.store.devices.seen.is_none() {
             if devices::should_ask(&self.store.devices, &Default::default()) {
                 self.checking_devices = true;
@@ -998,6 +1005,7 @@ fn main() {
             quitting: false,
             checking_devices: false,
             preflight: 0,
+            preflight_room: None,
             poke_after_join: None,
             save_soon: None,
         });
