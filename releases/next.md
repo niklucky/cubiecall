@@ -14,4 +14,4 @@ Before your first call, Cubie for Mac and Windows shows your camera and a bar th
 
 ## Smaller improvements
 
-- On the Mac, the call pill no longer shrinks to half its height for a few seconds after you point at it.
+- On the Mac, the call pill no longer shrinks to half its height for a few seconds after someone's name pops up over it and goes away.

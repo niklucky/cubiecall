@@ -515,22 +515,23 @@ pub fn resize(window: &Window, size: Size<f32>, mask: Mask, anchor: Anchor, cx: 
         return;
     };
     cx.foreground_executor()
-        .spawn(async move { set_frame(&ns, size, &mask, anchor) })
+        .spawn(async move { set_frame(&ns, size, &mask, anchor, None) })
         .detach();
 }
 
-/// After a resize, the view draws again this long later, and again after the
-/// second wait. The frame GPUI drew just before the resize goes out through
-/// its display link a frame or two late, so it can reach the screen after
-/// the one AppKit took during the resize, and nothing replaces it until the
-/// view next draws (seconds, for a quiet pill).
+/// After a resize, the view draws again 100 ms later, and again 300 ms after
+/// that. The frame GPUI drew just before the resize goes out through its
+/// display link a frame or two late, so it can reach the screen after the
+/// one AppKit took during the resize, and nothing replaces it until the view
+/// next draws (seconds, for a quiet pill).
 const REDRAW_AFTER_RESIZE: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(300)];
 
 /// Like [`resize`], but first runs `before` on the view, in the same turn as
 /// the frame change, so whatever the view draws next matches the new frame.
 /// Several resizes may be on their way at once; each brings its own state.
 /// `after` says where the windows riding on this one go now, in that same
-/// turn too. The view draws again shortly after (see
+/// turn too. A frame of the old size is kept at its size (see
+/// [`pin_stale_frame`]), and the view draws again shortly after (see
 /// [`REDRAW_AFTER_RESIZE`]).
 pub fn resize_with<V: 'static>(
     window: &Window,
@@ -551,8 +552,7 @@ pub fn resize_with<V: 'static>(
         if view.update(cx, |v, cx| before(v, cx)).is_err() {
             return;
         }
-        pin_stale_frame(&gpui_view, &ns, size, anchor);
-        set_frame(&ns, size, &mask, anchor);
+        set_frame(&ns, size, &mask, anchor, Some(&gpui_view));
         if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
             place_now(placements);
         }
@@ -574,26 +574,21 @@ async fn redraw_after_resize<V: 'static>(view: WeakEntity<V>, cx: &mut AsyncApp)
 /// A frame drawn for a window's old size that's on screen after a resize is
 /// stretched to the new size by default: the pill squashed to about half its
 /// height when the name card over it closed. Keep such a frame at its size
-/// instead, by the edges that stay where they are. Those are the pill's, so
-/// the pill shows where it is and only the card is missing (or cut off)
-/// until the next frame.
-fn pin_stale_frame(view: &NSView, ns: &NSWindow, size: Size<f32>, anchor: Anchor) {
-    let Anchor::Point { before, after } = anchor else {
-        return;
-    };
-    let frame = ns.frame();
-    let (w, h) = (size.width as f64, size.height as f64);
-    // The point stays on screen, so an edge stays where it is if the point
-    // is as far from it after the resize as before.
+/// instead, by the edges that stay where they are on screen (`from` is the
+/// window's frame now, `to` the one it gets). Those are the pill's, so the
+/// pill shows where it is and only the card is missing (or cut off) until
+/// the next frame. With no edge staying, as when the window moves, the frame
+/// is centred: out of place for a moment, but never squashed.
+fn pin_stale_frame(view: &NSView, from: NSRect, to: NSRect) {
     let same = |a: f64, b: f64| (a - b).abs() < 0.5;
-    let (before, after) = (
-        (before.0 as f64, before.1 as f64),
-        (after.0 as f64, after.1 as f64),
+    let left = same(from.origin.x, to.origin.x);
+    let right = same(from.origin.x + from.size.width, to.origin.x + to.size.width);
+    // AppKit's y axis points up.
+    let bottom = same(from.origin.y, to.origin.y);
+    let top = same(
+        from.origin.y + from.size.height,
+        to.origin.y + to.size.height,
     );
-    let left = same(before.0, after.0);
-    let right = same(frame.size.width - before.0, w - after.0);
-    let top = same(before.1, after.1);
-    let bottom = same(frame.size.height - before.1, h - after.1);
     // An axis whose size doesn't change keeps both edges: either will do.
     use NSViewLayerContentsPlacement as P;
     let placement = match (top, bottom, left, right) {
@@ -622,7 +617,10 @@ pub fn move_with<V: 'static>(
     before: impl FnOnce(&mut V, &mut Context<V>) + 'static,
     after: impl FnOnce(&mut V, &mut Context<V>) -> Vec<Placement> + 'static,
 ) {
-    let Some(ns) = ns_window(window) else {
+    let Some(gpui_view) = ns_view(window) else {
+        return;
+    };
+    let Some(ns) = gpui_view.window() else {
         return;
     };
     cx.spawn(async move |view, cx| {
@@ -632,6 +630,7 @@ pub fn move_with<V: 'static>(
                 NSPoint::new(screen.0 - at.0 as f64, screen.1 + at.1 as f64 - h),
                 NSSize::new(w, h),
             );
+            pin_stale_frame(&gpui_view, ns.frame(), target);
             ns.setFrame_display(target, true);
             if let Ok(placements) = view.update(cx, |v, cx| after(v, cx)) {
                 place_now(placements);
@@ -642,7 +641,9 @@ pub fn move_with<V: 'static>(
     .detach();
 }
 
-fn set_frame(ns: &NSWindow, size: Size<f32>, mask: &Mask, anchor: Anchor) {
+/// `pin`: GPUI's view, to keep a frame of the old size at its size (see
+/// [`pin_stale_frame`]).
+fn set_frame(ns: &NSWindow, size: Size<f32>, mask: &Mask, anchor: Anchor, pin: Option<&NSView>) {
     let frame = ns.frame();
     let (w, h) = (size.width as f64, size.height as f64);
     // AppKit's y axis points up: origin is the bottom-left corner.
@@ -672,6 +673,9 @@ fn set_frame(ns: &NSWindow, size: Size<f32>, mask: &Mask, anchor: Anchor) {
                 (visible.origin.y + visible.size.height - h).max(visible.origin.y),
             );
         }
+    }
+    if let Some(view) = pin {
+        pin_stale_frame(view, frame, target);
     }
     ns.setFrame_display(target, true);
     apply_mask(ns, mask);
