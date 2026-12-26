@@ -2731,6 +2731,18 @@ impl Call {
             }
             Event::Error(message) => {
                 self.waiting_for = None;
+                // A microphone or speaker that didn't start was switched
+                // back: what's kept is what's in use, even if its window
+                // closed before that was known.
+                let now = cubie_core::devices::chosen();
+                Shell::global(cx).update(cx, |shell, _| {
+                    let kept = &mut shell.store.devices;
+                    if (&kept.microphone, &kept.speaker) != (&now.microphone, &now.speaker) {
+                        kept.microphone = now.microphone;
+                        kept.speaker = now.speaker;
+                        shell.store.save();
+                    }
+                });
                 // A failed start leaves nothing shared (a previous share is
                 // stopped before the new one starts).
                 if message.starts_with("screen share") {

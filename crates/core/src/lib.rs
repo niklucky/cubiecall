@@ -713,14 +713,12 @@ impl Engine {
         if let Some(audio) = audio {
             // Blocks while the devices restart: off the UI thread. Changes
             // queue up in order, and each applies the latest choice.
-            let events = self.events.clone();
+            let (events, state) = (self.events.clone(), self.state.clone());
             self.tasks.spawn(async move {
                 let failed = tokio::task::spawn_blocking(move || devices::apply_live(&audio))
                     .await
                     .unwrap_or_default();
-                for failure in failed {
-                    let _ = events.send(Event::Error(failure)).await;
-                }
+                devices_failed(failed, &state, &events).await;
             });
         }
     }
@@ -2373,6 +2371,44 @@ pub fn no_mic() -> bool {
     std::env::var_os("CUBIE_NO_MIC").is_some() || std::env::var_os("QUIPCALL_NO_MIC").is_some()
 }
 
+/// Says what didn't start. A speaker that didn't may have stopped what
+/// played: the call's voices are taken again, and WebRTC starts playing
+/// for a voice that arrives (not while you're away: none is wanted).
+async fn devices_failed(
+    failed: Vec<devices::Failed>,
+    state: &Arc<Mutex<State>>,
+    events: &async_channel::Sender<Event>,
+) {
+    if failed.iter().any(|f| f.speaker) {
+        let room = {
+            let s = state.lock();
+            s.room.clone().filter(|_| !s.away)
+        };
+        if let Some(room) = room {
+            let voices: Vec<_> = room
+                .remote_participants()
+                .values()
+                .flat_map(|p| p.track_publications().into_values())
+                .filter(|p| p.kind() == TrackKind::Audio && p.is_subscribed())
+                .collect();
+            tracing::info!(
+                voices = voices.len(),
+                "speaker failed: taking the voices again"
+            );
+            for voice in &voices {
+                voice.set_subscribed(false);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            for voice in &voices {
+                voice.set_subscribed(true);
+            }
+        }
+    }
+    for failure in failed {
+        let _ = events.send(Event::Error(failure.text)).await;
+    }
+}
+
 /// Ask before admission or opening WebRTC's audio device. Calling again after
 /// join only reads an answered permission; direct connect uses the same policy.
 async fn microphone_permission(events: &async_channel::Sender<Event>) -> anyhow::Result<bool> {
@@ -2424,7 +2460,7 @@ async fn connect(
         })?;
         // Before anything records or plays: then it's only a choice.
         for failure in devices::apply_first(&audio) {
-            tracing::warn!("{failure}");
+            tracing::warn!("{}", failure.text);
         }
         Some(audio)
     } else {
@@ -2477,9 +2513,7 @@ async fn connect(
         let failed = tokio::task::spawn_blocking(move || devices::apply_live(&audio))
             .await
             .unwrap_or_default();
-        for failure in failed {
-            let _ = events.send(Event::Error(failure)).await;
-        }
+        devices_failed(failed, &state, &events).await;
         // Left meanwhile: leaving took the room and closes it.
         if state.lock().connection != connection {
             return Ok(());

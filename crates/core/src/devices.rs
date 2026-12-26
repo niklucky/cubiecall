@@ -213,9 +213,17 @@ static APPLIED: Mutex<Applied> = Mutex::new(Applied {
     speaker: None,
 });
 
+/// A microphone or speaker that didn't start, in words.
+pub(crate) struct Failed {
+    /// The speaker: what played may have stopped (LiveKit can't start it
+    /// again from here; the call does, by taking its voices again).
+    pub speaker: bool,
+    pub text: String,
+}
+
 /// Before a call's sound starts (the module may be a new one): points
-/// `audio` at the chosen devices. What failed, in words.
-pub(crate) fn apply_first(audio: &PlatformAudio) -> Vec<String> {
+/// `audio` at the chosen devices.
+pub(crate) fn apply_first(audio: &PlatformAudio) -> Vec<Failed> {
     let mut applied = APPLIED.lock();
     *applied = Applied {
         microphone: None,
@@ -227,12 +235,12 @@ pub(crate) fn apply_first(audio: &PlatformAudio) -> Vec<String> {
 /// While a call's sound runs: only the one that changed is stopped,
 /// changed and started again. One that fails goes back to what it was, and
 /// the choice with it (unless something else was chosen meanwhile). Blocks
-/// while it does. What failed, in words.
-pub(crate) fn apply_live(audio: &PlatformAudio) -> Vec<String> {
+/// while it does.
+pub(crate) fn apply_live(audio: &PlatformAudio) -> Vec<Failed> {
     apply(audio, &mut APPLIED.lock())
 }
 
-fn apply(audio: &PlatformAudio, applied: &mut Applied) -> Vec<String> {
+fn apply(audio: &PlatformAudio, applied: &mut Applied) -> Vec<Failed> {
     let choice = chosen();
     let mut failed = Vec::new();
     // The same for both sides; their types differ. `$restarted`: whether
@@ -259,7 +267,10 @@ fn apply(audio: &PlatformAudio, applied: &mut Applied) -> Vec<String> {
                     }
                     Err(e) => {
                         tracing::warn!(device = %device.name, "choose {}: {e}", $what);
-                        failed.push(format!("The {} {} didn't start: {e}", $what, device.name));
+                        failed.push(Failed {
+                            speaker: $what == "speaker",
+                            text: format!("The {} {} didn't start: {e}", $what, device.name),
+                        });
                         // The one before, if it's still here and starts
                         // again; else unknown, so the next choice is applied
                         // whatever it is.
@@ -285,7 +296,8 @@ fn apply(audio: &PlatformAudio, applied: &mut Applied) -> Vec<String> {
     let recording = |running: bool| {
         !running || audio.is_recording_initialized() || audio.start_recording().is_ok()
     };
-    // LiveKit has no way to restart playout from here: it's trusted.
+    // LiveKit has no way to restart playout from here: the call does
+    // ([`Failed::speaker`]).
     let playout = |_: bool| true;
     side!(
         "microphone",
