@@ -7,7 +7,7 @@
   import { MediaPreview, type PreviewState, type JoinOptions } from './media';
   import { copy, firstName, problem } from './ui';
   import { keep, kept } from './site';
-  import { appLink, appPlatform, openApp, prefersApp, rememberApp } from './app-handoff';
+  import { AUTO_WAIT_MS, WAIT_MS, appLink, appPlatform, openApp, prefersApp, rememberApp } from './app-handoff';
   import Face from './Face.svelte';
   import Icon from './Icon.svelte';
   import Notice from './Notice.svelte';
@@ -160,13 +160,18 @@
         : problem(e);
     } finally { if (current()) busy = false; }
   }
-  function openInApp() {
+  /** `auto`: the page does it by itself. If nothing comes of that, it's the
+   *  door again, and the button next time: the app may be gone. */
+  function openInApp(auto = false) {
     if (!inApp) return;
     stopWatching?.(); clearTimeout(slowTimer);
     preview.stop();
     handoff = 'opening'; slow = false;
     slowTimer = setTimeout(() => { slow = true; }, 3000);
-    stopWatching = openApp(inApp, () => { clearTimeout(slowTimer); handoff = 'opened'; rememberApp(true); });
+    stopWatching = openApp(inApp, platform!, () => { clearTimeout(slowTimer); handoff = 'opened'; rememberApp(true); }, {
+      wait: auto ? AUTO_WAIT_MS : WAIT_MS,
+      gaveUp: () => { if (auto) { clearTimeout(slowTimer); handoff = 'none'; rememberApp(false); } },
+    });
   }
   /** Back to the door: this time in the browser, and next time the button again. */
   function inBrowser() {
@@ -174,11 +179,14 @@
     handoff = 'none';
     rememberApp(false);
   }
-  // A browser the app took a link in before hands it the next one by itself, once.
+  // A browser the app took a link in before hands it the next one by itself,
+  // once, and only a link that's opened: not a call this page is joining
+  // already (one it just made).
   $effect(() => {
+    if (!triedApp && working) triedApp = true;
     if (!triedApp && inApp && !testEntry && (view === 'door' || view === 'signin')) {
       triedApp = true;
-      if (prefersApp()) openInApp();
+      if (prefersApp()) openInApp(true);
     }
   });
   async function copyInvitation() {
@@ -195,7 +203,7 @@
 </script>
 
 {#snippet appButton()}
-  {#if inApp}<p class="foot"><button type="button" class="lk" disabled={working} onclick={openInApp}>Open in the Cubie app</button></p>{/if}
+  {#if inApp}<p class="foot"><button type="button" class="lk" disabled={working} onclick={() => openInApp()}>Open in the Cubie app</button></p>{/if}
 {/snippet}
 
 {#snippet again(label = 'Check again')}
@@ -239,10 +247,10 @@
   <button class="lk back" onclick={() => (wantsAccount = false)}>Back</button>
 {:else if view === 'uninvited'}
   <Notice icon="lock" title="You need an invitation"><p class="sub">This call is private. Ask the person who sent the link to invite <b>{account?.email}</b>.</p>
-    {@render again()}<p class="foot"><button class="lk" onclick={another}>Use another account</button></p></Notice>
+    {@render again()}<p class="foot"><button class="lk" onclick={another}>Use another account</button></p>{@render appButton()}</Notice>
 {:else if view === 'another'}
   <Notice icon="user" title="This invitation is for another email"><p class="sub">You’re signed in as <b>{account?.email}</b>. Sign in with the email {host || 'the owner'} invited.</p>
-    <button class="btn" onclick={another}>Use another email</button></Notice>
+    <button class="btn" onclick={another}>Use another email</button>{@render appButton()}</Notice>
 {:else if view === 'used'}
   <Notice icon="check" title="This invitation was already used"><p class="sub">Each one works for one person. If that was you, sign in. If not, ask for a new one.</p>
     {#if !account}<button class="btn" onclick={() => (wantsAccount = true)}>Sign in</button>{:else}{@render again()}{/if}</Notice>

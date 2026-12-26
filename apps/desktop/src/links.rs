@@ -103,7 +103,6 @@ impl Shell {
             return;
         }
         if !ask {
-            self.opening_link = false;
             self.follow(link, entry, cx);
             return;
         }
@@ -116,9 +115,10 @@ impl Shell {
             vec![PromptButton::ok("Join"), PromptButton::cancel("Cancel")],
             move |answer, cx| {
                 Shell::global(cx).update(cx, |s, cx| {
-                    s.opening_link = false;
                     if answer == 0 {
                         s.follow(link, entry, cx);
+                    } else {
+                        s.opening_link = false;
                     }
                 })
             },
@@ -126,13 +126,16 @@ impl Shell {
     }
 
     /// Into the call: an invitation is taken first, which makes you one of
-    /// the room's people.
+    /// the room's people. The link counts as being opened until then, so a
+    /// second one can't claim its invitation too.
     fn follow(&mut self, link: CallLink, entry: Entry, cx: &mut Context<Self>) {
-        if self.in_call() {
-            return;
-        }
         let token = match link {
+            _ if self.in_call() => {
+                self.opening_link = false;
+                return;
+            }
             CallLink::Room(id) => {
+                self.opening_link = false;
                 self.join_link(id, entry.room.map(|r| r.name), cx);
                 return;
             }
@@ -145,11 +148,12 @@ impl Shell {
                 &server,
                 session.as_deref(),
                 "/invites/redeem",
-                Some(json!({"token": token})),
+                Some(json!({"token": &token})),
                 "POST",
             )
             .await;
             let _ = this.update(cx, |s, cx| {
+                s.opening_link = false;
                 if s.args.session != session {
                     return;
                 }
@@ -178,8 +182,11 @@ impl Shell {
                         }
                     }
                     Err(e) if auth::unauthorized(&e) => {
+                        // Signed out meanwhile: the invitation is still
+                        // there to take once signed in again, as agreed.
                         if s.expire_session(session.as_deref(), cx) {
-                            s.sign_in(None, cx);
+                            let link = CallLink::Invite(token);
+                            s.sign_in_for(PendingLink { link, ask: false }, cx);
                         }
                     }
                     Err(e) => alert(cx, "Can’t use this invitation", &e.to_string()),
@@ -216,21 +223,22 @@ pub fn prompt(
     let detail = detail.to_owned();
     let last = answers.len().saturating_sub(1);
     tracing::info!(%message, %detail, "asking");
+    // An answer left over from an earlier question isn't for this one.
     #[cfg(feature = "snapshot")]
-    if std::env::var_os("CUBIE_SCRIPT").is_some() {
-        // Scripts answer with `prompt-answer=<n>`; nothing opens on screen.
-        let answers = script::ANSWERS.1.clone();
-        while answers.try_recv().is_ok() {}
-        cx.spawn(async move |cx| {
+    while script::ANSWERS.1.try_recv().is_ok() {}
+    let shell = Shell::global(cx);
+    cx.spawn(async move |cx| {
+        // Here, not before the spawn: this is called from inside Shell's own
+        // updates, and updating it again from within one panics.
+        cx.update(|cx| shell.update(cx, |s, cx| s.open_home(cx)));
+        #[cfg(feature = "snapshot")]
+        if std::env::var_os("CUBIE_SCRIPT").is_some() {
+            // Scripts answer with `prompt-answer=<n>`; nothing opens on screen.
+            let answers = script::ANSWERS.1.clone();
             let answer = answers.recv().await.unwrap_or(last);
             cx.update(|cx| then(answer, cx));
-        })
-        .detach();
-        return;
-    }
-    let shell = Shell::global(cx);
-    shell.update(cx, |s, cx| s.open_home(cx));
-    cx.spawn(async move |cx| {
+            return;
+        }
         // Home opens deferred; give it a moment.
         let mut home = None;
         for _ in 0..40 {

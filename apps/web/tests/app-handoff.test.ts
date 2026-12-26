@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { appLink, appPlatform, openApp, prefersApp, rememberApp } from '../src/app-handoff.ts';
+import { WAIT_MS, appLink, appPlatform, openApp, prefersApp, rememberApp } from '../src/app-handoff.ts';
 
 const mac = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1';
@@ -58,28 +58,77 @@ function target() {
   };
 }
 
-test('the app took the link when the page lost focus, once', () => {
-  const win = target(), doc = target();
+function clock() {
+  let now = 0, next = 0;
+  const due = new Map<number, { at: number; f: () => void }>();
+  return {
+    set: (f: () => void, ms: number) => { due.set(++next, { at: now + ms, f }); return next; },
+    clear: (id: unknown) => { due.delete(id as number); },
+    pending: () => due.size,
+    tick(ms: number) {
+      now += ms;
+      for (const [id, t] of [...due].sort((a, b) => a[1].at - b[1].at)) {
+        if (t.at <= now && due.delete(id)) t.f();
+      }
+    },
+  };
+}
+
+test('a Mac took the link when the page went to the back but stayed visible, once', () => {
+  const win = target(), doc = target(), time = clock();
   const went: string[] = [];
   let opened = 0;
-  openApp('quipcall://join/a1', () => { opened++; }, url => { went.push(url); }, win as never, doc as never);
+  openApp('quipcall://join/a1', 'mac', () => { opened++; }, { go: url => { went.push(url); }, win: win as never, doc: doc as never, clock: time });
   assert.deepEqual(went, ['quipcall://join/a1']);
-  doc.fire('visibilitychange');
-  assert.equal(opened, 0, 'still visible');
   win.fire('blur');
+  time.tick(100);
+  assert.equal(opened, 0, 'not settled yet');
+  win.fire('blur');
+  time.tick(400);
+  assert.equal(opened, 1);
+  win.fire('blur');
+  time.tick(400);
+  assert.equal(opened, 1);
+  assert.equal(win.count() + doc.count() + time.pending(), 0);
+});
+
+test('another tab on a Mac is not the app', () => {
+  const win = target(), doc = target(), time = clock();
+  let opened = 0;
+  openApp('quipcall://join/a1', 'mac', () => { opened++; }, { go: () => {}, win: win as never, doc: doc as never, clock: time });
   win.fire('blur');
   doc.visibilityState = 'hidden';
   doc.fire('visibilitychange');
-  assert.equal(opened, 1);
-  assert.equal(win.count() + doc.count(), 0);
+  time.tick(400);
+  assert.equal(opened, 0);
 });
 
-test('choosing the browser stops watching', () => {
-  const win = target(), doc = target();
+test('an iPhone took the link when the page was hidden', () => {
+  const win = target(), doc = target(), time = clock();
   let opened = 0;
-  const stop = openApp('quipcall://join/a1', () => { opened++; }, () => {}, win as never, doc as never);
-  stop();
+  openApp('quipcall://join/a1', 'iphone', () => { opened++; }, { go: () => {}, win: win as never, doc: doc as never, clock: time });
   win.fire('blur');
-  assert.equal(opened, 0);
-  assert.equal(win.count() + doc.count(), 0);
+  doc.fire('visibilitychange');
+  time.tick(400);
+  assert.equal(opened, 0, 'still visible');
+  doc.visibilityState = 'hidden';
+  doc.fire('visibilitychange');
+  assert.equal(opened, 1);
+  assert.equal(win.count() + doc.count() + time.pending(), 0);
+});
+
+test('leaving the page, waiting too long or choosing the browser stops listening', () => {
+  for (const end of ['pagehide', 'wait', 'stop'] as const) {
+    const win = target(), doc = target(), time = clock();
+    let opened = 0, gaveUp = 0;
+    const stop = openApp('quipcall://join/a1', 'mac', () => { opened++; }, { gaveUp: () => { gaveUp++; }, go: () => {}, win: win as never, doc: doc as never, clock: time });
+    if (end === 'pagehide') win.fire('pagehide');
+    else if (end === 'wait') time.tick(WAIT_MS);
+    else stop();
+    win.fire('blur');
+    time.tick(400);
+    assert.equal(opened, 0, end);
+    assert.equal(gaveUp, end === 'wait' ? 1 : 0, end);
+    assert.equal(win.count() + doc.count() + time.pending(), 0, end);
+  }
 });

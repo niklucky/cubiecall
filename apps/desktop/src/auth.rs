@@ -289,12 +289,14 @@ pub type SignInAttempt = Generation<SignIn>;
 pub type PendingOperation = Generation<()>;
 impl SignInAttempt {
     /// One sign-in at a time: a link that arrives meanwhile changes where it
-    /// leads, not the window.
+    /// leads, not the window. Except once it leads to an invitation: its code
+    /// may already be on its way with that invitation, which the sign-in
+    /// claims, so another link would claim a second one.
     fn request(&mut self, link: Option<PendingLink>) -> u64 {
         if !self.pending() {
             return self.start(SignIn { link });
         }
-        if link.is_some() {
+        if link.is_some() && self.invite().is_none() {
             self.payload.as_mut().unwrap().link = link;
         }
         self.generation
@@ -902,7 +904,7 @@ mod tests {
     }
 
     #[test]
-    fn a_link_during_sign_in_changes_where_it_leads_not_the_attempt() {
+    fn a_link_during_sign_in_changes_where_it_leads_until_an_invitation() {
         let mut attempt = SignInAttempt::default();
         let home = attempt.request(None);
         assert_eq!(attempt.request(None), home);
@@ -916,6 +918,11 @@ mod tests {
         assert_eq!(attempt.request(None), home);
         assert_eq!(attempt.request(link(invite.clone())), home);
         assert_eq!(attempt.link(), link(invite));
+        assert_eq!(attempt.invite().as_deref(), Some("0123456789abcdef"));
+        // An invitation stays: its code may have been sent with it.
+        assert_eq!(attempt.request(link(CallLink::Room("room-b".into()))), home);
+        let other = CallLink::Invite("fedcba9876543210".into());
+        assert_eq!(attempt.request(link(other)), home);
         assert_eq!(attempt.invite().as_deref(), Some("0123456789abcdef"));
         assert!(attempt.current(home));
         attempt.cancel();

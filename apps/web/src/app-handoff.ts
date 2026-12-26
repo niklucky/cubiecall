@@ -1,7 +1,6 @@
 // Opening a call link in the Cubie app instead of the browser. A page can't
 // tell whether the app is installed: it hands the link over and watches
-// whether the browser loses focus, which is what happens when the app comes
-// forward. Once that has worked, this browser opens the app by itself for
+// whether the page loses focus the way it does when the app comes forward. Once that has worked, this browser opens the app by itself for
 // the next links, until the person joins in the browser instead.
 
 /** The apps that open call links: the Mac's and the iPhone's. Windows and
@@ -39,27 +38,65 @@ export function rememberApp(yes: boolean, storage?: Marks): void {
 
 type Watched = Pick<Window, 'addEventListener' | 'removeEventListener'>;
 type Shown = Pick<Document, 'addEventListener' | 'removeEventListener' | 'visibilityState'>;
+type Timers = { set: (f: () => void, ms: number) => unknown; clear: (id: unknown) => void };
+const timers: Timers = { set: (f, ms) => setTimeout(f, ms), clear: id => clearTimeout(id as ReturnType<typeof setTimeout>) };
 
-/** Hand `url` to the app. `opened` runs once the page loses focus to it
- *  (the browser may first ask whether to open Cubie, so there's no time
- *  limit); the returned function stops watching. */
-export function openApp(url: string, opened: () => void, go: (url: string) => void = u => { location.href = u; },
-  win: Watched = window, doc: Shown = document): () => void {
+/** How long to wait for the app after a click. The browser may first ask
+ *  whether to open Cubie, so it's generous. After it the page stops
+ *  listening, so leaving it later for some other reason isn't taken for the
+ *  app. */
+export const WAIT_MS = 60_000;
+/** How long when the page opened the app by itself: the browser was told
+ *  before to open Cubie, so it does at once or not at all (it may refuse a
+ *  page that does it without a click). */
+export const AUTO_WAIT_MS = 5_000;
+/** A Mac's page that loses focus and is still visible after this went to
+ *  another app; one that's hidden by then went to another tab. */
+const SETTLE_MS = 300;
+
+type Handoff = {
+  /** Nothing came of it within `wait`. */
+  gaveUp?: () => void;
+  wait?: number;
+  go?: (url: string) => void;
+  win?: Watched;
+  doc?: Shown;
+  clock?: Timers;
+};
+
+/** Hand `url` to the app. `opened` runs once the page loses focus to it: on a
+ *  Mac the window goes to the back but stays visible; on an iPhone the page
+ *  is hidden as the app comes forward. Leaving the page (the download link)
+ *  stops listening, as does the wait running out; so does the returned
+ *  function. */
+export function openApp(url: string, platform: AppPlatform, opened: () => void, {
+  gaveUp = () => {}, wait = WAIT_MS, go = u => { location.href = u; },
+  win = window, doc = document, clock = timers,
+}: Handoff = {}): () => void {
   let done = false;
+  let settle: unknown;
   const left = () => {
     if (done) return;
     stop();
     opened();
   };
-  const hidden = () => { if (doc.visibilityState === 'hidden') left(); };
+  const blurred = () => {
+    if (platform !== 'mac' || done) return;
+    clock.clear(settle);
+    settle = clock.set(() => { if (doc.visibilityState === 'visible') left(); }, SETTLE_MS);
+  };
+  const hidden = () => { if (platform === 'iphone' && doc.visibilityState === 'hidden') left(); };
   const stop = () => {
     done = true;
-    win.removeEventListener('blur', left);
-    win.removeEventListener('pagehide', left);
+    clock.clear(settle);
+    clock.clear(limit);
+    win.removeEventListener('blur', blurred);
+    win.removeEventListener('pagehide', stop);
     doc.removeEventListener('visibilitychange', hidden);
   };
-  win.addEventListener('blur', left);
-  win.addEventListener('pagehide', left);
+  const limit = clock.set(() => { if (!done) { stop(); gaveUp(); } }, wait);
+  win.addEventListener('blur', blurred);
+  win.addEventListener('pagehide', stop);
   doc.addEventListener('visibilitychange', hidden);
   go(url);
   return stop;

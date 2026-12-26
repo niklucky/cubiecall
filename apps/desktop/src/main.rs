@@ -934,7 +934,12 @@ fn main() {
                     Shell::global(cx).update(cx, |s, cx| match s.find_link(&url) {
                         // From another app or a page: ask first.
                         Some(link) => s.open_link(link, true, cx),
-                        None => tracing::warn!("not a call link: {url}"),
+                        // Not the link itself: an invitation's carries
+                        // the token that redeems it.
+                        None => tracing::warn!(
+                            "not a call link: {}:…",
+                            url.split(':').next().unwrap_or_default()
+                        ),
                     })
                 });
             }

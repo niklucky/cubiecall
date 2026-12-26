@@ -81,9 +81,11 @@ def app_links(app_id):
     body = json.dumps({"applinks": {"details": [{
         "appIDs": [app_id],
         "components": [
-            # A room's link, and a private room's invitation.
-            {"/": "/", "?": {"room": "*"}},
-            {"/": "/", "#": "roomInvite=*"},
+            # A room's link, and a private room's invitation. `?*`, not `*`:
+            # Apple matches a missing query item as "", so `*` would take the
+            # home page and every other link to `/` too.
+            {"/": "/", "?": {"room": "?*"}},
+            {"/": "/", "#": "roomInvite=?*"},
         ],
     }]}}, separators=(",", ":"))
     # It goes in an nginx string in single quotes.
